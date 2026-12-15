@@ -48,6 +48,7 @@ Keys in the terminal view: `w` show or hide work steps (commands, edits, searche
 | **Codex → You**, **Claude → You** | their replies |
 | **Codex → Claude** (handoff) | a headless Claude Code session that started within 3 minutes of Codex running `claude -p` |
 | **Claude → Codex** (handoff) | Claude's messages inside that session, which Codex reads back |
+| **Claude → Codex** (typed) | a message sent into Codex that starts with `[from Claude]`, e.g. from a script that lets Claude ask Codex a question (change the marker with `CROSSTALK_FROM_CLAUDE`) |
 | **Script → Claude** | a headless Claude session no Codex call explains (a cron job, another script) |
 | ▸ steps | each tool call, one line: commands, file edits, searches |
 | ■ limit | Codex reported a usage limit |

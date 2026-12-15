@@ -30,6 +30,9 @@ NOISE_PREFIXES = (
     '<environment_context', '# AGENTS.md', '<user_instructions', '<permissions', '<command-',
     '<local-command', '<system-reminder', '<task-notification', 'Base directory for this skill',
 )
+# Messages typed into Codex that start with one of these came from Claude, not you
+# (for example a script that lets Claude ask Codex a question). Comma-separated override.
+FROM_CLAUDE = tuple(p.strip() for p in os.environ.get('CROSSTALK_FROM_CLAUDE', '[from Claude]').split(',') if p.strip())
 CLAUDE_CALL = re.compile(r'\bclaude\b[^\n|;&]*?\s(-p|--print)\b')
 
 
@@ -81,7 +84,8 @@ def _parse_codex(lines, state):
             if _noise(text):
                 continue
             if p.get('role') == 'user':
-                out.append(dict(at=at, frm='you', to='codex', kind='say', text=_clip(text)))
+                frm = 'claude' if text.startswith(FROM_CLAUDE) else 'you'
+                out.append(dict(at=at, frm=frm, to='codex', kind='say', text=_clip(text)))
             elif p.get('role') == 'assistant':
                 out.append(dict(at=at, frm='codex', to='you', kind='say', text=_clip(text)))
         elif t == 'response_item' and p.get('type') in ('custom_tool_call', 'function_call'):
