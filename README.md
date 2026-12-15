@@ -11,10 +11,12 @@ If you run OpenAI's Codex CLI as a planner or reviewer and have it hand work to 
 ## Install
 
 ```sh
-uv tool install git+https://github.com/arnavgokhale12/crosstalk
+uv tool install https://github.com/arnavgokhale12/crosstalk/archive/refs/heads/main.zip
 # or
-pipx install git+https://github.com/arnavgokhale12/crosstalk
+pipx install https://github.com/arnavgokhale12/crosstalk/archive/refs/heads/main.zip
 ```
+
+(These download a zip, so they work even where `git` isn't set up.)
 
 Python 3.9+, no dependencies. macOS and Linux.
 
