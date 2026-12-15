@@ -1,0 +1,20 @@
+[build-system]
+requires = ["hatchling"]
+build-backend = "hatchling.build"
+
+[project]
+name = "crosstalk-agents"
+version = "0.1.0"
+description = "Watch Codex CLI and Claude Code talk to each other, live in your terminal."
+readme = "README.md"
+license = "MIT"
+requires-python = ">=3.9"
+dependencies = []
+keywords = ["claude-code", "codex", "ai-agents", "tui", "observability"]
+classifiers = ["Environment :: Console", "Operating System :: MacOS", "Operating System :: POSIX :: Linux"]
+
+[project.scripts]
+crosstalk = "crosstalk.cli:main"
+
+[tool.hatch.build.targets.wheel]
+packages = ["src/crosstalk"]

@@ -1,0 +1,88 @@
+<!doctype html><html lang=en><meta charset=utf-8><meta name=viewport content="width=device-width,initial-scale=1">
+<title>crosstalk · live</title>
+<style>
+:root{--you:#5b6770;--codex:#0f7b5f;--claude:#c15f3c;--bg:#f4f3ee;--ink:#15232b;--line:#e1ded4}
+*{box-sizing:border-box}body{margin:0;font:15px/1.5 -apple-system,system-ui,sans-serif;background:var(--bg);color:var(--ink)}
+header{position:sticky;top:0;z-index:3;background:#15232b;color:#fff;padding:10px 3vw;display:flex;gap:14px;align-items:center;flex-wrap:wrap}
+header h1{font-size:17px;margin:0 auto 0 0}
+.who{display:flex;align-items:center;gap:7px;background:#ffffff14;border-radius:99px;padding:5px 12px;font-size:13.5px;font-weight:600}
+.dot{width:9px;height:9px;border-radius:50%;background:#7c8a91}.active .dot{background:#4ade80;box-shadow:0 0 0 4px #4ade8033;animation:p 1.4s infinite}
+.limited .dot{background:#f87171}@keyframes p{50%{box-shadow:0 0 0 7px #4ade8000}}
+.controls{display:flex;gap:14px;padding:10px 3vw;font-size:13.5px;color:#4d5b62;flex-wrap:wrap;align-items:center;border-bottom:1px solid var(--line);background:#faf9f5}
+.controls label{display:flex;gap:6px;align-items:center;cursor:pointer}
+main{max-width:1000px;margin:0 auto;padding:14px 3vw 120px}
+.day{text-align:center;color:#7a868c;font-size:12.5px;margin:22px 0 8px;text-transform:uppercase;letter-spacing:.08em}
+.msg{display:grid;grid-template-columns:118px 1fr;gap:12px;margin:10px 0}
+.route{font-size:12.5px;font-weight:700;padding-top:12px;text-align:right;line-height:1.3}
+.route .t{display:block;font-weight:400;color:#7a868c}
+.bubble{background:#fff;border:1px solid var(--line);border-left:5px solid var(--c);border-radius:12px;padding:10px 14px;white-space:pre-wrap;overflow-wrap:anywhere}
+.from-you{--c:var(--you)}.from-script{--c:#8b6fc0}.from-codex{--c:var(--codex)}.from-claude{--c:var(--claude)}
+.handoff .bubble{background:linear-gradient(90deg,#fff 0,#fff 85%,#fff7ef)}
+.handoff.from-codex .bubble{background:#effaf5}.handoff.from-claude .bubble{background:#fdf3ee}
+.bubble.long{max-height:220px;overflow:hidden;position:relative;cursor:pointer}
+.bubble.long::after{content:"click to expand";position:absolute;left:0;right:0;bottom:0;padding:26px 14px 8px;background:linear-gradient(#fff0,#fff 60%);font-size:12px;color:#7a868c;font-weight:600}
+.work{display:grid;grid-template-columns:118px 1fr;gap:12px;margin:2px 0;font:12.5px/1.45 ui-monospace,SFMono-Regular,Menlo,monospace;color:#55636a}
+.work .route{padding:0;font:600 11.5px -apple-system,system-ui;color:var(--c)}
+.work .w{white-space:nowrap;overflow:hidden;text-overflow:ellipsis}
+.limit .bubble{background:#fff1f1;border-left-color:#dc2626;color:#7f1d1d}
+.c-you{color:var(--you)}.c-script{color:#8b6fc0}.c-codex{color:var(--codex)}.c-claude{color:var(--claude)}
+#jump{position:fixed;right:22px;bottom:22px;background:#15232b;color:#fff;border:0;border-radius:99px;padding:10px 16px;font-weight:700;cursor:pointer;display:none}
+.empty{color:#7a868c;text-align:center;margin:60px 0}
+@media(max-width:640px){.msg,.work{grid-template-columns:1fr}.route{text-align:left;padding:0}}
+</style>
+<header><h1>crosstalk</h1>
+<span class=who id=w-you><span class=dot></span><span style="color:#cbd5da">You</span></span>
+<span class=who id=w-codex><span class=dot></span>Codex <small id=codex-note></small></span>
+<span class=who id=w-claude><span class=dot></span>Claude</span></header>
+<div class=controls>
+ <label><input type=checkbox id=show-work checked> Show work steps (commands, files, searches)</label>
+ <label><input type=checkbox id=only-handoffs> Only messages between Codex and Claude</label>
+ <label>Show last <select id=hours><option value=3>3 hours</option><option value=12 selected>12 hours</option><option value=36>36 hours</option></select></label>
+ <span id=updated></span>
+</div>
+<main id=feed><p class=empty>Loading…</p></main>
+<button id=jump>↓ Latest</button>
+<script>
+const NAME={you:'You',codex:'Codex',claude:'Claude',script:'Script'};
+const feedEl=document.getElementById('feed'),jump=document.getElementById('jump');
+let follow=true,lastSig='';
+addEventListener('scroll',()=>{follow=innerHeight+scrollY>=document.body.scrollHeight-80;jump.style.display=follow?'none':'block';});
+jump.onclick=()=>scrollTo(0,document.body.scrollHeight);
+['show-work','only-handoffs','hours'].forEach(id=>document.getElementById(id).addEventListener('change',()=>{lastSig='';tick();}));
+const esc=s=>s.replace(/[&<>]/g,c=>({'&':'&amp;','<':'&lt;','>':'&gt;'}[c]));
+const tm=t=>new Date(t*1000).toLocaleTimeString([], {hour:'numeric',minute:'2-digit'});
+const day=t=>new Date(t*1000).toLocaleDateString([], {weekday:'long',month:'short',day:'numeric'});
+function render(d){
+ const work=document.getElementById('show-work').checked,only=document.getElementById('only-handoffs').checked,
+  cut=d.now-(+document.getElementById('hours').value)*3600;
+ let ev=d.events.filter(e=>e.at>=cut);
+ if(only)ev=ev.filter(e=>e.kind==='say'&&((e.frm==='codex'&&e.to==='claude')||(e.frm==='claude'&&e.to==='codex')));
+ else if(!work)ev=ev.filter(e=>e.kind!=='work');
+ const sig=ev.length+':'+(ev.length?ev[ev.length-1].at:0)+work+only;
+ if(sig===lastSig)return;lastSig=sig;
+ let html='',lastDay='',runs=0;
+ for(let i=0;i<ev.length;i++){const e=ev[i],dd=day(e.at);
+  if(dd!==lastDay){html+=`<div class=day>${dd}</div>`;lastDay=dd;}
+  if(e.kind==='work'){
+   // collapse long runs of work steps
+   let j=i;while(j+1<ev.length&&ev[j+1].kind==='work'&&ev[j+1].frm===e.frm)j++;
+   const n=j-i+1,shown=ev.slice(Math.max(i,j-4),j+1);
+   if(n>5)html+=`<div class="work from-${e.frm}"><span class=route>${NAME[e.frm]} working</span><span class=w>… ${n-5} earlier steps</span></div>`;
+   for(const s of shown)html+=`<div class="work from-${s.frm}"><span class=route>${n<=5||s===shown[0]?NAME[s.frm]+' · '+tm(s.at):''}</span><span class=w title="${esc(s.text)}">${esc(s.text)}</span></div>`;
+   i=j;continue;}
+  const hand=(e.frm==='codex'&&e.to==='claude')||(e.frm==='claude'&&e.to==='codex');
+  const route=e.kind==='limit'?`${NAME[e.frm]} hit its limit`:`<span class=c-${e.frm}>${NAME[e.frm]}</span> → <span class=c-${e.to}>${NAME[e.to]||''}</span>`;
+  const long=e.text.length>700||e.text.split('\n').length>12;
+  html+=`<div class="msg from-${e.frm} ${hand?'handoff':''} ${e.kind==='limit'?'limit':''}"><div class=route>${route}<span class=t>${tm(e.at)}</span></div><div class="bubble ${long?'long':''}">${esc(e.text).replace(/\*\*(.+?)\*\*/g,'<b>$1</b>').replace(/`([^`]+)`/g,'<code>$1</code>')}</div></div>`;}
+ feedEl.innerHTML=html||'<p class=empty>Nothing in this time window yet.</p>';
+ feedEl.querySelectorAll('.bubble.long').forEach(b=>b.onclick=()=>b.classList.toggle('long'));
+ if(follow)scrollTo(0,document.body.scrollHeight);}
+function status(d){for(const w of ['codex','claude']){const s=d.status[w],el=document.getElementById('w-'+w);
+  el.classList.toggle('active',s.active);el.classList.toggle('limited',s.limited&&!s.active);
+  el.title=s.last?'last activity '+tm(s.last):'no activity';}
+ document.getElementById('w-you').classList.toggle('active',d.status.you.active);
+ const tok=d.codex_context_tokens;document.getElementById('codex-note').textContent=d.status.codex.limited?'· out of tokens':tok?`· context ${Math.round(tok/1000)}k tokens/step`:'';
+ document.getElementById('updated').textContent='Updated '+new Date().toLocaleTimeString([], {hour:'numeric',minute:'2-digit',second:'2-digit'});}
+async function tick(){try{const d=await (await fetch('/feed',{cache:'no-store'})).json();status(d);render(d);}catch(e){document.getElementById('updated').textContent='Feed offline: is crosstalk web still running?';}}
+tick();setInterval(tick,4000);
+</script></html>

@@ -1,0 +1,39 @@
+import argparse
+import sys
+
+from . import __version__, feed, tui
+
+
+def main(argv=None):
+    ap = argparse.ArgumentParser(prog='crosstalk', description='Watch Codex CLI and Claude Code work together, live.')
+    ap.add_argument('mode', nargs='?', default='tui', choices=['tui', 'web', 'dump'],
+                    help='tui (default): live view in this terminal · web: browser tab · dump: print recent events')
+    ap.add_argument('--hours', type=float, default=12, help='how far back to show (default 12)')
+    ap.add_argument('--port', type=int, default=8765, help='port for `crosstalk web` (default 8765)')
+    ap.add_argument('--no-open', action='store_true', help="don't open a browser for `crosstalk web`")
+    ap.add_argument('--demo', action='store_true', help='show a made-up sample conversation (no logs read)')
+    ap.add_argument('--version', action='version', version=f'crosstalk {__version__}')
+    a = ap.parse_args(argv)
+    if a.demo:
+        from . import demo
+        feed.timeline = demo.timeline
+    if a.mode == 'web':
+        from . import web
+        web.serve(port=a.port, hours=a.hours, open_browser=not a.no_open)
+    elif a.mode == 'dump':
+        d = feed.timeline(hours=a.hours, limit=60)
+        for e in d['events']:
+            who = f"{e['frm']} -> {e['to']}" if e['to'] else e['frm']
+            print(f"{e['kind']:5} {who:16} {e['text'][:140]!r}")
+    else:
+        if not sys.stdin.isatty():
+            sys.exit('crosstalk: run this in an interactive terminal (or use `crosstalk web` / `crosstalk dump`).')
+        tui.HOURS = a.hours
+        try:
+            tui.main()
+        except KeyboardInterrupt:
+            pass
+
+
+if __name__ == '__main__':
+    main()
