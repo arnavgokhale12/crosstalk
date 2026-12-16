@@ -31,5 +31,5 @@ def timeline(hours=12, limit=None):
     events = [dict(at=start + t, frm=f, to=to, kind=k, text=x) for t, f, to, k, x in SCRIPT]
     status = {'you': dict(last=start + 250, active=False, limited=False),
               'codex': dict(last=start + 235, active=False, limited=False),
-              'claude': dict(last=start + 270, active=True, limited=False)}
+              'claude': dict(last=start + 270, active=True, limited=False, since=start + 262, doing='Edit: app/signup/page.tsx')}
     return dict(now=now, events=events[-limit:] if limit else events, status=status, codex_context_tokens=38000)

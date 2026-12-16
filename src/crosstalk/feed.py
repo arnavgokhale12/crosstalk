@@ -73,7 +73,7 @@ def _one_line(s, n=220):
 def _codex_step(raw):
     """Codex wraps tool use in small scripts; show the command itself, not the wrapper."""
     raw = str(raw)
-    m = re.search(r'\bcmd\s*:\s*(["\'`])(.*?)(?<!\\)\1', raw, re.S)
+    m = re.search(r'\bcmd\s*:\s*(?:[\w.]+\([^)]*\)\s*\+\s*)?(["\'`])(.*?)(?:(?<!\\)\1|$)', raw, re.S)
     if m:
         return _one_line(m.group(2).replace('\\n', ' '))
     if 'write_stdin' in raw:

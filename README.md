@@ -4,6 +4,8 @@
 
 If you run OpenAI's Codex CLI as a planner or reviewer and have it hand work to Claude Code (`claude -p ...`), the conversation between them is scattered across two log folders and two terminals. `crosstalk` merges them into one live timeline: what you tell each agent, every Codex → Claude handoff, Claude's reports back, and each command, edit and search along the way.
 
+![Codex on the left, crosstalk on the right, in one iTerm2 window](docs/side-by-side.png)
+
 ![crosstalk in an iTerm2 pane](docs/terminal.png)
 
 <sub>Screenshots use the built-in demo conversation (`crosstalk --demo`), not real logs.</sub>

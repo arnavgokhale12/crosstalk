@@ -101,18 +101,25 @@ def header(d, width, show_work, only_hand):
     mode = 'Codex↔Claude only' if only_hand else ('all + work' if show_work else 'messages')
     title = f'{CSI}1mcrosstalk{RESET}  ' + '  '.join(parts) + f'   {note}'
     keys = f'{DIM}[w] work  [h] handoffs  [j/k] scroll  [g] latest  [q] quit · {mode} · {datetime.now():%-I:%M:%S %p}{RESET}'
-    lines = [title, keys]
+    return [title, keys, DIM + '─' * width + RESET]
+
+
+def footer(d, width):
+    """Codex-style 'Working (3m 34s)' lines pinned to the bottom, one per busy agent."""
+    now = time.time()
+    out = []
     for who in ('codex', 'claude'):
         st = d['status'][who]
-        if st.get('since'):
-            secs = int(now - st['since'])
-            dur = f'{secs // 60}m {secs % 60:02d}s' if secs >= 60 else f'{secs}s'
-            spin = '◐◓◑◒'[int(now * 2) % 4]
-            head = f'{spin} {NAME[who]} working ({dur})'
-            room = max(0, width - len(head) - 4)
-            doing = (' · ' + st['doing'][:room]) if st.get('doing') and room > 10 else ''
-            lines.append(f'{fg(who, True)}{head}{RESET}{DIM}{doing}{RESET}')
-    return lines + [DIM + '─' * width + RESET]
+        if not st.get('since'):
+            continue
+        secs = int(now - st['since'])
+        dur = f'{secs // 60}m {secs % 60:02d}s' if secs >= 60 else f'{secs}s'
+        spin = '◐◓◑◒'[int(now * 2) % 4]
+        head = f'{spin} {NAME[who]} working ({dur})'
+        room = width - len(head) - 4
+        doing = f' · {st["doing"][:room]}' if st.get('doing') and room > 10 else ''
+        out.append(f'{fg(who, True)}{head}{RESET}{DIM}{doing}{RESET}')
+    return ([''] + out) if out else []
 
 
 def main():
@@ -136,13 +143,14 @@ def main():
                 else:
                     head = header(d, cols, show_work, only_hand)
                     body = build_lines(d, cols, show_work, only_hand)
-                    room = rows - len(head)
+                    foot = footer(d, cols)
+                    room = rows - len(head) - len(foot)
                     scroll = max(0, min(scroll, max(0, len(body) - room)))
                     end = len(body) - scroll
                     view = body[max(0, end - room):end]
                     if scroll:
                         head[1] += f'  {INV} scrolled back {scroll} lines · g for latest {RESET}'
-                    screen = head + view
+                    screen = head + view + [''] * (room - len(view)) + foot
                 sys.stdout.write(f'{CSI}H{CSI}2J' + '\n'.join(s for s in screen) + RESET)
                 sys.stdout.flush()
                 dirty = False
