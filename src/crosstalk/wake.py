@@ -50,7 +50,8 @@ EXPIRE_HOURS = 12.0                   # a wake that oversleeps past target+this 
 MAX_AHEAD = 8 * 86400                 # weekly windows are 7 days
 JUMP = 60                             # seconds of unexplained clock change worth reporting
 UNSAFE_RE = re.compile(r'blocked|interrupt|files changed|changing files|acknowledge|verdict|failed again|'
-                       r'no usable plan|transfer limit|clarify|pick a lead|inspect', re.I)
+                       r'no usable plan|transfer limit|clarify|pick a lead|inspect|verification|'
+                       r'required check|not verified', re.I)
 CAPACITY_RE = re.compile(r'quota|usage limit|rate limit|no usable CLI|no CLI can execute|cannot execute|'
                          r'cannot rework|capacity', re.I)
 ACTIVE = ('starting', 'waiting')
@@ -228,6 +229,13 @@ def check_checkpoint(project):
         if s.get('state') in ('running', 'interrupted'):
             raise Refused(f'step "{clip(s.get("title"), 60)}" is {s["state"]}: partial edits need your inspection '
                           'and `crosstalk resume --continue-interrupted`; wake never does that')
+        if s.get('state') in ('unverified', 'checking'):
+            raise Refused(f'step "{clip(s.get("title"), 60)}" is not verified: inspect it and resume yourself; '
+                          'wake never re-runs a failed check')
+    chk = st.get('check')
+    if chk is not None and not (isinstance(chk, dict) and chk.get('source') == 'user --check'
+                                and isinstance(chk.get('argv'), list) and chk['argv']):
+        raise Refused('the checkpoint holds a check that was not set with --check; wake never runs it')
     reason = f'{st.get("pause_reason") or ""} | {st.get("next") or ""}'
     if UNSAFE_RE.search(reason):
         raise Refused(f'the run paused for a reason that needs you: {clip(reason)}')

@@ -10,6 +10,9 @@ Two ways to work: manually by following these rules, or automatically with the o
 ## Usage limits
 - Consider both agents' 5-hour and weekly windows, reset times and data freshness when available. Unknown stays unknown; don't guess.
 - At 5% remaining warn the user, checkpoint, and transfer only to an agent with known headroom. Protect the lead’s last 2%. The secondary may work until depleted.
+- Before the lead reaches its reserve or the context fills, save a short HANDOFF.md checkpoint with the goal, owner, completed work, evidence, blockers and next safe action. Context space and provider quota are separate limits.
+- At session start or after a reset, either CLI checks HANDOFF.md and `crosstalk status` before taking work. If another agent owns it, let that agent finish the current step. Transfer at a checkpoint only after the returning agent acknowledges ownership. If the handback fails, the active lead remains responsible.
+- A reset time alone never confirms capacity. Review interrupted writes and resolve blockers before retrying. Do not replay finished steps.
 
 ## Delegation
 - Small tasks: the lead does them directly.

@@ -4,6 +4,7 @@
 
 Run `crosstalk` to see each agent’s current turn, delegated work and remaining usage. The viewer reads local logs and makes zero model calls. For a new coordinated job, `crosstalk run` starts CLI calls that consume their respective quotas.
 
+- [Roadmap and acceptance checks](ROADMAP.md) · Verification, recovery and the two-week field trial.
 - [Performance and memory](docs/performance.md) · Peak memory fell from 1,079 to 85 MiB in a local log benchmark.
 - [Parallel work and handoffs](#coordinated-runs-opt-in) · Independent research can run alongside an edit. Each dependent step waits for its inputs.
 - [Waiting for a reset](docs/wake.md) · Arm a one-time local timer for a paused job.
@@ -93,11 +94,34 @@ crosstalk resume --answer "Support both file formats"
 
 1. **Plan.** The lead proposes up to eight steps. Each declares its size, whether it writes, and the earlier step IDs it needs. Missing dependencies default to the previous step. An invalid plan pauses.
 2. **Schedule.** Each agent can take one call at a time. Independent read-only tasks may overlap each other or one writer. Only one step writes at once. Dependent steps receive earlier answers. `crosstalk status` explains waits. Use `--no-parallel` for serial calls or `--direct` to keep the work with the lead.
-3. **Route.** Choose `--lead codex`, `--lead claude` or `--lead auto`. Auto compares remaining capacity using both windows, favoring Codex on a tie. The coordinator checks before dispatch. A transfer requires an exact `ACK: lead` line. Each run permits up to two transfers.
+3. **Route.** Choose `--lead codex`, `--lead claude` or `--lead auto`. Auto compares remaining capacity using both windows, favoring Codex on a tie. The coordinator checks before dispatch. A transfer requires an exact `ACK: lead` line. Each run permits up to two fallback transfers and two returns.
 4. **Conserve capacity.** Below 25% the lead favors delegating execution. At 5% the terminal warns and the coordinator looks for a successor with headroom. At 2% the lead is protected. A secondary can keep working until its capacity hits zero. Only coordinated jobs can manage dispatch. An in-flight request can still reach a limit. The viewer cannot intercept commands typed directly into another CLI.
 5. **Verify.** Research needs a summary. Edits also need a verification report. A lead reviews delegated changes in the working tree and can request one revision. Review does not automatically roll back edits.
 
-### Waiting for capacity
+### Checking an edit
+
+See [verification and provider limits](docs/verification.md) for the response format and recovery rules.
+
+Choose a command you trust to run in the project. For example, in a Python project with a unittest suite under `tests/`, preview the plan first.
+
+```sh
+crosstalk run "Fix the parser regression" --check "python3 -m unittest discover -s tests" --dry-run
+```
+
+Remove `--dry-run` to start. After a write reports a pass, Crosstalk runs your check before accepting the step. `crosstalk status` distinguishes a result reported by an agent from the exit status of the command you selected. Without a check, a positive result is self-reported. A missing, unclear or negative report pauses the run.
+
+If the selected check fails, inspect the changes, fix the issue and use `crosstalk resume` to recheck the existing edit. To see full output, run the check yourself. Keep secrets out of the command arguments because they appear in the private checkpoint. Use only trusted projects and commands, especially for unattended jobs.
+
+
+### Returning after a usage reset
+
+Choose a preferred lead with `--lead codex` or `--lead claude`. If the other CLI takes over, the coordinator remembers the preferred lead and checks again between steps when no work is in flight. With fresh readings it requires at least 25% left in both windows. The returning CLI must acknowledge the saved handoff before ownership changes. Use `--no-return` to stay with the replacement. Automatic selection (`--lead auto`) has no preferred lead.
+
+If a known reset passes and readings are missing, the coordinator can send one read-only acknowledgment request per reset, at most twice per run. This uses provider capacity. A known low window prevents that probe. A failed request leaves the current lead in charge. Check `crosstalk status` for the decision and `crosstalk report` for the [run summary](docs/report.md).
+
+The terminal viewer watches locally. After seeing a low reading, it can show that a reset passed while awaiting data or that both windows are fresh and above the 5% warning threshold. This banner does not transfer ownership or start a CLI. An interactive session still needs a user turn to resume. Save the task checkpoint before the context fills, even if usage looks healthy.
+
+### Waking a paused run
 
 Use `--wake` on a run to request one automatic resume after a capacity pause. Use `--wake-at` to queue a specific task for a local time. The background timer uses the computer’s clock and makes no model calls while waiting. Keep the computer signed in. Check `crosstalk wake status` to confirm that a timer was actually armed.
 
@@ -137,7 +161,7 @@ codex exec --sandbox read-only|workspace-write -C <project> --color never -o <tm
 ### Limits
 
 - Role rules (read-only, no delegation) are enforced only by the CLI permission modes and the depth guard. Nothing inspects what the agents actually do.
-- Quota failures are recognised from the exit code plus the error text. If a CLI changes its message, the failure is treated as an ordinary error and the run pauses.
+- Quota detection uses provider message patterns and command outcomes. A generic HTTP 429 alone does not trigger a transfer. Provider wording can change.
 - Partial writes are detected from file sizes and mtimes, skipping `.git`, `node_modules`, virtualenvs and caches.
 - Codex refuses to run outside a git repository, and crosstalk does not override that.
 - Log formats and error messages can change. Quota readings may lag while the CLIs are running.

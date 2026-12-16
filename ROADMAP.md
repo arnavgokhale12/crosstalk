@@ -1,0 +1,83 @@
+# Crosstalk roadmap
+
+**Goal** — Give a task to two CLIs, leave the desk, and come back to a result you can verify or a clear explanation of what needs you.
+
+**Baseline, December 16, 2026** — At `8fe2ef5`, 210 offline tests passed. Crosstalk already schedules independent work, limits writes to one at a time, saves checkpoints and can set a one-time wake timer. A detached timer completed a sample job with stand-in agents. A live transfer between the two providers remains unverified. The [memory benchmark](docs/performance.md) measures the viewer. We have no measured token savings for coordinated work.
+
+## Delivery order
+
+| Milestone | Status | Deliverable | Release decision |
+| --- | --- | --- | --- |
+| M1 · Trust the result | Passed offline | Verification evidence and quota classification | Every critical failure case below passes offline |
+| M2 · Resume safely | Passed with one intervention | A handoff that preserves progress after interruption | Both directions work in a disposable checkout without duplicate edits |
+| M3 · Measure the tradeoff | In progress | A local per-run report and a matched comparison | Publish results with failures and missing data included |
+| M3.5 · Ship a change through review | Proposed alongside M3 | Ticket, branch, pull request, automated checks and QA evidence | One real ticket reaches main with passing checks and an auditable review |
+| M4 · Show what needs attention | Planned after M3 | A terminal summary and a morning report | A user can identify the result, blocker and next safe action without reading logs |
+| M5 · Field trial | Planned after M4 | Two weeks of real, bounded work | Decide which workflows to keep based on verified outcomes and cost |
+
+Claude owns implementation and first-pass tests. Codex reviews behavior and records evidence. Either can take over with an acknowledged handoff when capacity changes. Update this table and [the checkpoint](HANDOFF.md) together after each milestone. A passing offline suite alone cannot close M2.
+
+## M1 · Trust the result
+
+**December 16 result** — 233 offline tests passed on Python 3.11, including 23 new [verification cases](tests/test_verification.py). The installed CLI previewed the selected check without starting either agent. See [verification and provider limits](docs/verification.md) for the exact behavior. Live provider testing belongs to M2.
+
+Check both lead-written and delegated edits. Show the difference between an agent's report and a check run by Crosstalk. Only the user selects a verification command. A failed required check blocks dependent work.
+
+| Reproduce | Required outcome |
+| --- | --- |
+| Agent says tests failed, provides no result, or gives an ambiguous answer | Never mark the edit complete |
+| Agent claims success and the selected check exits nonzero, times out or cannot start | Show the failure and preserve the work for inspection |
+| Operator fixes the issue and resumes | Recheck the existing edit without replaying it |
+| A successful check follows a delegated edit | Preserve evidence and still require the lead's review |
+| A provider reports its limit with exit 0 or a nonzero exit | Recognize the limit, distinguish the affected window when known |
+| A project test prints HTTP 429 or mentions a rate limit | Keep the original failure, leave provider capacity unchanged |
+| Any file changed before the interruption, including an unrelated edit | Pause without blaming an agent or retrying the write |
+
+## M2 · Resume safely
+
+[December 16 rehearsal results](docs/recovery-rehearsal.md) show one assisted and one unattended recovery. Repeat the assisted direction after addressing verification permissions. Preserve a small handoff with the goal, completed steps, files touched, checks, unresolved questions and next action. Verify the incoming agent has enough evidence to continue without repeating finished work. Include a case where both windows are exhausted. Keep the timer idle until a known reset and ensure it fires once. Leave ambiguous edits for inspection.
+
+## M3 · Measure the tradeoff
+
+December 16 · The [local report](docs/report.md) passed independent verification after an assisted recovery. Both preferred lead directions passed simulated return tests. The matched pilot and an observed live reset are still pending.
+
+Compare a single CLI, coordinated serial execution and coordinated parallel execution on the same three tasks. Use a fresh checkout of the same revision for each run, rotate order and keep the acceptance checks identical. Start with nine runs. Treat this as a pilot.
+
+Record wall time, outcome, provider-specific token totals when available, retries, handoffs, duplicate steps and human interventions. Keep failures in the denominator. Report the number of runs with usable token data. Missing data stays unknown. Never convert quota percentages into tokens or add overlapping task durations to estimate time saved.
+
+## M3.5 · Ship a change through review
+
+Pilot this on the first report bug. The goal is a traceable path from the original problem to a verified fix. Use a GitHub Projects board linked to Issues and pull requests. Keep one source of truth. The board starts with Backlog → Ready → In progress → Review → QA → Done. A blocked label flags work that needs an answer without losing its place.
+
+1. **Ready.** Use the [ticket template](.github/ISSUE_TEMPLATE/work-item.md) to capture the user impact, reproduction, owner, milestone and acceptance criteria. Keep examples synthetic.
+2. **In progress.** Create a short-lived branch from current main, such as `fix/123-unknown-file-count`. Assign one writer. Record the issue number in the branch and open a draft PR early.
+3. **Review.** Use the [PR template](.github/pull_request_template.md). Link the issue with `Closes #123`. Run the offline suite in GitHub Actions with read-only permissions, no provider credentials and no live CLI calls. Require a passing check and a PR on main once the check has run successfully. Have the other agent review the diff and leave the merge decision to the maintainer. Keep formal approval requirements compatible with a solo maintainer.
+4. **QA.** Verify the PR head commit against the original reproduction and a regression case. Record the commit, expected and actual behavior, and checks. Return failures to In progress. A new commit invalidates old QA evidence.
+5. **Done.** Squash-merge the verified change, confirm main passes, confirm the linked ticket closed and remove the merged branch. Record how to revert the change. Review the board for stale tasks.
+
+Start with QA as a stage on the PR. Introduce a shared `qa` branch only for releases that require testing multiple changes together. In that case promote a tested release from `qa` to `main` through a second PR and close the tickets upon release.
+
+**Pilot ticket — Report unknown file counts accurately.** Load a legacy checkpoint with no file evidence. The text and JSON reports must distinguish an unknown count from a measured zero. Also verify a known positive count and confirm the report exposes no private paths. Link the tests and sanitized output in the PR. The example number above is illustrative.
+
+After the manual pilot, evaluate an opt-in Crosstalk integration that reads an assigned ticket, prepares a branch and draft PR, and attaches check results. Require explicit authorization for publishing changes. Keep automatic merges out of the pilot.
+
+## M4 · Show what needs attention
+
+Use the same local report for the terminal and morning summary. Show each task's owner, dependency, latest evidence, last quota observation and wake time. Put a blocked question or failed check first. Test narrow and wide terminals, stale readings, zero capacity, and a resumed job. Opening the report must make zero model calls. Keep prompts, personal information and raw logs out of shared reports.
+
+## M5 · Field trial
+
+Start with private, read-only inputs and local drafts. No automatic sends, applications, deployments or trades.
+
+| Workload | Useful output | Measure |
+| --- | --- | --- |
+| Website sales | Deduplicated prospects with a specific site issue and contact source | Accepted leads, approved sends and actual replies tracked separately |
+| Job search | Matched openings and tailored drafts | Drafts accepted and time spent correcting them |
+| Project research | Findings with supporting sources and open questions | Claims verified on review |
+| Market monitoring | Unusual moves from a supplied dataset with timestamp and baseline | Confirmed findings and false alarms |
+
+Keep a workflow only if it preserves quality and reduces time or interventions against the single-agent comparison. Stop the trial for an unintended external action, duplicate edit or false completion. Defer more integrations until the failure is understood.
+
+## Reusing the workflow across products
+
+Start with an [idea test](.github/ISSUE_TEMPLATE/idea-test.md). Track the buyer, evidence, budget and next decision in a private project when relevant. Services, digital goods and physical products can use the same test without a code branch. Move to the [engineering workflow](#m35--ship-a-change-through-review) only when the experiment needs a software change. Use a common board across repositories when useful. Keep buyer identities, financial details and correspondence private.

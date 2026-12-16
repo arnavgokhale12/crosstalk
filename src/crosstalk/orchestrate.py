@@ -12,6 +12,11 @@ the secondary does substantial work until depleted. Readings older than 10 minut
 --wake arms one local wake timer after a pause for capacity; --wake-at HH:MM schedules the goal
 without starting any agent now (see docs/wake.md).
 
+Completion (see docs/verification.md): a write step completes only with `VERIFIED: pass ...` from its
+executor (lead, delegated or rework) and, with --check "argv", only after that user-selected command
+exits 0 in the project. Fail, unclear, missing, timeout or a missing command pause the run and keep the
+changes; resume re-runs only the check.
+
 Agents are the real local CLIs, started with argv + stdin and normal permissions:
   claude -p --permission-mode plan|acceptEdits --output-format text      (prompt on stdin)
   codex exec --sandbox read-only|workspace-write -C <project> ... -       (prompt on stdin)
@@ -26,7 +31,9 @@ import json
 import os
 import queue
 import re
+import shlex
 import shutil
+import signal
 import subprocess
 import sys
 import tempfile
@@ -65,13 +72,44 @@ MAX_REWORKS = 1                 # executor retries after a failed review
 SUMMARY_LEN = 400
 DECISIONS_KEPT = 40
 DEPTH_ENV = 'CROSSTALK_RUN_DEPTH'
-QUOTA_RE = re.compile(r'usage limit|rate[ _-]?limit|quota|too many requests|\b429\b|limit reached|'
-                      r'hit your [\w -]{0,20}limit|out of credits|insufficient credits', re.I)
+# Provider limit notices as the CLIs print them (line-anchored; never a bare "429" or "rate limit"
+# that a failing test or the agent's own prose may contain). Searched only in a short reply without
+# report lines (exit 0) or in the last lines of stdout/stderr (nonzero exit); see provider_limit().
+PROVIDER_LIMIT_RE = re.compile(
+    r"^[\s■⚠!>*•-]*(?:error:?\s*|\[error\]\s*)?(?:"
+    r"claude ai usage limit reached"
+    r"|you(?:'|’)?ve (?:hit|reached) your (?:[\w-]+ ){0,2}limit"
+    r"|you have (?:hit|reached) your (?:[\w-]+ ){0,2}limit"
+    r"|(?:5[- ]?hour|weekly|session|opus|usage) limit reached"
+    r"|quota exceeded|insufficient_quota|credit balance is too low"
+    r"|you(?:'|’)?re out of (?:credits|extra usage)"
+    r"|(?:stream error:\s*)?exceeded retry limit, last status: 429"
+    r"|api error: 429\b.*rate_limit_error"
+    r")", re.I | re.M)
+QUOTA_RE = PROVIDER_LIMIT_RE    # compatibility alias
+REPORT_RE = re.compile(r'^[\s>*_`-]*(?:SUMMARY|VERIFIED|VERDICT|ACK|BLOCKED|NEXT)[*_`]*\s*:|"steps"\s*:', re.I | re.M)
+LIMIT_REPLY_MAX = 600           # exit 0: only a short reply without report lines can be a limit notice
+LIMIT_TAIL = 6                  # nonzero exit: last non-empty lines of stdout and stderr searched
+CLAUDE_EPOCH_RE = re.compile(r'usage limit reached\|(\d{10})\b', re.I)
+CHECK_TIMEOUT = 600.0           # default seconds for `--check`
+CHECK_TIMEOUT_MAX = 3600.0
 FIVE_H_RE = re.compile(r'hit your 5[- ]?hour limit', re.I)
 RESET_RE = re.compile(r'resets\s+(?:at\s+)?(\d{1,2})(?::(\d{2}))?\s*([ap]m)\b\s*(?:\(([^)]+)\))?', re.I)
 RESULT_LEN = 1500               # research answer kept for dependent steps
 SKIP_DIRS = {'.git', 'node_modules', '__pycache__', '.venv', 'venv', '.mypy_cache', '.pytest_cache', '.tox'}
 FP_MAX_FILES = 50_000
+TOUCH_MAX = 20                  # changed paths kept per step as handoff evidence
+TOUCH_PATH_LEN = 160
+# Return to the preferred lead (explicit --lead codex|claude; --no-return opts out; auto is sticky).
+# At a safe checkpoint (nothing in flight, more work to do) the preferred CLI gets the lead back when
+# both of its windows are fresh with known HEADROOM, or, once its known reset has passed but its usage
+# data is missing or stale, after one bounded read-only `ACK: lead` probe per reset. Never on an
+# unknown reset, never before the reset, never by polling: only when the run reaches a checkpoint.
+MAX_RETURNS = MAX_TRANSFERS     # automatic returns per run (counted apart from fallback transfers)
+MAX_PROBES = 2                  # read-only ACK probes per run (and at most one per known reset)
+PROBE_TIMEOUT = float(os.environ.get('CROSSTALK_PROBE_TIMEOUT', 300))
+UNSAFE_STATES = ('running', 'interrupted', 'unverified', 'reviewing', 'checking')
+WORK_STATES = ('pending', 'rework', 'review', 'check')
 
 
 WARN_TEXT = {'low': f'  ⚠ low (<= {WARN:g}%)', 'critical': f'  ⚠ <= {PROTECT:g}%: protected as lead',
@@ -103,6 +141,25 @@ def tag(text, name):
     return found[-1].strip().strip('*_` ') if found else ''
 
 
+_ACK_LINE = re.compile(r'^[\s>*_`-]*ACK[*_`]*\s*:(.*)$', re.I | re.M)
+_ACK_OK = re.compile(r'lead\.?(?:\s+taking over\.?)?', re.I)
+_NEGATIVE = re.compile(r"\b(?:NACK|declin\w*|refus\w*|reject\w*|cannot|can't|can\s+not|unable|"
+                       r"don't\s+accept|not\s+accept\w*)\b", re.I)
+
+
+def ack_lead(text):
+    """True only for an unambiguous lead acceptance (fail closed). Every `ACK:` line must be exactly
+    `ACK: lead` (or the legacy `ACK: lead. Taking over.`); conflicting ACKs, a BLOCKED line, trailing
+    words or punctuation (`lead declined`, `lead?`) or a negative anywhere in the reply reject it."""
+    text = text or ''
+    vals = [m.strip().strip('*_` ') for m in _ACK_LINE.findall(text)]
+    if not vals or not all(_ACK_OK.fullmatch(v) for v in vals):
+        return False
+    if re.search(r'^[\s>*_`-]*BLOCKED\b', text, re.I | re.M):
+        return False
+    return not _NEGATIVE.search(text)
+
+
 def hhmm(ts):
     return datetime.fromtimestamp(ts).strftime('%a %-I:%M%p').lower() if ts else '?'
 
@@ -127,6 +184,113 @@ def quota_reset(text, now=None):
         t += timedelta(days=1)
     ts = t.timestamp()
     return ts if ts - now <= 5.5 * 3600 else None
+
+
+def _tail(text, n=LIMIT_TAIL):
+    return [ln for ln in (text or '').splitlines() if ln.strip()][-n:]
+
+
+def provider_limit(code, out, err):
+    """The matched provider limit notice (clipped), or ''. Exit 0: only when the reply is short and has
+    no report lines (an agent discussing HTTP 429 is not a limit). Nonzero: only the last lines."""
+    if code == 0:
+        text = (out or '').strip()
+        if REPORT_RE.search(text) or len(text) > LIMIT_REPLY_MAX:
+            return ''
+        lines = _tail(text, 20) + _tail(err)
+    else:
+        lines = _tail(err) + _tail(out)
+    return clip(' | '.join(ln.strip() for ln in lines if PROVIDER_LIMIT_RE.search(ln)), 300)
+
+
+VERIFY_HEAD_RE = re.compile(r'\s*(pass(?:ed)?|ok|fail(?:ed|ure|s)?|unclear|unknown|not run|skipped|partial)\b\W*(.*)$',
+                            re.I | re.S)
+VERIFY_NEG_RE = re.compile(r"\b(?:fail\w*|errors?|not (?:run|pass\w*|verified|tested)|did ?n[o'’]t|could ?n[o'’]t|"
+                           r"unable|skipp\w*|unclear|unknown|partial\w*|broken|todo)\b", re.I)
+VERIFY_ZERO_RE = re.compile(r'\b(?:0|no|zero) (?:fail\w*|errors?)\b', re.I)
+
+
+def verify_outcome(value):
+    """Structured `VERIFIED:` outcome -> pass | fail | unclear | missing. Only a value that starts with
+    pass/passed/ok and reports no failure counts as pass (legacy free text like "tests pass" is unclear)."""
+    v = (value or '').strip()
+    if not v:
+        return 'missing'
+    m = VERIFY_HEAD_RE.match(v)
+    if not m:
+        return 'unclear'
+    head = m.group(1).lower()
+    if head.startswith('fail'):
+        return 'fail'
+    if head in ('pass', 'passed', 'ok'):
+        return 'unclear' if VERIFY_NEG_RE.search(VERIFY_ZERO_RE.sub('', m.group(2))) else 'pass'
+    return 'unclear'
+
+
+def parse_check(cmd, timeout=None):
+    """The user-selected check from `--check "argv string"`: shlex-split, later run without a shell."""
+    try:
+        argv = shlex.split(cmd or '')
+    except ValueError as e:
+        raise Refused(f'--check: cannot parse the command ({e})')
+    if not argv:
+        raise Refused('--check: empty command')
+    try:
+        t = CHECK_TIMEOUT if timeout is None else float(timeout)
+    except (TypeError, ValueError):
+        raise Refused('--check-timeout: not a number')
+    if not 0 < t <= CHECK_TIMEOUT_MAX:          # also rejects nan and inf
+        raise Refused(f'--check-timeout: must be more than 0 and at most {CHECK_TIMEOUT_MAX:g} seconds')
+    return dict(argv=argv, timeout=t, source='user --check', set_at=time.time())
+
+
+def check_text(chk):
+    return f'{" ".join(shlex.quote(a) for a in chk["argv"])} (timeout {chk["timeout"]:g}s)'
+
+
+def kill_group(p):
+    try:
+        os.killpg(p.pid, signal.SIGKILL)
+    except OSError:
+        pass
+    try:
+        p.wait(timeout=5)
+    except Exception:
+        pass
+
+
+def run_check(chk, project, on_start=None):
+    """Run the user's check in the project: argv, no shell, no stdin, output discarded (never logged),
+    finite timeout (its whole process group is killed). -> dict(status=pass|fail|timeout|missing|error,
+    exit, secs)."""
+    t0 = time.time()
+    env = dict(os.environ, **{DEPTH_ENV: '1'})
+    try:
+        p = subprocess.Popen(chk['argv'], cwd=str(project), stdin=subprocess.DEVNULL, stdout=subprocess.DEVNULL,
+                             stderr=subprocess.DEVNULL, env=env, shell=False, start_new_session=True)
+    except FileNotFoundError:
+        return dict(status='missing', exit=None, secs=0.0)
+    except OSError as e:
+        return dict(status='error', exit=None, secs=0.0, err=type(e).__name__)
+    if on_start:
+        on_start(p)
+    try:
+        code = p.wait(timeout=chk['timeout'])
+    except subprocess.TimeoutExpired:
+        kill_group(p)
+        return dict(status='timeout', exit=None, secs=round(time.time() - t0, 1))
+    return dict(status='pass' if code == 0 else 'fail', exit=code, secs=round(time.time() - t0, 1))
+
+
+def verification_text(v):
+    """Agent-reported only vs independent (Crosstalk ran the user's check)."""
+    rep = v.get('reported') or 'missing'
+    c = v.get('check')
+    if not c:
+        return f'agent-reported only: {rep}'
+    code = f', exit {c["exit"]}' if c.get('exit') is not None else ''
+    moved = '; project files changed during the check (origin unknown)' if c.get('files_changed') else ''
+    return f'independent check {c["status"]}{code}, {c.get("secs", 0):g}s; agent reported {rep}{moved}'
 
 
 def mark_exhausted(agent, reset):
@@ -240,9 +404,9 @@ def _alive(pid):
     return True
 
 
-def fingerprint(project):
-    """Hash of (path, size, mtime) for project files; None if too large to tell."""
-    h, n = hashlib.sha256(), 0
+def file_state(project):
+    """{relpath: (size, mtime_ns)} for project files (one walk); None if too large to tell."""
+    seen = {}
     for root, dirs, files in os.walk(project):
         dirs[:] = sorted(d for d in dirs if d not in SKIP_DIRS)
         for f in sorted(files):
@@ -251,11 +415,55 @@ def fingerprint(project):
                 s = os.lstat(p)
             except OSError:
                 continue
-            h.update(f'{os.path.relpath(p, project)}\0{s.st_size}\0{s.st_mtime_ns}\n'.encode())
-            n += 1
-            if n > FP_MAX_FILES:
+            seen[os.path.relpath(p, project)] = (s.st_size, s.st_mtime_ns)
+            if len(seen) > FP_MAX_FILES:
                 return None
+    return seen
+
+
+def fingerprint(project, state=None):
+    """Hash of (path, size, mtime) for project files; None if too large to tell."""
+    state = file_state(project) if state is None else state
+    if state is None:
+        return None
+    h = hashlib.sha256()
+    for rel in sorted(state):
+        h.update(f'{rel}\0{state[rel][0]}\0{state[rel][1]}\n'.encode())
     return h.hexdigest()
+
+
+def files_changed(before, after):
+    """True when the project changed between two file_state() results (unknown counts as changed)."""
+    return before is None or after is None or before != after
+
+
+def touched(before, after, old=None):
+    """Bounded evidence of which paths changed (added, removed or modified), merged into `old`.
+    Paths only: never content, never who changed them. {'paths': [...], 'more': n, 'unknown': bool}."""
+    t = dict(paths=list((old or {}).get('paths') or []), more=int((old or {}).get('more') or 0),
+             unknown=bool((old or {}).get('unknown')))
+    if before is None or after is None:
+        t['unknown'] = True                        # too many files to tell which changed
+        return t
+    diff = sorted(p for p in set(before) | set(after) if before.get(p) != after.get(p))
+    for p in diff:
+        p = clip(p, TOUCH_PATH_LEN)
+        if p in t['paths']:
+            continue
+        if len(t['paths']) < TOUCH_MAX:
+            t['paths'].append(p)
+        else:
+            t['more'] += 1
+    return t
+
+
+def touched_text(t):
+    if not t:
+        return ''
+    shown = ', '.join(t.get('paths') or []) or '(none listed)'
+    more = f' +{t["more"]} more' if t.get('more') else ''
+    unk = '; some changes unlisted (project too large to compare)' if t.get('unknown') else ''
+    return f'{shown}{more}{unk} (origin unknown)'
 
 
 # ---------- usage health ----------
@@ -406,6 +614,124 @@ def choose_executor(size, lead, H, direct):
                   f'reserve for planning and reviews'), False
 
 
+# ---------- return to the preferred lead ----------
+
+def new_return(pref, no_return=False):
+    """Return intent for a new run: on only for an explicit --lead codex|claude without --no-return."""
+    on = pref in AGENTS and not no_return
+    return dict(enabled=on, preferred=pref if pref in AGENTS else None,
+                off=None if on else ('--no-return' if pref in AGENTS else '--lead auto keeps the current lead (sticky)'),
+                pending=False, window=None, reset_at=None, noted_at=None, since=None, gate=None, stopped=None,
+                probed=None, probes=0, returns=0, attempts=0, last=None, waiting='')
+
+
+def limit_info(agent, h, snap, blocks, now):
+    """(window, reset_at|None) for an agent that lost capacity: which window is limiting ('5h', 'weekly',
+    both, a quota failure in this run, or the CLI is unavailable) and when all of them have reset.
+    reset_at is None when any limiting window has no known reset (unknown is never a reset)."""
+    if not h.get('path'):
+        return 'CLI unavailable', None
+    parts, resets = [], []
+    b = (blocks or {}).get(agent)
+    if b is not None and (b == 0 or b > now):
+        parts.append('quota failure')
+        resets.append(b or None)
+    for key, label in ((agent, '5h'), (f'{agent}_wk', 'weekly')):
+        e = (snap or {}).get(key)
+        if not e or e.get('pct') is None:
+            continue
+        r = e.get('resets_at')
+        if r is not None and r <= now:
+            continue
+        if e.get('exhausted') or 100.0 - e['pct'] <= WARN:
+            parts.append(label)
+            resets.append(r)
+    if not parts:
+        return 'unknown window', None
+    return ' + '.join(parts), (None if any(r is None for r in resets) else max(resets))
+
+
+def windows_left(agent, snap, now):
+    """{'5h': % left | None, 'weekly': % left | None}; None = missing, stale or already reset (unknown)."""
+    W = {}
+    for key, label in ((agent, '5h'), (f'{agent}_wk', 'weekly')):
+        e = (snap or {}).get(key)
+        r = (e or {}).get('resets_at')
+        if (not e or e.get('pct') is None or (r is not None and r <= now)
+                or now - (e.get('seen_at') or 0) > FRESH):
+            W[label] = None
+        else:
+            W[label] = 0.0 if e.get('exhausted') else max(0.0, 100.0 - e['pct'])
+    return W
+
+
+def return_decision(ret, lead, H, snap, now):
+    """(action, why): 'return' (fresh headroom in both windows), 'probe' (known reset passed, usage data
+    missing or stale: one read-only ACK probe), 'wait' or 'off'. Pure: no call, no state change."""
+    if not ret or not ret.get('enabled'):
+        return 'off', f'automatic return off ({(ret or {}).get("off") or "not set for this run"})'
+    pref = ret['preferred']
+    if lead == pref:
+        return 'off', f'{pref} (preferred) leads'
+    if ret.get('stopped'):
+        return 'off', f'automatic return stopped: {ret["stopped"]}'
+    if (ret.get('returns') or 0) >= MAX_RETURNS:
+        return 'off', f'return limit reached ({MAX_RETURNS} per run); {lead} stays lead'
+    if ret.get('gate') and now < ret['gate']:
+        return 'wait', f'after a failed return, next attempt only after {hhmm(ret["gate"])}'
+    h = H[pref]
+    if not h['path']:
+        return 'wait', f'{pref} CLI not found'
+    if not usable(h):
+        return 'wait', f'{pref} is {h["status"]} ({h["note"]})'
+    W = windows_left(pref, snap, now)
+    low = [f'{k} {v:.0f}% left' for k, v in W.items() if v is not None and v < HEADROOM]
+    if low:
+        return 'wait', f'{pref} is below the {HEADROOM:g}% headroom ({", ".join(low)})'
+    if all(v is not None for v in W.values()):
+        if (ret.get('last') or {}).get('result') == 'pending':     # crash mid-call: never resent
+            return 'off', ('a previous return attempt was interrupted before its result was saved; '
+                           'not retried automatically (inspect, then pick a lead)')
+        return 'return', (f'{pref} has fresh capacity in both windows '
+                          f'(5h {W["5h"]:.0f}%, weekly {W["weekly"]:.0f}% left)')
+    unknown = ' and '.join(k for k, v in W.items() if v is None)
+    reset = ret.get('reset_at')
+    if not reset:
+        return 'wait', f'{pref} {unknown} usage is missing or stale and its reset is unknown: no probe'
+    if now < reset:
+        return 'wait', f'{pref} expected back after {hhmm(reset)} ({ret.get("window") or "limit"})'
+    if ret.get('probed') == reset:
+        return 'wait', f'{pref} was already probed once for the {hhmm(reset)} reset'
+    if (ret.get('probes') or 0) >= MAX_PROBES:
+        return 'off', f'probe limit reached ({MAX_PROBES} per run)'
+    return 'probe', (f'{pref} reset {hhmm(reset)} has passed and its {unknown} usage is missing or stale: '
+                     'one read-only ACK probe')
+
+
+def return_text(ret, lead, now=None):
+    """One status line for the return intent."""
+    if not ret:
+        return 'off (checkpoint predates automatic return)'
+    if not ret.get('enabled'):
+        return f'off ({ret.get("off") or "disabled"})'
+    pref = ret['preferred']
+    lim = ''
+    if ret.get('window'):
+        lim = f' · limiting: {ret["window"]}, expected reset ' + (hhmm(ret['reset_at']) if ret.get('reset_at')
+                                                                    else 'unknown')
+    last = ret.get('last') or {}
+    tail = f' · last attempt ({last.get("basis")}): {last.get("result")}' if last else ''
+    if ret.get('stopped'):
+        tail += f' · stopped: {ret["stopped"]}'
+    elif ret.get('gate'):
+        tail += f' · next attempt after {hhmm(ret["gate"])}'
+    if lead != pref:
+        wait = f' · {ret["waiting"]}' if ret.get('waiting') else ''
+        return (f'pending: {pref} (preferred) gets the lead back from {lead} at a safe checkpoint{lim}{wait}'
+                f'{tail} · returns {ret.get("returns", 0)}/{MAX_RETURNS}, probes {ret.get("probes", 0)}/{MAX_PROBES}')
+    return f'on: {pref} (preferred) leads; returns automatically after a fallback{lim}{tail}'
+
+
 # ---------- agent adapters ----------
 
 def build_argv(agent, path, role, project, outfile=None):
@@ -433,12 +759,15 @@ ROLE_TEXT = {
     'researcher': ('read-only. Do not modify files. Research exactly the current step and answer it. '
                    'End with lines `SUMMARY: <your answer>` and `NEXT: ...`.'),
     'executor': ('you implement exactly the current step, then verify it (run the relevant tests). '
-                 'End with lines `SUMMARY: ...`, `VERIFIED: ...` and `NEXT: ...`.'),
+                 'End with lines `SUMMARY: ...`, `VERIFIED: pass|fail|unclear - <what you ran and the result>` '
+                 'and `NEXT: ...`. Write `pass` only if every check you ran succeeded.'),
     'reviewer': ('read-only. Do not modify files. Review the current step as implemented in the working tree '
                  'against its instructions and the executor report. End with `VERDICT: pass` or '
                  '`VERDICT: fail` and a line `NOTES: ...`.'),
-    'transfer': ('read-only. The lead role for this run is being transferred to you. If you accept, reply with a '
-                 'line `ACK: lead` and one sentence. Do not start any work yet.'),
+    'transfer': ('read-only. The lead role for this run is being transferred to you. If you accept, reply with '
+                 'the exact line `ACK: lead` on its own line (nothing else on that line), then one short sentence '
+                 'on a separate line. If you do not accept, do not write an ACK line; reply `BLOCKED: <reason>`. '
+                 'Do not start any work yet.'),
 }
 
 
@@ -462,12 +791,15 @@ def prompt(role, st, step=None, extra=''):
                 lines.append(f'  [step {d["id"]}: {d["title"]}] {d.get("result") or d.get("summary") or "(no report)"}')
         if step.get('answer'):
             lines.append(f'Answer to your earlier BLOCKED question: {step["answer"]}')
+        if role == 'executor' and st.get('check'):
+            lines.append(f'After your reply, crosstalk runs the check the user selected: {check_text(st["check"])}. '
+                         'The step completes only if it passes.')
     if extra:
         lines.append(extra)
     return '\n'.join(lines) + '\n'
 
 
-def call(agent, path, role, text, project, rdir):
+def call(agent, path, role, text, project, rdir, timeout=None):
     """Run one agent turn. -> dict(ok, code, out, quota, timeout)."""
     outfile = None
     if agent == 'codex':
@@ -477,7 +809,7 @@ def call(agent, path, role, text, project, rdir):
     argv = build_argv(agent, path, role, project, outfile)
     try:
         p = subprocess.run(argv, input=text, capture_output=True, text=True, cwd=str(project),
-                           env=env, timeout=TIMEOUT)
+                           env=env, timeout=TIMEOUT if timeout is None else timeout)
         code, out, err, timeout = p.returncode, p.stdout, p.stderr, False
     except subprocess.TimeoutExpired as e:
         code, out, err, timeout = -1, e.stdout or '', e.stderr or '', True
@@ -495,16 +827,17 @@ def call(agent, path, role, text, project, rdir):
             os.unlink(outfile)
         except OSError:
             pass
-    quota = code != 0 and bool(QUOTA_RE.search(f'{out}\n{err}'))
-    return dict(ok=code == 0 and bool(out.strip()), code=code, out=out, err=clip(err, 300),
-                quota=quota, timeout=timeout)
+    limit = '' if timeout else provider_limit(code, out, err)
+    return dict(ok=code == 0 and bool(out.strip()) and not limit, code=code, out=out, err=clip(err, 300),
+                quota=bool(limit), limit=limit, timeout=timeout)
 
 
 def new_step(i, title, size='substantial', instructions='', kind='write', deps=None):
     return dict(id=i, title=clip(title, 120), size='small' if size == 'small' else 'substantial',
                 kind=kind, deps=list(deps if deps is not None else ([i - 1] if i > 1 else [])),
                 instructions=clip(instructions or title, 1500), state='pending', owner=None, summary='',
-                verified='', result='', attempts=0, fallbacks=0, reworks=0, wait='', force=None)
+                verified='', result='', attempts=0, fallbacks=0, reworks=0, wait='', force=None,
+                verification=None)
 
 
 def check_deps(i, raw):
@@ -564,6 +897,34 @@ def normalize(st):
             s.setdefault(k, v)
 
 
+def handoff_lines(st, step=None):
+    """Compact handoff evidence from the checkpoint (no new scans): completed steps, files changed
+    (origin unknown), checks, unresolved questions, last pause and next action. With `step`, only that
+    step's files and checks (for a resumed attempt)."""
+    steps = st.get('steps') or []
+    mine = [step] if step else steps
+    lines = []
+    done = [f'{s.get("id")}' for s in steps if s.get('state') == 'done']
+    if done and not step:
+        lines.append(f'completed steps (do not redo): {", ".join(done)}')
+    for s in mine:
+        if s.get('stopped') and s.get('state') != 'done':
+            lines.append(f'step {s.get("id")} last attempt stopped: {s["stopped"]}')
+        if s.get('touched'):
+            lines.append(f'step {s.get("id")} files changed so far: {touched_text(s["touched"])}')
+        if s.get('verification'):
+            lines.append(f'step {s.get("id")} checks: {verification_text(s["verification"])}')
+    if not step:
+        for s in steps:
+            if s.get('state') == 'blocked' and s.get('blocked'):
+                lines.append(f'step {s.get("id")} unresolved question: {clip(s["blocked"], 200)}')
+    lp = st.get('last_pause') or {}
+    if lp.get('reason'):
+        lines.append(f'previous pause: {clip(lp["reason"], 240)}' + (f'; next was: {clip(lp["next"], 160)}'
+                                                                     if lp.get('next') else ''))
+    return lines
+
+
 # ---------- the coordinator ----------
 
 class Coordinator:
@@ -576,12 +937,15 @@ class Coordinator:
         self.wake_fn = wake_fn          # (project, at|None) -> exit code; default: wake.arm in the background
 
     # --- usage ---
-    def healths(self, st=None):
-        now = time.time()
+    def snapshot(self):
         try:
-            snap = self.snap_fn() or {}
+            return self.snap_fn() or {}
         except Exception:
-            snap = {}
+            return {}
+
+    def healths(self, st=None, snap=None):
+        now = time.time()
+        snap = self.snapshot() if snap is None else snap
         blocks = (st or {}).get('blocks', {})
         return {a: health(a, snap, now, blocks, self.which) for a in AGENTS}
 
@@ -618,7 +982,11 @@ class Coordinator:
 
     def block(self, st, agent, r=None):
         """Quota failure: block the agent for this run; a confirmed 5-hour limit is reported to usage."""
-        text = f'{r.get("out", "")}\n{r.get("err", "")}' if r else ''
+        text = f'{r.get("limit", "")}\n{r.get("out", "")}\n{r.get("err", "")}' if r else ''
+        m = CLAUDE_EPOCH_RE.search(text)          # "Claude AI usage limit reached|<epoch>"
+        if m and time.time() < int(m.group(1)) <= time.time() + 8 * 86400:
+            st['blocks'][agent] = int(m.group(1))
+            return
         if FIVE_H_RE.search(text):
             reset = quota_reset(text)
             mark_exhausted(agent, reset)
@@ -635,18 +1003,113 @@ class Coordinator:
                   and 100 - e['pct'] <= WARN]
         st['blocks'][agent] = min(resets) if resets else 0   # 0: blocked for the rest of this run
 
-    def agent_call(self, st, agent, role, text):
+    def agent_call(self, st, agent, role, text, timeout=None):
         h = self.healths(st)[agent]
         if not h['path']:
             return dict(ok=False, code=-1, out='', err=f'{agent} CLI not found', quota=False, timeout=False)
         st['owner'] = agent
         self.save(st)
-        return call(agent, h['path'], role, text, self.project, self.rdir)
+        return call(agent, h['path'], role, text, self.project, self.rdir, timeout=timeout)
+
+    # --- return to the preferred lead ---
+    def track(self, st, H=None, snap=None):
+        """Persist the return intent: which window limits the preferred CLI and its expected reset
+        (recorded whenever it is low/critical/out/missing, also when both CLIs are down and the run
+        pauses), and whether a return is pending (someone else leads)."""
+        ret = st.get('return')
+        if not ret or not ret.get('enabled'):
+            return
+        snap = self.snapshot() if snap is None else snap
+        H = H or self.healths(st, snap)
+        pref, now, changed = ret['preferred'], time.time(), False
+        h = H[pref]
+        if h['status'] in ('low', 'critical', 'exhausted', 'missing'):
+            window, reset = limit_info(pref, h, snap, st.get('blocks', {}), now)
+            if (window, reset) != (ret.get('window'), ret.get('reset_at')):
+                ret.update(window=window, reset_at=reset, noted_at=now)
+                changed = True
+        pending = st.get('lead') != pref
+        if pending and not ret.get('pending'):
+            ret.update(pending=True, since=now, waiting='')
+            self.decide(st, f'return: {pref} is preferred; {st["lead"]} leads meanwhile ('
+                            f'{ret.get("window") or "capacity"} limiting, expected reset '
+                            f'{hhmm(ret["reset_at"]) if ret.get("reset_at") else "unknown"}); '
+                            f'{pref} gets the lead back at a safe checkpoint once it has capacity (--no-return: off)')
+            changed = True
+        elif not pending and ret.get('pending'):
+            ret.update(pending=False, waiting='')
+            changed = True
+        if changed:
+            self.save(st)
+
+    def maybe_return(self, st, H, snap):
+        """At a safe checkpoint (nothing in flight, no partial or unverified work, more work to do) give
+        the lead back to the preferred CLI. Requires an exact `ACK: lead` (read-only, bounded). On any
+        failure the current, healthy lead stays and the failure is saved; nothing is retried blindly."""
+        ret = st.get('return')
+        if not ret or not ret.get('enabled') or st['lead'] == ret.get('preferred'):
+            return
+        if getattr(self, 'inflight', None) or getattr(self, 'halt', None):
+            return
+        steps = st['steps']
+        done = {s.get('id') for s in steps if s['state'] == 'done'}
+        ready = [s for s in steps if s['state'] in WORK_STATES and all(d in done for d in s.get('deps') or [])]
+        if steps and (any(s['state'] in UNSAFE_STATES for s in steps) or not ready):
+            return                       # unsafe checkpoint or no runnable work: never a return for nothing
+        now = time.time()
+        action, why = return_decision(ret, st['lead'], H, snap, now)
+        if action not in ('return', 'probe'):
+            ret['waiting'] = clip(why, 200)
+            return
+        pref, cur = ret['preferred'], st['lead']
+        probe = action == 'probe'
+        ret['attempts'] = (ret.get('attempts') or 0) + 1
+        ret.update(waiting='', last=dict(at=now, basis='probe after reset' if probe else 'fresh usage',
+                                         result='pending', why=clip(why, 200)))
+        if probe:
+            ret['probed'] = ret.get('reset_at')
+            ret['probes'] = (ret.get('probes') or 0) + 1
+        self.decide(st, f'return: {why}; asking {pref} to take the lead back from {cur} (read-only, exact ACK)')
+        self.save(st)            # persisted first: a crash, resume or wake never repeats this attempt
+        reason = f'returning the lead to the preferred {pref} ({why})'
+        extra = '\n'.join([f'Reason: {reason}.'] + [f'Handoff: {ln}' for ln in handoff_lines(st)])
+        r = self.agent_call(st, pref, 'transfer', prompt('transfer', st, extra=extra), timeout=PROBE_TIMEOUT)
+        st['owner'] = None
+        if r['ok'] and ack_lead(r['out']):
+            st['lead'] = pref
+            ret['returns'] = (ret.get('returns') or 0) + 1
+            ret.update(pending=False, gate=None)
+            ret['last']['result'] = 'acknowledged'
+            st.setdefault('warned', {}).pop(pref, None)
+            self.decide(st, f'lead returned {cur} -> {pref} (preferred; {clip(why, 120)}); acknowledged; '
+                            f'{cur} keeps its remaining capacity as secondary')
+            self.save(st)
+            return
+        what = self.failure(pref, 'return ACK', r) if not r['ok'] else f'{pref} replied without an exact `ACK: lead`'
+        if r['quota']:
+            self.block(st, pref, r)
+            until = st['blocks'].get(pref)
+            window, reset = limit_info(pref, dict(path=True), self.snapshot(), st['blocks'], time.time())
+            ret.update(window=window, reset_at=reset, noted_at=time.time())
+            if until and until > time.time():
+                ret['gate'] = until
+                after = f'next attempt only after {hhmm(until)}'
+            else:
+                ret['stopped'] = f'{pref} hit a provider limit with an unknown reset during the return'
+                after = 'automatic return stopped for this run'
+        else:
+            ret['stopped'] = clip(what, 200)
+            after = 'automatic return stopped for this run'
+        ret['last']['result'] = clip(f'failed: {what}', 240)
+        self.decide(st, f'return failed: {clip(what, 160)}; {cur} stays lead; {after}')
+        self.save(st)
 
     # --- entry points ---
     def start(self, goal, lead='auto', dry=False, direct=False, fresh=False, parallel=True,
-              wake=False, wake_at=None):
+              wake=False, wake_at=None, check=None, check_timeout=None, no_return=False):
         guard()
+        self.check = parse_check(check, check_timeout) if check is not None else None
+        self.no_return = bool(no_return)
         old = load_state(self.project)
         if old and old.get('status') != 'done' and not fresh:
             raise Refused(f'an unfinished run exists ({old.get("status")}: {clip(old.get("goal"), 80)}). '
@@ -680,6 +1143,7 @@ class Coordinator:
             self.decide(st, why + (' · direct mode: no delegation, serial' if direct else
                                    '' if st['parallel'] else ' · parallel disabled'))
             self.warn_capacity(st, H)
+            self.track(st, H)            # initial fallback: persist the return intent before any call
             self.save(st)
             rc = self.loop(st, cont=False)
         return self.after_pause(st, rc)
@@ -688,7 +1152,9 @@ class Coordinator:
         return dict(version=2, project=str(self.project), goal=goal, preferred=pref, direct=direct,
                     parallel=parallel, lead=lead or (pref if pref in AGENTS else DEFAULT_LEAD), owner=None,
                     running={}, status='planning', pause_reason='', next='plan the goal', steps=[], decisions=[],
-                    transfers=0, blocks={}, created_at=time.time(), wake=bool(wake), wake_armed=False)
+                    transfers=0, blocks={}, created_at=time.time(), wake=bool(wake), wake_armed=False,
+                    check=getattr(self, 'check', None),
+                    **{'return': new_return(pref, getattr(self, 'no_return', False))})
 
     def archive(self):
         os.replace(self.rdir / 'state.json', self.rdir / f'state.{int(time.time())}.json')
@@ -703,6 +1169,7 @@ class Coordinator:
             st.update(provisional_lead=True, scheduled=bool(scheduled))
             self.decide(st, why)
             self.warn_capacity(st, H)
+            self.track(st, H)            # both down: the preferred CLI's limiting window and reset are kept
             st.update(status='paused', pause_reason=clip(reason, 400), next=nxt)
             self.decide(st, f'paused before planning: {clip(reason, 200)}')
             self.save(st)
@@ -757,11 +1224,15 @@ class Coordinator:
             return False
         return True
 
-    def resume(self, dry=False, cont=False, answer=None):
+    def resume(self, dry=False, cont=False, answer=None, check=None, check_timeout=None):
         guard()
+        chk = parse_check(check, check_timeout) if check is not None else None
         st = load_state(self.project)
         if not st:
             raise Refused('no run checkpoint for this project; start one with `crosstalk run "goal"`')
+        if chk and not dry:
+            st['check'] = chk
+            self.decide(st, f'check set by you for remaining write steps: {check_text(chk)}')
         if st['status'] == 'done':
             self.out('run already finished: ' + clip(st['goal'], 120))
             return 0
@@ -772,10 +1243,25 @@ class Coordinator:
         nxt = next((s for s in st['steps'] if s['state'] != 'done'), None)
         if dry:
             self.out(f'dry run: would continue as {st["lead"]} lead; next: {st.get("next") or "plan"}')
+            self.out(f'  return: {return_text(st.get("return"), st["lead"])}')
+            ret = st.get('return')
+            if ret and ret.get('enabled') and st['lead'] != ret.get('preferred'):
+                snap = self.snapshot()
+                action, why = return_decision(ret, st['lead'], H, snap, time.time())
+                self.out('  at the next safe checkpoint: ' + {
+                    'return': f'would ask {ret["preferred"]} for `ACK: lead` (read-only) to take the lead back: {why}',
+                    'probe': f'would send one bounded read-only ACK probe to {ret["preferred"]}: {why}'}.get(
+                        action, f'no return yet: {why}'))
             if nxt and nxt['state'] in ('interrupted', 'running') and not cont:
                 self.out('  step was interrupted mid-write: resume needs --continue-interrupted after you inspect it')
+            chk = chk or st.get('check')
+            if nxt and nxt['state'] in ('unverified', 'check', 'checking'):
+                self.out(f'  step {nxt["id"]} is not verified: ' + (f'would re-run only your check: {check_text(chk)}'
+                         if chk else 'needs --check "..." or --continue-interrupted'))
             return 0
         with Lock(self.project):
+            if st.get('pause_reason'):         # handoff evidence for the incoming agent
+                st['last_pause'] = dict(reason=clip(st['pause_reason'], 400), next=clip(st.get('next'), 200))
             st['status'] = 'running' if st['steps'] else 'planning'
             st['pause_reason'] = ''
             st['scheduled'] = False
@@ -786,6 +1272,10 @@ class Coordinator:
     def dry_run(self, goal, pref, lead, why, H, direct, parallel=True, wake=False, wake_at=None, target=None):
         self.out(f'dry run: no agent is started and no checkpoint is written. Goal: {clip(goal, 120)}')
         self.out(f'• {why}')
+        chk = getattr(self, 'check', None)
+        self.out(f'• after each write, would run your check (not now): {check_text(chk)}' if chk else
+                 '• no --check: write steps rely on the agent-reported VERIFIED outcome')
+        self.out('• ' + self.return_plan(pref, lead, H))
         if wake_at:
             self.out(f'• --wake-at {wake_at}: would save a planning checkpoint and arm one background wake for '
                      f'{hhmm(target)}; no agent starts now. Then, once: crosstalk resume (never --continue-interrupted)')
@@ -822,6 +1312,21 @@ class Coordinator:
             self.out(f'• {o} is {H[o]["status"]}: single-CLI mode')
         return 0
 
+    def return_plan(self, pref, lead, H):
+        """Dry-run line: what automatic return would do for this run (nothing is called or written)."""
+        ret = new_return(pref, getattr(self, 'no_return', False))
+        if not ret['enabled']:
+            return f'return: off ({ret["off"]})'
+        h = H[pref]
+        if lead == pref:
+            return (f'return: on · {pref} leads; if it falls back to {other(pref)}, the lead returns to {pref} at a '
+                    'safe checkpoint once both its windows are fresh with headroom, or after one read-only ACK '
+                    'probe once its known reset has passed (--no-return: off)')
+        window, reset = limit_info(pref, h, self.snapshot(), {}, time.time())
+        return (f'return: on · {lead or "nobody"} leads now; {pref} (preferred) is {h["status"]}: limiting {window}, '
+                f'expected reset {hhmm(reset) if reset else "unknown (no probe on an unknown reset)"}; the lead '
+                f'returns to {pref} at a safe checkpoint once it has capacity')
+
     # --- main loop ---
     #
     # Concurrency model: this (coordinator) thread is the only one that reads or writes `st`
@@ -842,6 +1347,7 @@ class Coordinator:
                     st['lead'] = new
                     self.decide(st, why)
                     self.warn_capacity(st, H)
+                    self.track(st, H)
                 else:
                     self.ensure_lead(st)
                 self.plan(st)
@@ -858,11 +1364,16 @@ class Coordinator:
             self.out(f'checkpoint saved. Next: {st["next"]}. Continue with `crosstalk resume`.')
             return 2
         except KeyboardInterrupt:
+            p = getattr(self, 'check_proc', None)
+            if p is not None and p.poll() is None:
+                kill_group(p)             # never leave the user's check running unattended
             for s in st['steps']:
                 if s['state'] == 'running':
                     s['state'] = 'interrupted' if s['kind'] == 'write' else 'pending'
                 elif s['state'] == 'reviewing':
                     s['state'] = 'review'
+                elif s['state'] == 'checking':
+                    s['state'] = 'check'
             st.update(status='paused', owner=None, running={}, pause_reason='interrupted by user',
                       next='inspect the working tree, then `crosstalk resume`')
             self.save(st)
@@ -886,6 +1397,17 @@ class Coordinator:
                 s['state'] = 'pending'            # read-only: safe to run again
             elif s['state'] == 'reviewing':
                 s['state'] = 'review'
+            elif s['state'] in ('check', 'checking', 'unverified'):
+                if st.get('check'):
+                    s['state'] = 'check'          # re-run only the check; completed edits are not redone
+                elif s['state'] != 'unverified':
+                    s['state'] = 'unverified'
+                if s['state'] == 'unverified':
+                    if not cont:
+                        self.pause(st, f'{label} is not verified and kept its changes; inspect them',
+                                   'resume with --check "<command>" to verify independently, or '
+                                   '--continue-interrupted to let the executor finish')
+                    s.update(state=s.get('retry') or 'pending', resume_note=True)
             elif s['state'] == 'blocked' and answer:
                 s.update(state='pending', answer=clip(answer, 1000), blocked='')
 
@@ -919,7 +1441,11 @@ class Coordinator:
                 except queue.Empty:
                     continue
             del self.inflight[job['agent']]
+            pre = self.halt
             self.finish(st, job, r)
+            s = job['step']
+            if self.halt and self.halt is not pre and s['state'] in ('interrupted', 'unverified'):
+                s['stopped'] = clip(self.halt[0], 240)      # handoff: why this attempt stopped
 
     def refresh(self, st):
         st['running'] = {a: f'step {j["step"]["id"]} {j["kind"]} since {datetime.fromtimestamp(j["t0"]).strftime("%H:%M:%S")}'
@@ -938,9 +1464,9 @@ class Coordinator:
             H = self.healths(st)
             done = {s['id'] for s in st['steps'] if s['state'] == 'done'}
             writer = next((j for j in self.inflight.values() if j['write']), None)
-            order = sorted(st['steps'], key=lambda s: (s['state'] != 'review', s['id']))
+            order = sorted(st['steps'], key=lambda s: (s['state'] not in ('check', 'review'), s['id']))
             for s in order:
-                if s['state'] not in ('pending', 'rework', 'review'):
+                if s['state'] not in ('pending', 'rework', 'review', 'check'):
                     if s['state'] != 'blocked':
                         s['wait'] = ''
                     continue
@@ -948,6 +1474,13 @@ class Coordinator:
                 if missing:
                     s['wait'] = 'waiting on step ' + ', '.join(map(str, missing))
                     continue
+                if s['state'] == 'check':
+                    if writer:                       # the check never runs while anything writes
+                        s['wait'] = f'check waits: step {writer["step"]["id"]} is writing'
+                        continue
+                    self.launch_check(st, s)
+                    progressed = True
+                    break
                 if s['state'] == 'review':
                     lead = st['lead']
                     if s['owner'] == lead:
@@ -1012,17 +1545,19 @@ class Coordinator:
         role = {'research': 'researcher', 'execute': 'executor', 'rework': 'executor', 'review': 'reviewer'}[kind]
         label = self.label(st, s)
         if kind == 'review':
-            extra = f'Executor report: {s["summary"]} Verified: {s["verified"]}'
+            extra = (f'Executor report: {s["summary"]} Verified (as reported): {s["verified"]} · '
+                     f'Verification evidence: {verification_text(s.get("verification") or {})}')
         elif kind == 'rework':
             extra = f'Review notes to address: {s.get("notes", "")}'
         elif s.get('resume_note'):
-            extra = ('A previous attempt at this step was interrupted and may have left partial changes. '
-                     'Inspect the working tree first and finish the step; do not redo completed parts.')
+            extra = '\n'.join(['A previous attempt at this step was interrupted and may have left partial changes. '
+                               'Inspect the working tree first and finish the step; do not redo completed parts.']
+                              + [f'Handoff: {ln}' for ln in handoff_lines(st, s)])
         else:
             extra = ''
         write = role == 'executor'
         job = dict(kind=kind, step=s, agent=agent, write=write, t0=time.time(),
-                   fp0=fingerprint(self.project) if write else None)
+                   files0=file_state(self.project) if write else None)
         if kind == 'review':
             s['state'] = 'reviewing'
         else:
@@ -1043,6 +1578,58 @@ class Coordinator:
             self.results.put((job, r))
         threading.Thread(target=work, daemon=True).start()
 
+    def launch_check(self, st, s):
+        """Run the user's check (never agent text) as the only writer-class job: no write overlaps it."""
+        chk = st.get('check')
+        if not (isinstance(chk, dict) and chk.get('source') == 'user --check' and isinstance(chk.get('argv'), list)
+                and chk['argv'] and all(isinstance(a, str) for a in chk['argv'])):
+            s['state'] = 'unverified'
+            return self.stop(f'{self.label(st, s)}: the saved check was not set with --check; not run (not verified)',
+                             'resume with --check "<command>"')
+        chk = dict(chk, timeout=min(float(chk.get('timeout') or CHECK_TIMEOUT), CHECK_TIMEOUT_MAX))
+        job = dict(kind='check', step=s, agent='check', write=True, t0=time.time(), files0=file_state(self.project))
+        s.update(state='checking', wait='')
+        self.decide(st, f'{self.label(st, s)}: running your check: {check_text(chk)}')
+        self.inflight['check'] = job
+        self.refresh(st)
+
+        def started(p):
+            self.check_proc = p
+
+        def work():
+            try:
+                r = run_check(chk, self.project, on_start=started)
+            except BaseException as e:
+                r = dict(status='error', exit=None, secs=0.0, err=type(e).__name__)
+            self.results.put((job, r))
+        threading.Thread(target=work, daemon=True).start()
+
+    def complete_write(self, st, s, agent):
+        """A verified write: delegated work goes to the lead's review; the lead's own work is done."""
+        s['state'] = 'review' if agent != st['lead'] else 'done'
+
+    def finish_check(self, st, job, r):
+        s, label = job['step'], self.label(st, job['step'])
+        self.check_proc = None
+        after = file_state(self.project)
+        moved = files_changed(job['files0'], after)
+        if moved:
+            s['touched'] = touched(job['files0'], after, s.get('touched'))
+        ev = dict(status=r['status'], exit=r.get('exit'), secs=r.get('secs', 0.0), at=time.time(),
+                  files_changed=moved)
+        v = dict(s.get('verification') or {}, check=ev)
+        v['level'] = 'independent' if r['status'] == 'pass' else 'agent-reported'
+        s['verification'] = v
+        if r['status'] == 'pass':
+            self.complete_write(st, s, s['owner'])
+            return self.decide(st, f'{label}: your check passed ({ev["secs"]:g}s); ' + verification_text(v))
+        s['state'] = 'unverified'
+        what = {'fail': f'failed (exit {ev["exit"]})', 'timeout': 'timed out',
+                'missing': 'could not start (command not found)'}.get(r['status'], f'could not run ({r.get("err", "error")})')
+        self.stop(f'{label}: required check {what}; not marked complete, changes kept (verification failed); '
+                  'output is not recorded: run the check yourself to see it',
+                  'inspect and fix, then `crosstalk resume` (re-runs only the check; completed edits are not redone)')
+
     def stop(self, reason, nxt):
         """Stop dispatching; pause once in-flight calls have finished (their results are kept)."""
         if not self.halt:
@@ -1053,38 +1640,61 @@ class Coordinator:
         label = self.label(st, s)
         if kind == 'review':
             return self.finish_review(st, s, agent, r, label)
-        changed = job['write'] and (job['fp0'] is None or fingerprint(self.project) != job['fp0'])
+        if kind == 'check':
+            return self.finish_check(st, job, r)
+        changed = False
+        if job['write']:
+            after = file_state(self.project)
+            changed = files_changed(job['files0'], after)
+            if changed:
+                s['touched'] = touched(job['files0'], after, s.get('touched'))
         retry_state = 'rework' if kind == 'rework' else 'pending'
+        # file changes are described neutrally: the agent, you or another tool may have made them
+        moved = f'project files changed during {label} (origin unknown)'
         if r['ok']:
             blocked = tag(r['out'], 'BLOCKED')
             summary, verified = tag(r['out'], 'SUMMARY'), tag(r['out'], 'VERIFIED')
             if blocked and changed:
                 s['state'] = 'interrupted'
-                self.stop(f'{agent} blocked on {label} after changing files: {blocked}',
+                self.stop(f'{agent} is BLOCKED on {label}: {blocked}; {moved}',
                           'inspect the working tree, then `crosstalk resume --continue-interrupted`')
             elif blocked:
                 s.update(state='blocked', blocked=clip(blocked, 300))
                 self.decide(st, f'{label}: {agent} is BLOCKED ({clip(blocked, 100)}); independent work continues')
-            elif not summary or (job['write'] and not verified):
+            elif not summary:
                 s['state'] = 'interrupted' if changed else retry_state
                 need = 'SUMMARY/VERIFIED' if job['write'] else 'SUMMARY'
                 self.stop(f'{label}: {agent} reply lacks {need} lines; not marked complete',
                           'check the step, then `crosstalk resume`' + (' --continue-interrupted' if changed else ''))
+            elif not job['write']:
+                s.update(summary=clip(summary), force=None, resume_note=False, state='done',
+                         result=clip(summary, RESULT_LEN))
+                self.decide(st, f'{label}: {agent} answered (read-only)')
             else:
-                s.update(summary=clip(summary), force=None, resume_note=False)
-                if job['write']:
-                    s['verified'] = clip(verified, 200)
-                    s['state'] = 'review' if agent != st['lead'] else 'done'
-                    self.decide(st, f'{label}: {agent} finished · verified: {clip(s["verified"], 80)}')
+                outcome = verify_outcome(verified)
+                s.update(summary=clip(summary), verified=clip(verified, 200), force=None,
+                         verification=dict(reported=outcome, level='agent-reported', check=None))
+                if outcome != 'pass':
+                    s.update(state='unverified' if changed else retry_state, retry=retry_state)
+                    said = f'VERIFIED: {clip(verified, 80)}' if verified else 'no VERIFIED line'
+                    self.stop(f'{label}: verification {outcome} ({agent} reported {said}); not marked complete'
+                              + ('; changes kept' if changed else ''),
+                              'inspect and fix, then `crosstalk resume`'
+                              + (' with --check "<command>" or --continue-interrupted' if changed else ''))
+                elif st.get('check'):
+                    s.update(state='check', resume_note=False)
+                    self.decide(st, f'{label}: {agent} reports VERIFIED pass; your check runs next')
                 else:
-                    s.update(state='done', result=clip(summary, RESULT_LEN))
-                    self.decide(st, f'{label}: {agent} answered (read-only)')
+                    s['resume_note'] = False
+                    self.complete_write(st, s, agent)
+                    self.decide(st, f'{label}: {agent} finished · verified (agent-reported only): '
+                                    f'{clip(s["verified"], 80)}')
             return
         s['state'] = 'interrupted' if changed else retry_state
         if r['quota']:
             self.block(st, agent, r)
             if changed:
-                return self.stop(f'{agent} hit a quota limit during {label} after changing files; not retrying blindly',
+                return self.stop(f'{agent} hit a provider limit during {label}; {moved}; not retrying blindly',
                                  'inspect the working tree, then `crosstalk resume --continue-interrupted`')
             fb, H = other(agent), self.healths(st)
             if kind != 'rework' and s['fallbacks'] < MAX_FALLBACKS and self.can_execute(st, fb, s, H) \
@@ -1093,7 +1703,7 @@ class Coordinator:
                 s['force'] = fb
                 self.decide(st, f'{label}: {agent} hit a quota limit before changing files; falling back to {fb}')
                 return
-        self.stop(self.failure(agent, label, r) + ('; files changed' if changed else ''),
+        self.stop(self.failure(agent, label, r) + (f'; {moved}' if changed else ''),
                   'fix the cause, then `crosstalk resume`' + (' --continue-interrupted' if changed else ''))
 
     def finish_review(self, st, s, lead, r, label):
@@ -1118,26 +1728,32 @@ class Coordinator:
     def ensure_lead(self, st):
         """Before new work: keep the lead down to WARN; hand over at <= WARN only to known headroom,
         at <= PROTECT to any healthy CLI (with ACK); otherwise pause and protect what is left."""
-        H = self.healths(st)
+        snap = self.snapshot()
+        H = self.healths(st, snap)
         self.warn_capacity(st, H)
+        self.track(st, H, snap)          # kept at 5%/2% too, even when both are down and the run pauses
         cur = st['lead']
         new, why = choose_lead(st['preferred'], H, current=cur)
         if new is None:
             self.pause(st, why, 'wait for capacity, then `crosstalk resume`')
         if new != cur:
             self.transfer(st, new, f'{cur} is {H[cur]["status"]} ({pct(H[cur])})')
+            return
+        self.maybe_return(st, H, snap)   # a healthy fallback lead hands back only at a safe checkpoint
 
     def transfer(self, st, new, reason):
         if st['transfers'] >= MAX_TRANSFERS:
             self.pause(st, f'lead transfer limit reached ({MAX_TRANSFERS}); {reason}',
                        'pick a lead and `crosstalk resume`')
-        r = self.agent_call(st, new, 'transfer', prompt('transfer', st, extra=f'Reason: {reason}.'))
-        if not (r['ok'] and re.match(r'lead\b', tag(r['out'], 'ACK'), re.I)):   # exact `ACK: lead`
+        extra = '\n'.join([f'Reason: {reason}.'] + [f'Handoff: {ln}' for ln in handoff_lines(st)])
+        r = self.agent_call(st, new, 'transfer', prompt('transfer', st, extra=extra))
+        if not (r['ok'] and ack_lead(r['out'])):   # exact `ACK: lead`, fail closed
             self.pause(st, f'{new} did not acknowledge the lead transfer ({reason})',
                        'confirm the lead, then `crosstalk resume`')
         st['transfers'] += 1
         old, st['lead'] = st['lead'], new
         self.decide(st, f'lead transferred {old} -> {new} ({reason}); acknowledged')
+        self.track(st)
         self.save(st)
 
     def plan(self, st):
@@ -1195,6 +1811,9 @@ def status(project, out=print, snap_fn=None):
     if st.get('wake'):
         out('wake:   ' + ('armed once for this run (`crosstalk wake status`)' if st.get('wake_armed')
                           else 'opt-in; arms once after a pause for capacity'))
+    out(f'return: {return_text(st.get("return"), st["lead"])}')
+    out('check:  ' + (f'{check_text(st["check"])}, selected by you; output not recorded' if st.get('check') else
+                      'none: write steps rely on agent-reported verification only'))
     for a, what in sorted((st.get('running') or {}).items()):
         out(f'running: {a} on {what}')
     for i, s in enumerate(st['steps'], 1):
@@ -1207,6 +1826,10 @@ def status(project, out=print, snap_fn=None):
             out(f'       BLOCKED: {clip(s["blocked"], 140)}  (answer with `crosstalk resume --answer "..."`)')
         if s.get('summary'):
             out(f'       {clip(s["summary"], 140)}')
+        if s.get('verification'):
+            out(f'       verification: {verification_text(s["verification"])}')
+        if s.get('touched') and s['state'] != 'done':
+            out(f'       files changed: {touched_text(s["touched"])}')
     out(f'next:   {st.get("next") or "-"}')
     out('recent decisions:')
     for d in st['decisions'][-6:]:
@@ -1234,23 +1857,37 @@ def main(argv):
     r.add_argument('--wake-at', metavar='HH:MM',
                    help='schedule this goal: save a planning checkpoint now, start no agent, and arm one local '
                         'wake that resumes it at HH:MM (or "YYYY-MM-DD HH:MM"), local time')
+    r.add_argument('--no-return', action='store_true',
+                   help='with --lead codex|claude: keep a fallback lead instead of returning the lead to your '
+                        'preferred CLI after its reset (auto is always sticky)')
     s = sub.add_parser('status', help='show the checkpoint for this project')
     z = sub.add_parser('resume', help='continue a paused run without redoing completed steps')
     z.add_argument('--dry-run', action='store_true')
     z.add_argument('--continue-interrupted', action='store_true',
                    help='after you inspected partial changes, let the executor finish an interrupted step')
     z.add_argument('--answer', help='answer for BLOCKED steps (otherwise a note added to every prompt)')
+    for p in (r, z):
+        p.add_argument('--check', metavar='"ARGV"',
+                       help='your own check command (e.g. "python3 -m pytest -q"), run in the project after each '
+                            'write step, before it completes: shlex-split, no shell, output not recorded, never on '
+                            '--dry-run. A failure, timeout or missing command blocks completion')
+        p.add_argument('--check-timeout', type=float, metavar='SECS',
+                       help=f'seconds before the check is killed and counts as failed (default {CHECK_TIMEOUT:g}, '
+                            f'max {CHECK_TIMEOUT_MAX:g})')
     for p in (r, s, z):
         p.add_argument('--project', default='.', help='project directory (default: current)')
     a = ap.parse_args(argv)
     try:
         if a.cmd == 'status':
             return status(a.project)
+        if getattr(a, 'check', None) is None and getattr(a, 'check_timeout', None) is not None:
+            raise Refused('--check-timeout needs --check')
         c = Coordinator(a.project)
         if a.cmd == 'run':
             return c.start(a.goal, a.lead, a.dry_run, a.direct, a.fresh, parallel=not a.no_parallel,
-                           wake=a.wake, wake_at=a.wake_at)
-        return c.resume(a.dry_run, a.continue_interrupted, a.answer)
+                           wake=a.wake, wake_at=a.wake_at, check=a.check, check_timeout=a.check_timeout,
+                           no_return=a.no_return)
+        return c.resume(a.dry_run, a.continue_interrupted, a.answer, check=a.check, check_timeout=a.check_timeout)
     except Refused as e:
         print(f'crosstalk: {e}', file=sys.stderr)
         return 1

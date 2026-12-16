@@ -30,7 +30,7 @@ sc = json.loads(Path(os.environ['FAKE_SCENARIO']).read_text())
 seq = (sc.get(f'{agent}:{role}:{step}') or sc.get(f'{role}:{step}') or sc.get(f'{agent}:{role}')
        or sc.get(role) or [{}])
 r = seq[min(n, len(seq) - 1)]
-out, code = r.get('out', 'SUMMARY: ok\nVERIFIED: tests pass\nNEXT: none'), r.get('code', 0)
+out, code = r.get('out', 'SUMMARY: ok\nVERIFIED: pass - tests pass\nNEXT: none'), r.get('code', 0)
 if r.get('barrier'):          # wait until `need` processes reached the same barrier: proves overlap
     bar = Path(os.environ['FAKE_BAR'])
     (bar / f'{r["barrier"]}.{agent}.{os.getpid()}').write_text('x')
@@ -82,9 +82,11 @@ class Base(unittest.TestCase):
         (t / 'bar').mkdir()
         self.env = {'FAKE_LOG': str(self.log), 'FAKE_SCENARIO': str(self.scn), 'CROSSTALK_STATE_DIR': str(self.statedir),
                     'FAKE_BAR': str(t / 'bar')}
-        self._old = {k: os.environ.get(k) for k in list(self.env) + ['CROSSTALK_RUN_DEPTH']}
+        cleared = ['CROSSTALK_RUN_DEPTH', 'CROSSTALK_CLAUDE_BIN', 'CROSSTALK_CODEX_BIN']
+        self._old = {k: os.environ.get(k) for k in list(self.env) + cleared}
         os.environ.update(self.env)
-        os.environ.pop('CROSSTALK_RUN_DEPTH', None)
+        for k in cleared:
+            os.environ.pop(k, None)
         self.installed = set()
         self.install('codex', 'claude')
         self.scenario({'planner': [{'out': PLAN}], 'reviewer': [{'out': 'looks right\nVERDICT: pass\nNOTES: ok'}],

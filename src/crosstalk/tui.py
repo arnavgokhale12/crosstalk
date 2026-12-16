@@ -351,6 +351,104 @@ def banner_line(snap, now, lead=None):
     return f'{BANNER_STYLE[b[0]]} {b[1]} {RESET}' if b else None
 
 
+# ---------- back-after-reset banner (passive, in memory, per viewer) ----------
+
+RESTORED_FOR = 90        # seconds the "capacity restored" line stays up
+PASSED_FOR = 20          # seconds the "reset time passed · awaiting usage" line stays up
+RECOVER_HOLD = 5         # healthy readings must hold this long before we call it restored (debounce)
+RESTORE_COOLDOWN = 600   # at most one "restored" line per agent in this window (flapping)
+RETURN_STYLE = {'restored': f'{CSI}1;38;2;74;222;128m', 'passed': DIM}
+
+
+class ReturnWatch:
+    """Remembers, per viewer and only in memory, which agent this viewer saw low (<=5%, protected
+    or confirmed exhausted), and says when it is back. Healthy needs both 5h and weekly fresh and >5%."""
+
+    def __init__(self):
+        self.low = {}        # who -> {key: (resets_at, seen_at)} of the limiting windows last seen low
+        self.ok_since = {}   # who -> first time the current run of healthy readings was seen
+        self.passed = set()  # agents whose "reset time passed" line was already shown this episode
+        self.last_restored = {}
+        self.shown = None    # (kind, who, text, until)
+
+    @staticmethod
+    def _fresh(e, now):
+        return (isinstance(e, dict) and e.get('pct') is not None and e.get('resets_at')
+                and e['resets_at'] > now and e.get('seen_at') is not None
+                and 0 <= now - e['seen_at'] <= STALE_AFTER)
+
+    def observe(self, snap, now):
+        snap = snap or {}
+        for who in ('codex', 'claude'):
+            keys = (who, f'{who}_wk')
+            low = {}
+            for k in keys:
+                e = _usable(snap.get(k), now)
+                if e and 100.0 - e['pct'] <= WARN_AT:
+                    low[k] = (e.get('resets_at'), e.get('seen_at'))
+            if low:
+                self.low[who] = low
+                self.ok_since.pop(who, None)
+                self.passed.discard(who)
+                if self.shown and self.shown[1] == who:
+                    self.shown = None
+                continue
+            seen = self.low.get(who)
+            if not seen:
+                continue
+            ents = [snap.get(k) for k in keys]
+            newer = all(isinstance(snap.get(k), dict) and (snap[k].get('seen_at') or 0) > (s or 0)
+                        for k, (_, s) in seen.items())
+            healthy = newer and all(self._fresh(e, now) and 100.0 - e['pct'] > WARN_AT for e in ents)
+            if healthy:
+                start = self.ok_since.setdefault(who, now)
+                if now - start >= RECOVER_HOLD:
+                    del self.low[who]
+                    self.ok_since.pop(who, None)
+                    self.passed.discard(who)
+                    last = self.last_restored.get(who)
+                    if last is None or not 0 <= now - last < RESTORE_COOLDOWN:
+                        self.last_restored[who] = now
+                        rem = [100.0 - e['pct'] for e in ents]
+                        self.shown = ('restored', who, (rem[0], rem[1]), now + RESTORED_FOR)
+                    elif self.shown and self.shown[1] == who:
+                        self.shown = None
+                continue
+            self.ok_since.pop(who, None)
+            resets = [r for r, _ in seen.values()]
+            if (who not in self.passed and resets and all(resets) and now >= max(resets)
+                    and not (self.shown and self.shown[0] == 'restored')):
+                self.passed.add(who)
+                self.shown = ('passed', who, None, now + PASSED_FOR)
+
+    def line(self, now, cols):
+        if not self.shown or now >= self.shown[3]:
+            self.shown = None
+            return None
+        kind, who, rem, _ = self.shown
+        name = NAME[who]
+        if kind == 'restored':
+            pct = [f'{r:.0f}%' for r in rem]
+            opts = [f'● {name} capacity restored · 5h {pct[0]} left · wk {pct[1]} left',
+                    f'● {name} capacity restored · 5h {pct[0]} · wk {pct[1]}',
+                    f'● {name} back · 5h {pct[0]} · wk {pct[1]}', f'● {name} back']
+        else:
+            opts = [f'○ {name} reset time passed · awaiting usage', f'○ {name} reset passed · awaiting usage',
+                    f'○ {name} reset passed']
+        txt = next((o for o in opts if len(o) + 2 <= cols), opts[-1])
+        return f'{RETURN_STYLE[kind]} {txt} {RESET}'
+
+
+def return_line(view_state, snap, now, cols):
+    """Viewer-local return banner row, or None. Never raises."""
+    try:
+        w = view_state.setdefault('returns', ReturnWatch())
+        w.observe(snap, now)
+        return w.line(now, cols)
+    except Exception:
+        return None
+
+
 def compose(d, cols, rows, view_state, body, now=None, snap=None, lead=None):
     """The full screen as exactly `rows` lines, each at most `cols` wide. Updates view_state['scroll']."""
     now = time.time() if now is None else now
@@ -377,7 +475,10 @@ def compose(d, cols, rows, view_state, body, now=None, snap=None, lead=None):
         warn = banner_line(snap, now, lead)
         if warn:
             head.append(warn)                        # just below the rule, above the messages
-        if rows < len(head) + len(foot) + 3:         # tiny pane: keep the title, drop the rest of the header
+        back = return_line(view_state, snap, now, cols)
+        if back and rows >= len(head) + len(foot) + 4:
+            head.append(back)                        # below the lead warning; dropped first when short
+        if rows < len(head) + len(foot) + 3:        # tiny pane: keep the title, drop the rest of the header
             head = ([head[0]] + ([warn] if warn and rows >= len(foot) + 3 else [])
                     + ([head[2]] if scroll and rows >= len(foot) + 4 + bool(warn) else []))
         room = max(0, rows - len(head) - len(foot))
