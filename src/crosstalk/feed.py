@@ -48,6 +48,19 @@ def _clip(t, n=MAX_TEXT):
     return t if len(t) <= n else t[:n] + ' …'
 
 
+def _unjson(text):
+    """Structured answers (codex exec --output-schema) read better as lines than as raw JSON."""
+    t = text.strip()
+    if t.startswith('{') and t.endswith('}'):
+        try:
+            d = json.loads(t)
+            if isinstance(d, dict):
+                return '\n'.join(f'{k.replace("_", " ")}: {v}' for k, v in d.items() if v not in ('', None))
+        except Exception:
+            pass
+    return text
+
+
 def _noise(text):
     return not text or text.startswith(NOISE_PREFIXES) or 'Caveat: The messages below' in text
 
@@ -55,6 +68,20 @@ def _noise(text):
 def _one_line(s, n=220):
     s = re.sub(r'\s+', ' ', str(s)).strip()
     return s[:n] + (' …' if len(s) > n else '')
+
+
+def _codex_step(raw):
+    """Codex wraps tool use in small scripts; show the command itself, not the wrapper."""
+    raw = str(raw)
+    m = re.search(r'\bcmd\s*:\s*(["\'`])(.*?)(?<!\\)\1', raw, re.S)
+    if m:
+        return _one_line(m.group(2).replace('\\n', ' '))
+    if 'write_stdin' in raw:
+        return 'waiting on a running command'
+    m = re.search(r'tools\.(\w+?)__(\w+)', raw)
+    if m:
+        return _one_line(f"{m.group(1)}: {m.group(2)} " + re.sub(r'^.*?\(\{', '', raw)[:160])
+    return _one_line(raw)
 
 
 def _cached(path, fn):
@@ -85,9 +112,10 @@ def _parse_codex(lines, state):
                 continue
             if p.get('role') == 'user':
                 frm = 'claude' if text.startswith(FROM_CLAUDE) else 'you'
+                state.setdefault('peer', frm)
                 out.append(dict(at=at, frm=frm, to='codex', kind='say', text=_clip(text)))
             elif p.get('role') == 'assistant':
-                out.append(dict(at=at, frm='codex', to='you', kind='say', text=_clip(text)))
+                out.append(dict(at=at, frm='codex', to=state.get('peer', 'you'), kind='say', text=_clip(_unjson(text))))
         elif t == 'response_item' and p.get('type') in ('custom_tool_call', 'function_call'):
             raw = p.get('input') or p.get('arguments') or ''
             if isinstance(raw, dict):
@@ -101,7 +129,7 @@ def _parse_codex(lines, state):
             except Exception:
                 pass
             kind = 'call' if CLAUDE_CALL.search(str(raw)) else 'work'
-            out.append(dict(at=at, frm='codex', to=None, kind=kind, text=_one_line(raw)))
+            out.append(dict(at=at, frm='codex', to=None, kind=kind, text=_codex_step(raw)))
         elif t == 'event_msg' and p.get('type') == 'token_count':
             tok = ((p.get('info') or {}).get('last_token_usage') or {}).get('input_tokens')
             if tok:
@@ -242,9 +270,20 @@ def timeline(hours=36, limit=None):
     now = time.time()
     status = {}
     for who in ('you', 'codex', 'claude'):
-        last = max((e['at'] for e in events if e['frm'] == who), default=0)
-        limited = any(e['kind'] == 'limit' and e['at'] >= last - 5 for e in events if e['frm'] == who)
-        status[who] = dict(last=last, active=now - last < 90, limited=limited and now - last >= 90)
+        mine = [e for e in events if e['frm'] == who]
+        last = mine[-1]['at'] if mine else 0
+        limited = any(e['kind'] == 'limit' and e['at'] >= last - 5 for e in mine)
+        active = now - last < 90
+        since, doing = None, None
+        if active and who != 'you':
+            since = last
+            for e in reversed(mine):          # walk back while the agent kept going without a long pause
+                if since - e['at'] > 120:
+                    break
+                since = e['at']
+            step = next((e for e in reversed(mine) if e['kind'] == 'work'), None)
+            doing = step['text'] if step and step['at'] >= since else None
+        status[who] = dict(last=last, active=active, limited=limited and not active, since=since, doing=doing)
     if limit:
         events = events[-limit:]
     return dict(now=now, events=events, status=status, codex_context_tokens=codex_tokens)

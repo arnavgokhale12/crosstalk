@@ -12,7 +12,7 @@ from datetime import datetime
 
 from . import feed
 
-RGB = {'you': (150, 165, 175), 'codex': (52, 199, 140), 'claude': (232, 128, 88), 'script': (180, 150, 220)}
+RGB = {'you': (150, 165, 175), 'codex': (96, 165, 250), 'claude': (232, 128, 88), 'script': (180, 150, 220)}
 NAME = {'you': 'You', 'codex': 'Codex', 'claude': 'Claude', 'script': 'Script', None: ''}
 HOURS = 12
 CSI = '\x1b['
@@ -101,7 +101,18 @@ def header(d, width, show_work, only_hand):
     mode = 'Codex↔Claude only' if only_hand else ('all + work' if show_work else 'messages')
     title = f'{CSI}1mcrosstalk{RESET}  ' + '  '.join(parts) + f'   {note}'
     keys = f'{DIM}[w] work  [h] handoffs  [j/k] scroll  [g] latest  [q] quit · {mode} · {datetime.now():%-I:%M:%S %p}{RESET}'
-    return [title, keys, DIM + '─' * width + RESET]
+    lines = [title, keys]
+    for who in ('codex', 'claude'):
+        st = d['status'][who]
+        if st.get('since'):
+            secs = int(now - st['since'])
+            dur = f'{secs // 60}m {secs % 60:02d}s' if secs >= 60 else f'{secs}s'
+            spin = '◐◓◑◒'[int(now * 2) % 4]
+            head = f'{spin} {NAME[who]} working ({dur})'
+            room = max(0, width - len(head) - 4)
+            doing = (' · ' + st['doing'][:room]) if st.get('doing') and room > 10 else ''
+            lines.append(f'{fg(who, True)}{head}{RESET}{DIM}{doing}{RESET}')
+    return lines + [DIM + '─' * width + RESET]
 
 
 def main():
@@ -135,6 +146,8 @@ def main():
                 sys.stdout.write(f'{CSI}H{CSI}2J' + '\n'.join(s for s in screen) + RESET)
                 sys.stdout.flush()
                 dirty = False
+            if d is not None and any(st.get('since') for st in d['status'].values()):
+                dirty = True
             r, _, _ = select.select([sys.stdin], [], [], 0.5)
             if r:
                 ch = os.read(fd, 8).decode(errors='ignore')

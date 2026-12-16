@@ -1,7 +1,7 @@
 <!doctype html><html lang=en><meta charset=utf-8><meta name=viewport content="width=device-width,initial-scale=1">
 <title>crosstalk · live</title>
 <style>
-:root{--you:#5b6770;--codex:#0f7b5f;--claude:#c15f3c;--bg:#f4f3ee;--ink:#15232b;--line:#e1ded4}
+:root{--you:#5b6770;--codex:#2563c9;--claude:#c15f3c;--bg:#f4f3ee;--ink:#15232b;--line:#e1ded4}
 *{box-sizing:border-box}body{margin:0;font:15px/1.5 -apple-system,system-ui,sans-serif;background:var(--bg);color:var(--ink)}
 header{position:sticky;top:0;z-index:3;background:#15232b;color:#fff;padding:10px 3vw;display:flex;gap:14px;align-items:center;flex-wrap:wrap}
 header h1{font-size:17px;margin:0 auto 0 0}
@@ -18,7 +18,7 @@ main{max-width:1000px;margin:0 auto;padding:14px 3vw 120px}
 .bubble{background:#fff;border:1px solid var(--line);border-left:5px solid var(--c);border-radius:12px;padding:10px 14px;white-space:pre-wrap;overflow-wrap:anywhere}
 .from-you{--c:var(--you)}.from-script{--c:#8b6fc0}.from-codex{--c:var(--codex)}.from-claude{--c:var(--claude)}
 .handoff .bubble{background:linear-gradient(90deg,#fff 0,#fff 85%,#fff7ef)}
-.handoff.from-codex .bubble{background:#effaf5}.handoff.from-claude .bubble{background:#fdf3ee}
+.handoff.from-codex .bubble{background:#eef4ff}.handoff.from-claude .bubble{background:#fdf3ee}
 .bubble.long{max-height:220px;overflow:hidden;position:relative;cursor:pointer}
 .bubble.long::after{content:"click to expand";position:absolute;left:0;right:0;bottom:0;padding:26px 14px 8px;background:linear-gradient(#fff0,#fff 60%);font-size:12px;color:#7a868c;font-weight:600}
 .work{display:grid;grid-template-columns:118px 1fr;gap:12px;margin:2px 0;font:12.5px/1.45 ui-monospace,SFMono-Regular,Menlo,monospace;color:#55636a}
@@ -33,7 +33,7 @@ main{max-width:1000px;margin:0 auto;padding:14px 3vw 120px}
 <header><h1>crosstalk</h1>
 <span class=who id=w-you><span class=dot></span><span style="color:#cbd5da">You</span></span>
 <span class=who id=w-codex><span class=dot></span>Codex <small id=codex-note></small></span>
-<span class=who id=w-claude><span class=dot></span>Claude</span></header>
+<span class=who id=w-claude><span class=dot></span>Claude <small id=claude-note></small></span></header>
 <div class=controls>
  <label><input type=checkbox id=show-work checked> Show work steps (commands, files, searches)</label>
  <label><input type=checkbox id=only-handoffs> Only messages between Codex and Claude</label>
@@ -81,7 +81,11 @@ function status(d){for(const w of ['codex','claude']){const s=d.status[w],el=doc
   el.classList.toggle('active',s.active);el.classList.toggle('limited',s.limited&&!s.active);
   el.title=s.last?'last activity '+tm(s.last):'no activity';}
  document.getElementById('w-you').classList.toggle('active',d.status.you.active);
- const tok=d.codex_context_tokens;document.getElementById('codex-note').textContent=d.status.codex.limited?'· out of tokens':tok?`· context ${Math.round(tok/1000)}k tokens/step`:'';
+ const dur=s=>{const x=Math.round(d.now-s);return x>=60?`${Math.floor(x/60)}m ${String(x%60).padStart(2,'0')}s`:`${x}s`;};
+ const tok=d.codex_context_tokens,cs=d.status.codex,ls=d.status.claude;
+ document.getElementById('codex-note').textContent=cs.since?`· working ${dur(cs.since)}`:cs.limited?'· out of tokens':tok?`· context ${Math.round(tok/1000)}k tokens/step`:'';
+ document.getElementById('claude-note').textContent=ls.since?`· working ${dur(ls.since)}`:'';
+ document.getElementById('w-codex').title=cs.doing||'';document.getElementById('w-claude').title=ls.doing||'';
  document.getElementById('updated').textContent='Updated '+new Date().toLocaleTimeString([], {hour:'numeric',minute:'2-digit',second:'2-digit'});}
 async function tick(){try{const d=await (await fetch('/feed',{cache:'no-store'})).json();status(d);render(d);}catch(e){document.getElementById('updated').textContent='Feed offline: is crosstalk web still running?';}}
 tick();setInterval(tick,4000);
