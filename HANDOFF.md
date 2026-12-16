@@ -35,3 +35,6 @@ Codex to Claude under a simulated quota drop transferred once. The marker crosse
 - Codex reviewed and installed the local update. Claude implemented and tested it. New coordinated runs with an explicit lead can return at a safe checkpoint after acknowledgment. Both directions passed offline tests and installed dry runs. A real reset and return remains unobserved. The viewer restarted once and only observes. See README for --wake and --no-return.
 - Two of three overnight jobs finished unattended. The report job paused for tool permissions. After inspection, report test fixes and isolation of fake CLI paths, Claude finished the existing checkpoint. All 315 tests passed and the coordinator independently verified exit 0. Both older rehearsal reports show unknown for missing file evidence.
 - Next work is the M3 matched comparison. Preserve failures and distinguish fallback transfers from returns when counting handoffs. No token savings claim yet. No new timer, push or deployment.
+
+## M3 pilot complete · December 16
+All nine runs passed, with complete usage data. See [results](docs/pilot.md). Single-agent lookup was fastest overall. Parallel scheduling saved 28.4% against the serial pair. Keep short lookups with one provider. The live data predates the stricter harness failure checks. Offline self-check passed after those changes.

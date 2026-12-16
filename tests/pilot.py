@@ -93,6 +93,9 @@ PLANNER = ('Planner instructions (coordinated runs): plan exactly two steps, bot
            "its own question's KEY=value pairs.")
 PAIR_RE = re.compile(r'\b([A-Z][A-Z0-9_]*[A-Z0-9])\s*=\s*`?(-?[\d_]+(?:\.\d+)?)')
 ROLE_RE = re.compile(r'^\[crosstalk run\] ROLE: (\w+)', re.M)
+WRITE_FLAGS = {('--sandbox', 'workspace-write'), ('--sandbox', 'danger-full-access'),
+               ('--permission-mode', 'acceptEdits'), ('--permission-mode', 'bypassPermissions')}
+WRITE_ARGS = {'--full-auto', '--dangerously-bypass-approvals-and-sandbox', '--dangerously-skip-permissions'}
 
 
 def schedule():
@@ -131,6 +134,14 @@ def check_answer(text, keys):
 def provider_of(argv):
     name = Path(str(argv[0])).name if argv else ''
     return name if name in orch.AGENTS else None
+
+
+def writes(argv, role):
+    """True if a provider call could write: executor role, write sandbox/permission mode or bypass flag."""
+    argv = [str(a) for a in argv]
+    return (role == 'executor' or any(a in WRITE_ARGS for a in argv)
+            or any((a, b) in WRITE_FLAGS for a, b in zip(argv, argv[1:]))
+            or any(a == f'{f}={v}' for a in argv for f, v in WRITE_FLAGS))
 
 
 def instrument(agent, argv):
@@ -194,9 +205,12 @@ class Recorder:
             return self.runner(argv, **kw)
         m = ROLE_RE.search(kw.get('input') or '')
         rec = dict(agent=agent, role=m.group(1) if m else 'single', t0=time.monotonic(), t1=None, code=None,
-                   usage=None, limit=False, timeout=False, capped=False)
+                   usage=None, limit=False, timeout=False, capped=False, refused=False)
         with self.lock:
             self.calls.append(rec)
+            if writes(argv, rec['role']):           # read-only pilot: never launch a write-capable call
+                rec.update(refused=True, t1=rec['t0'], code=-1)
+                return subprocess.CompletedProcess(argv, -1, '', 'pilot: write sandbox refused')
             if len(self.calls) > self.cap:
                 rec.update(capped=True, t1=rec['t0'], code=-1)
                 return subprocess.CompletedProcess(argv, -1, '', 'pilot: call cap reached')
@@ -214,14 +228,15 @@ class Recorder:
 def tokens(calls):
     out = {}
     for a in orch.AGENTS:
-        cs = [c for c in calls if c['agent'] == a and not c['capped']]
+        cs = [c for c in calls if c['agent'] == a and not c['capped'] and not c.get('refused')]
         if not cs:
             continue
         us = [c['usage'] for c in cs if c['usage']]
         tot = None
         if us:
             tot = {k: (None if any(u.get(k) is None for u in us) else sum(u[k] for u in us)) for k in us[0]}
-        out[a] = dict(calls=len(cs), with_usage=len(us), complete=len(us) == len(cs), totals=tot)
+        full = len(us) == len(cs) and all(v is not None for u in us for v in u.values())
+        out[a] = dict(calls=len(cs), with_usage=len(us), complete=full, totals=tot)
     return out
 
 
@@ -280,6 +295,8 @@ def failure(calls, st=None, exc=None):
     if exc:
         return f'exception:{type(exc).__name__}'
     for c in calls:
+        if c.get('refused'):
+            return 'write_refused'
         if c['limit']:
             return 'quota'
         if c['capped']:
@@ -334,10 +351,11 @@ def trial(task, mode, rev, runner, call_timeout, keep_failed=False):
         row['git_clean'] = False
     calls = rec.calls
     row['questions'] = answers
-    row['accepted'] = all(a['ok'] for a in answers) and row['git_clean']
     row['failure'] = failure(calls, st, exc)
+    row['accepted'] = all(a['ok'] for a in answers) and row['git_clean'] and row['failure'] is None
     row['calls'] = [dict(agent=c['agent'], role=c['role'], secs=round((c['t1'] or c['t0']) - c['t0'], 2),
-                         ok=not (c['code'] or c['limit'] or c['timeout'] or c['capped'])) for c in calls]
+                         ok=not (c['code'] or c['limit'] or c['timeout'] or c['capped'] or c['refused']))
+                    for c in calls]
     row['tokens'] = tokens(calls)
     row['overlap_s'] = overlap(calls)
     if st is not None:
@@ -361,6 +379,17 @@ def trial(task, mode, rev, runner, call_timeout, keep_failed=False):
     else:
         base.cleanup()
     return row
+
+
+def valid(row):
+    """A usable measurement: accepted and, for coordinated modes, the expected read plan and overlap."""
+    if not row.get('accepted') or row.get('failure'):
+        return False
+    return row['mode'] == 'single' or bool(row.get('plan_ok') and row.get('overlap_ok'))
+
+
+def exit_code(rows, planned=9):
+    return 0 if len(rows) == planned and all(valid(r) for r in rows) else 1
 
 
 def summarize(rows, planned):
@@ -392,7 +421,7 @@ def run_pilot(rev, runner, call_timeout, emit, keep_failed=False, only=None):
 
 # ---------- offline self-check ----------
 
-def fake_runner(wrong=False, limit=False, delay=0.3):
+def fake_runner(wrong=False, limit=False, delay=0.3, code=0, usage=None):
     def run(argv, input='', **kw):
         agent, role = provider_of(argv), (ROLE_RE.search(input or '') or [None, 'single'])[1]
         assert ('--json' in argv and '-o' in argv) if agent == 'codex' else 'json' in argv
@@ -407,20 +436,20 @@ def fake_runner(wrong=False, limit=False, delay=0.3):
             pairs = [f'{k}={v + (1 if wrong else 0)}' for _, keys in qs for k, v in keys.items()]
             text = 'NEXT: none\nSUMMARY: ' + '; '.join(pairs)
             time.sleep(delay)
-        code = 0
+        rc = code
         if limit:
-            text, code = "You've hit your usage limit. Try again later.", 1
+            text, rc = "You've hit your usage limit. Try again later.", 1
         if agent == 'codex':
             Path(argv[argv.index('-o') + 1]).write_text(text)
             out = '\n'.join(json.dumps(e) for e in (
                 {'type': 'thread.started'}, {'type': 'item.completed', 'item': {'type': 'agent_message', 'text': text}},
-                {'type': 'turn.completed', 'usage': {'input_tokens': 100, 'cached_input_tokens': 40,
-                                                     'output_tokens': 7}}))
+                {'type': 'turn.completed', 'usage': usage if usage is not None else
+                 {'input_tokens': 100, 'cached_input_tokens': 40, 'output_tokens': 7}}))
         else:
             out = json.dumps({'type': 'result', 'is_error': bool(limit), 'result': text,
                               'usage': {'input_tokens': 5, 'output_tokens': 7, 'cache_creation_input_tokens': 11,
                                         'cache_read_input_tokens': 13}})
-        return subprocess.CompletedProcess(argv, code, out, '')
+        return subprocess.CompletedProcess(argv, rc, out, '')
     return run
 
 
@@ -474,6 +503,62 @@ def self_check():
         out = []
         q = run_pilot(rev, fake_runner(limit=True, delay=0), 60, out.append, only={1, 2})
         assert len(q) == 1 and q[0]['failure'] == 'quota' and out[1]['event'] == 'stopped', out
+        assert exit_code(rows, 3) == 0 and exit_code(rows) == 1 and exit_code(q, 1) == 1
+
+        # nonzero provider exit fails acceptance even when the answer itself is right
+        e = run_pilot(rev, fake_runner(code=3, delay=0), 60, lambda r: None, only={1})[0]
+        assert e['questions'][0]['ok'] and e['failure'] == 'exit:3' and not e['accepted'], e
+        # a coordinated run that does not finish fails acceptance even with right step answers
+        real_load, real_main, ended = orch.load_state, orch.main, []
+
+        def main_then_pause(*a, **k):      # the run finishes for real; the pilot then reads a paused state
+            try:
+                return real_main(*a, **k)
+            finally:
+                ended.append(1)
+        orch.main = main_then_pause
+        orch.load_state = lambda *a, **k: (dict(real_load(*a, **k) or {}, status='paused') if ended
+                                           else real_load(*a, **k))
+        try:
+            r = run_pilot(rev, fake_runner(delay=0), 60, lambda r: None, only={2})[0]
+        finally:
+            orch.load_state, orch.main = real_load, real_main
+        assert all(x['ok'] for x in r['questions']) and r['failure'] == 'run:paused' and not r['accepted'], r
+
+        # missing token fields never count as complete
+        m = run_pilot(rev, fake_runner(delay=0, usage={'input_tokens': 9, 'output_tokens': 1}), 60,
+                      lambda r: None, only={1})[0]
+        assert m['accepted'] and not m['tokens']['codex']['complete'], m['tokens']
+        assert m['tokens']['codex']['totals']['cached_input'] is None
+        c = dict(agent='codex', capped=False, refused=False)
+        assert not tokens([dict(c, usage=None)])['codex']['complete']
+        assert not tokens([dict(c, usage=dict(input=1, cached_input=0, output=None))])['codex']['complete']
+        assert tokens([dict(c, usage=dict(input=1, cached_input=0, output=2))])['codex']['complete']
+
+        # the Recorder refuses any write-capable invocation without calling the runner
+        ran = []
+        rec = Recorder(lambda *a, **k: ran.append(a), 8)
+        ro = orch.build_argv('codex', 'codex', 'researcher', '/p', 'o')
+        for argv, inp in ((orch.build_argv('codex', 'codex', 'executor', '/p', 'o'), ''),
+                          (orch.build_argv('claude', 'claude', 'executor', '/p'), ''),
+                          (ro, '[crosstalk run] ROLE: executor\n'),
+                          (['codex', 'exec', '--sandbox=workspace-write', '-'], ''),
+                          (['claude', '-p', '--dangerously-skip-permissions'], ''),
+                          (['codex', 'exec', '--full-auto', '-'], '')):
+            p = rec.run(argv, input=inp)
+            assert p.returncode != 0 and rec.calls[-1]['refused'], argv
+        assert not ran and failure(rec.calls) == 'write_refused'
+        assert not writes(ro, 'researcher') and not writes(orch.build_argv('claude', 'claude', 'planner', '/p'),
+                                                           'planner')
+
+        # exit code: a mismatched read plan or missing expected overlap is not a valid measurement
+        assert all(valid(x) for x in rows)
+        assert not valid(dict(rows[1], plan_ok=False)) and not valid(dict(rows[2], overlap_ok=False))
+        assert not valid({k: v for k, v in rows[2].items() if k != 'plan_ok'})
+        nine = [dict(rows[i % 3]) for i in range(9)]
+        assert exit_code(nine) == 0
+        for b in (dict(rows[1], plan_ok=False), dict(rows[2], overlap_ok=False), dict(rows[0], failure='exit:1')):
+            assert exit_code(nine[:8] + [b]) == 1
     finally:
         os.environ['PATH'], orch.usage.snapshot, orch.mark_exhausted = saved
         bins.cleanup()
@@ -525,7 +610,7 @@ def main(argv=None):
     emit(dict(event='start', rev=rev[:12], rows=sorted(only) if only else 9, call_timeout=a.call_timeout,
               schedule=[f'{t}/{m}' for _, t, m in schedule()]))
     rows = run_pilot(rev, subprocess.run, a.call_timeout, emit, a.keep_failed, only)
-    return 0 if rows and all(r['accepted'] for r in rows) else 1
+    return exit_code(rows, len(only) if only else len(schedule()))
 
 
 if __name__ == '__main__':

@@ -2,7 +2,7 @@
 
 **Goal** — Give a task to two CLIs, leave the desk, and come back to a result you can verify or a clear explanation of what needs you.
 
-**Baseline, December 16, 2026** — At `8fe2ef5`, 210 offline tests passed. Crosstalk already schedules independent work, limits writes to one at a time, saves checkpoints and can set a one-time wake timer. A detached timer completed a sample job with stand-in agents. A live transfer between the two providers remains unverified. The [memory benchmark](docs/performance.md) measures the viewer. We have no measured token savings for coordinated work.
+**Baseline, December 16, 2026** — At `8fe2ef5`, 210 offline tests passed. Crosstalk already schedules independent work, limits writes to one at a time, saves checkpoints and can set a one-time wake timer. A detached timer completed a sample job with stand-in agents. At that revision a live transfer had yet to be verified. The [memory benchmark](docs/performance.md) measures the viewer. We have no measured token savings for coordinated work.
 
 ## Delivery order
 
@@ -10,7 +10,7 @@
 | --- | --- | --- | --- |
 | M1 · Trust the result | Passed offline | Verification evidence and quota classification | Every critical failure case below passes offline |
 | M2 · Resume safely | Passed with one intervention | A handoff that preserves progress after interruption | Both directions work in a disposable checkout without duplicate edits |
-| M3 · Measure the tradeoff | In progress | A local per-run report and a matched comparison | Publish results with failures and missing data included |
+| M3 · Measure the tradeoff | Pilot complete | A local per-run report and a matched comparison | Publish results with failures and missing data included |
 | M3.5 · Ship a change through review | Proposed alongside M3 | Ticket, branch, pull request, automated checks and QA evidence | One real ticket reaches main with passing checks and an auditable review |
 | M4 · Show what needs attention | Planned after M3 | A terminal summary and a morning report | A user can identify the result, blocker and next safe action without reading logs |
 | M5 · Field trial | Planned after M4 | Two weeks of real, bounded work | Decide which workflows to keep based on verified outcomes and cost |
@@ -39,7 +39,7 @@ Check both lead-written and delegated edits. Show the difference between an agen
 
 ## M3 · Measure the tradeoff
 
-December 16 · The [local report](docs/report.md) passed independent verification after an assisted recovery. Both preferred lead directions passed simulated return tests. The matched pilot and an observed live reset are still pending.
+December 16 · The [local report](docs/report.md) passed independent verification after an assisted recovery. Both preferred lead directions passed simulated return tests. The [matched pilot](docs/pilot.md) finished with nine passing trials. An observed live reset is still pending.
 
 Compare a single CLI, coordinated serial execution and coordinated parallel execution on the same three tasks. Use a fresh checkout of the same revision for each run, rotate order and keep the acceptance checks identical. Start with nine runs. Treat this as a pilot.
 

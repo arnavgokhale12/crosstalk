@@ -6,6 +6,7 @@ Run `crosstalk` to see each agent’s current turn, delegated work and remaining
 
 - [Roadmap and acceptance checks](ROADMAP.md) · Verification, recovery and the two-week field trial.
 - [Performance and memory](docs/performance.md) · Peak memory fell from 1,079 to 85 MiB in a local log benchmark.
+- [Nine live trials](docs/pilot.md) · Parallel scheduling took 28.4% less time than serial execution across three lookups. Standalone Codex was fastest overall.
 - [Parallel work and handoffs](#coordinated-runs-opt-in) · Independent research can run alongside an edit. Each dependent step waits for its inputs.
 - [Waiting for a reset](docs/wake.md) · Arm a one-time local timer for a paused job.
 
