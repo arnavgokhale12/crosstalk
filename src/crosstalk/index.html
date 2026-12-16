@@ -39,6 +39,10 @@ main{max-width:1000px;margin:0 auto;padding:14px 3vw 120px}
  <label><input type=checkbox id=only-handoffs> Only messages between Codex and Claude</label>
  <label>Show last <select id=hours><option value=3>3 hours</option><option value=12 selected>12 hours</option><option value=36>36 hours</option></select></label>
  <span id=updated></span>
+ <details><summary style="cursor:pointer">Help</summary>
+<p>This viewer reads local logs without starting agents. It recognizes Codex calls to <code>claude -p</code>, replies and messages tagged <code>[from Claude]</code>.</p>
+<p>In a trusted project, preview a coordinated run with <code>crosstalk run "goal" --dry-run</code>. Independent reads can overlap. Only one task writes at once. Check ownership and waiting steps with <code>crosstalk status</code>.</p>
+<p>Use <code>crosstalk resume</code> to continue from a saved checkpoint or <code>crosstalk wake status</code> to inspect a local timer. Running an agent consumes its quota.</p></details>
 </div>
 <main id=feed><p class=empty>Loading…</p></main>
 <button id=jump>↓ Latest</button>

@@ -1,8 +1,12 @@
 # crosstalk
 
-**Watch Codex CLI and Claude Code work together, live in your terminal.**
+**Follow Codex CLI and Claude Code in one local timeline, or give them a shared task.**
 
-If you run OpenAI's Codex CLI as a planner or reviewer and have it hand work to Claude Code (`claude -p ...`), the conversation between them is scattered across two log folders and two terminals. `crosstalk` merges them into one live timeline: what you tell each agent, every Codex → Claude handoff, Claude's reports back, and each command, edit and search along the way.
+Run `crosstalk` to see each agent’s current turn, delegated work and remaining usage. The viewer reads local logs and makes zero model calls. For a new coordinated job, `crosstalk run` starts CLI calls that consume their respective quotas.
+
+- [Performance and memory](docs/performance.md) · Peak memory fell from 1,079 to 85 MiB in a local log benchmark.
+- [Parallel work and handoffs](#coordinated-runs-opt-in) · Independent research can run alongside an edit. Each dependent step waits for its inputs.
+- [Waiting for a reset](docs/wake.md) · Arm a one-time local timer for a paused job.
 
 ![Codex on the left, crosstalk on the right, in one iTerm2 window](docs/side-by-side.png)
 
@@ -55,7 +59,15 @@ Keys in the terminal view: `w` show or hide work steps (commands, edits, searche
 | ▸ steps | each tool call, one line: commands, file edits, searches |
 | ■ limit | Codex reported a usage limit |
 
-The header shows who is active right now and how many input tokens Codex sends on each step. A large number means a long-running Codex conversation is re-reading its whole history every step, which is the usual reason Codex runs out of its limit before Claude does. Starting a fresh Codex chat (`/new`) resets it.
+The terminal header shows the remaining five-hour and weekly windows separately. The context count is a per-step measurement. It cannot tell you how much subscription capacity remains. A stale percentage is the last observation. A confirmed five-hour limit sets only that window to zero until reset.
+
+For Claude usage, configure a Claude Code status line command using the Python interpreter that has Crosstalk installed. If you already have a status line, preserve it and pass a copy of its JSON input to the hook.
+
+```sh
+python -m crosstalk.usage statusline
+```
+
+The hook caches quota metadata locally. Headless jobs can consume usage without refreshing it. Set `CROSSTALK_LEAD=claude` in the viewer environment if Claude usually leads your manual sessions.
 
 ## How it works
 
@@ -64,9 +76,71 @@ Both tools already keep local logs. `crosstalk` only reads them:
 - Codex CLI: `~/.codex/sessions/YYYY/MM/DD/rollout-*.jsonl` (respects `CODEX_HOME`)
 - Claude Code: `~/.claude/projects/<project>/<session>.jsonl` (respects `CLAUDE_CONFIG_DIR`)
 
-It never writes to them, never calls either agent and sends nothing over the network. `crosstalk web` listens on `127.0.0.1` only. Your logs contain your conversations, so don't screenshot or share the view without checking what's in it.
+The viewer leaves those logs intact and never calls either agent. `crosstalk web` listens on `127.0.0.1` only. Your logs contain your conversations, so don't screenshot or share the view without checking what's in it.
 
-The log formats are internal to each tool and can change between releases. If a new version stops showing something, open an issue with the tool version.
+## Working with both agents
+
+From a trusted project directory, preview the routing decision before starting a job. Neither CLI needs to be open in another window. The coordinator launches its own processes.
+
+```sh
+crosstalk run "Check the import path and update the parser tests" --dry-run
+crosstalk run "Check the import path and update the parser tests" --lead codex
+crosstalk status
+crosstalk resume --answer "Support both file formats"
+```
+
+## Coordinated runs (opt-in)
+
+1. **Plan.** The lead proposes up to eight steps. Each declares its size, whether it writes, and the earlier step IDs it needs. Missing dependencies default to the previous step. An invalid plan pauses.
+2. **Schedule.** Each agent can take one call at a time. Independent read-only tasks may overlap each other or one writer. Only one step writes at once. Dependent steps receive earlier answers. `crosstalk status` explains waits. Use `--no-parallel` for serial calls or `--direct` to keep the work with the lead.
+3. **Route.** Choose `--lead codex`, `--lead claude` or `--lead auto`. Auto compares remaining capacity using both windows, favoring Codex on a tie. The coordinator checks before dispatch. A transfer requires an exact `ACK: lead` line. Each run permits up to two transfers.
+4. **Conserve capacity.** Below 25% the lead favors delegating execution. At 5% the terminal warns and the coordinator looks for a successor with headroom. At 2% the lead is protected. A secondary can keep working until its capacity hits zero. Only coordinated jobs can manage dispatch. An in-flight request can still reach a limit. The viewer cannot intercept commands typed directly into another CLI.
+5. **Verify.** Research needs a summary. Edits also need a verification report. A lead reviews delegated changes in the working tree and can request one revision. Review does not automatically roll back edits.
+
+### Waiting for capacity
+
+Use `--wake` on a run to request one automatic resume after a capacity pause. Use `--wake-at` to queue a specific task for a local time. The background timer uses the computer’s clock and makes no model calls while waiting. Keep the computer signed in. Check `crosstalk wake status` to confirm that a timer was actually armed.
+
+```sh
+crosstalk run "Review the parser and update its tests" --lead codex --wake
+crosstalk wake status
+crosstalk wake cancel
+```
+
+For a separate job in a trusted project directory, pick one goal and try a dry run first.
+
+```sh
+crosstalk run "Compare saved job listings with my resume. Draft a shortlist only." --wake-at 08:00 --dry-run
+```
+
+Other useful goals include summarizing project notes, checking a local price history for unusual moves, or ranking leads from a supplied CSV. State which files to use and what to produce. A queued job runs only once. The timer does not restore an interactive chat, submit applications, send outreach or supply market data. Agents launched by a job retain their configured tool access.
+
+### Pauses and recovery
+
+- **Quota failure before any file changed**: that CLI is blocked for the run (until its reset when known), and the step falls back once to the other CLI. A confirmed 5-hour limit ("You've hit your 5-hour limit · resets 10:50pm (America/Chicago)") is also recorded through `usage.mark_exhausted` with that reset time, or with none if the message gives no reliable time. Weekly status is never inferred from it.
+- **`BLOCKED:` from a step that changed nothing**: independent steps keep running, then the run pauses. `crosstalk resume --answer "..."` passes the answer to the blocked step. Without a blocked step, the answer becomes a note in every prompt.
+- **Any other failure while calls are running**: no new work starts. The run waits for the running calls, records their results, then pauses.
+- **Quota failure, timeout or crash after files changed**: the step is marked `interrupted` and the run pauses. It is never retried blindly. Inspect the tree, then run `crosstalk resume --continue-interrupted`.
+- **Other errors, `BLOCKED:` after file changes, unusable plans, unclear verdicts and missing ACKs**: the run pauses with a reason and a next step.
+
+The coordinator supplies prompts over standard input in the project directory. Codex uses its workspace sandbox. Claude uses plan mode for reading and accepts file edits during execution. Check the permissions of your local tools before unattended work.
+
+```
+claude -p --permission-mode plan|acceptEdits --output-format text
+codex exec --sandbox read-only|workspace-write -C <project> --color never -o <tmp> -
+```
+
+- At most one call per CLI (two in total), at most one writing step, and one run per project (lock file). Agents get `CROSSTALK_RUN_DEPTH=1` and cannot start a nested run.
+- The checkpoint is stored in `${CROSSTALK_STATE_DIR:-${XDG_STATE_HOME:-~/.local/state}/crosstalk}/runs/<project>-<hash>/state.json`. Writes are atomic, the file is 0600 in a 0700 directory, and it sits outside the repo. It holds the goal, lead and owner, steps with bounded summaries and verification notes, the next action and the last 40 decisions. It never stores transcripts. `--fresh` archives an unfinished run and starts over.
+- Environment overrides: `CROSSTALK_CODEX_BIN`, `CROSSTALK_CLAUDE_BIN`, and `CROSSTALK_STEP_TIMEOUT` (seconds, default 3600).
+
+### Limits
+
+- Role rules (read-only, no delegation) are enforced only by the CLI permission modes and the depth guard. Nothing inspects what the agents actually do.
+- Quota failures are recognised from the exit code plus the error text. If a CLI changes its message, the failure is treated as an ordinary error and the run pauses.
+- Partial writes are detected from file sizes and mtimes, skipping `.git`, `node_modules`, virtualenvs and caches.
+- Codex refuses to run outside a git repository, and crosstalk does not override that.
+- Log formats and error messages can change. Quota readings may lag while the CLIs are running.
 
 ## License
 

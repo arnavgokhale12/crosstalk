@@ -1,0 +1,617 @@
+"""Opt-in local wake timer: `crosstalk wake` resumes one paused coordinated run ONCE, later.
+
+For when both CLIs are out of quota. A plain local timer (no AI): it waits on the OS clock,
+then calls the public `crosstalk resume` entry point once for one project. While waiting it makes
+no model calls, polls no tokens, reads nothing remote and changes no system service.
+
+  crosstalk wake [--at TIME | --in DURATION] [--background] [--dry-run] [--project DIR]
+  crosstalk wake status | cancel [--project DIR]
+
+Safety rules:
+- Only a checkpoint paused for capacity (quota / no usable CLI), or a not-yet-planned goal
+  scheduled with `crosstalk run --wake-at`, is eligible. Done, running, BLOCKED (a question),
+  interrupted / partial-edit and other pauses are refused; wake never passes
+  --continue-interrupted and never answers anything.
+- The checkpoint is hashed when armed; if it changed by fire time (other goal, edits), wake refuses.
+- Reset times come from --at/--in or from local quota windows (5h AND weekly; a window at
+  <= 2% left, or a confirmed limit, is out until its reset). Unknown or stale data is never
+  treated as a reset; a confirmed limit with no known reset counts as out, reset unknown.
+- `crosstalk run --wake` arms this once after a pause for capacity (see docs/wake.md).
+- Fires at most once: the job is marked `fired` before resume starts and is never retried.
+- One wake per project (lock file); refused inside a coordinated run or another wake.
+- Metadata lives next to the run checkpoint (private, 0600, outside the repo): wake.json,
+  wake.lock, wake.cancel, wake.log. The background process argv holds no goal, path or
+  secret; it finds its job through an environment variable.
+"""
+import argparse
+import hashlib
+import json
+import os
+import re
+import signal
+import subprocess
+import sys
+import tempfile
+import time
+from datetime import datetime, timedelta
+from pathlib import Path
+
+from . import usage
+
+AGENTS = ('codex', 'claude')
+WAKE_ENV = 'CROSSTALK_WAKE'           # set inside a wake job: no nested wake
+JOB_ENV = 'CROSSTALK_WAKE_JOB'        # background child finds its job file here (not argv)
+DEPTH_ENV = 'CROSSTALK_RUN_DEPTH'     # set by `crosstalk run` for its agents
+TICK = float(os.environ.get('CROSSTALK_WAKE_TICK', 10))   # seconds between clock checks
+BLOCK_BELOW = 2.0                     # % left in a window that counts as "out" until its reset
+                                      # (= orchestrate.PROTECT: the lead's protected floor)
+GRACE = 120                           # seconds added after an inferred reset
+EXPIRE_HOURS = 12.0                   # a wake that oversleeps past target+this does not fire
+MAX_AHEAD = 8 * 86400                 # weekly windows are 7 days
+JUMP = 60                             # seconds of unexplained clock change worth reporting
+UNSAFE_RE = re.compile(r'blocked|interrupt|files changed|changing files|acknowledge|verdict|failed again|'
+                       r'no usable plan|transfer limit|clarify|pick a lead|inspect', re.I)
+CAPACITY_RE = re.compile(r'quota|usage limit|rate limit|no usable CLI|no CLI can execute|cannot execute|'
+                         r'cannot rework|capacity', re.I)
+ACTIVE = ('starting', 'waiting')
+
+
+class Refused(Exception):
+    pass
+
+
+def say(s):
+    print(s, flush=True)
+
+
+def when(ts):
+    return datetime.fromtimestamp(ts).strftime('%a %Y-%m-%d %H:%M') if ts else '?'
+
+
+def clip(s, n=160):
+    s = ' '.join(str(s or '').split())
+    return s if len(s) <= n else s[:n - 1] + '…'
+
+
+# ---------- paths, private files, lock ----------
+
+def paths(project):
+    from . import orchestrate as o          # read-only use of the run checkpoint location
+    try:
+        d = o.run_dir(project)
+    except o.Refused as e:
+        raise Refused(str(e))
+    return dict(dir=d, state=d / 'state.json', job=d / 'wake.json', lock=d / 'wake.lock',
+                cancel=d / 'wake.cancel', log=d / 'wake.log')
+
+
+def fresh_secs():
+    from . import orchestrate as o
+    return float(getattr(o, 'FRESH', 3 * 3600))
+
+
+def private_dir(d):
+    d.mkdir(parents=True, exist_ok=True, mode=0o700)
+    try:
+        os.chmod(d, 0o700)
+    except OSError:
+        pass
+
+
+def write_json(path, obj):
+    private_dir(path.parent)
+    fd, tmp = tempfile.mkstemp(prefix='.wake.', suffix='.tmp', dir=str(path.parent))
+    try:
+        os.fchmod(fd, 0o600)
+        with os.fdopen(fd, 'w') as fh:
+            json.dump(obj, fh, indent=1)
+            fh.flush()
+            os.fsync(fh.fileno())
+        os.replace(tmp, path)
+    except BaseException:
+        try:
+            os.unlink(tmp)
+        except OSError:
+            pass
+        raise
+
+
+def read_json(path):
+    try:
+        v = json.loads(Path(path).read_text())
+        return v if isinstance(v, dict) else None
+    except (OSError, ValueError):
+        return None
+
+
+def alive(pid):
+    if not pid:
+        return False
+    try:
+        os.kill(pid, 0)
+    except ProcessLookupError:
+        return False
+    except PermissionError:
+        return True
+    return True
+
+
+def lock_pid(path):
+    try:
+        return int((read_json(path) or {}).get('pid', 0))
+    except (TypeError, ValueError):
+        return 0
+
+
+class WakeLock:
+    """One wake per project. A lock whose pid is gone is taken over. Can be handed to a child pid."""
+
+    def __init__(self, path):
+        self.path, self.owned = Path(path), False
+
+    def acquire(self):
+        private_dir(self.path.parent)
+        for _ in range(2):
+            try:
+                fd = os.open(str(self.path), os.O_CREAT | os.O_EXCL | os.O_WRONLY, 0o600)
+            except FileExistsError:
+                pid = lock_pid(self.path)
+                if pid and alive(pid):
+                    raise Refused(f'a wake is already armed for this project (pid {pid}); '
+                                  'see `crosstalk wake status` or `crosstalk wake cancel`')
+                try:
+                    self.path.unlink()
+                except FileNotFoundError:
+                    pass
+                continue
+            with os.fdopen(fd, 'w') as fh:
+                json.dump({'pid': os.getpid(), 'at': time.time()}, fh)
+            self.owned = True
+            return self
+        raise Refused('could not take the wake lock')
+
+    def handoff(self, pid):
+        write_json(self.path, {'pid': pid, 'at': time.time()})
+        self.owned = False
+
+    def release(self):
+        if lock_pid(self.path) == os.getpid():
+            try:
+                self.path.unlink()
+            except FileNotFoundError:
+                pass
+        self.owned = False
+
+    def __enter__(self):
+        return self.acquire()
+
+    def __exit__(self, *exc):
+        self.release()
+
+
+def adopt(path, timeout=5.0):
+    """Child side of a handoff: wait until the lock names this pid."""
+    end = time.time() + timeout
+    while time.time() < end:
+        if lock_pid(path) == os.getpid():
+            return
+        time.sleep(0.05)
+    raise Refused('wake lock was not handed to this process')
+
+
+def guard():
+    if os.environ.get(DEPTH_ENV):
+        raise Refused('refusing to arm a wake from inside a coordinated run (no recursive delegation)')
+    if os.environ.get(WAKE_ENV):
+        raise Refused('refusing to arm a wake from inside a wake job')
+
+
+# ---------- checkpoint eligibility ----------
+
+def check_checkpoint(project):
+    """(state, sha256) for a checkpoint that is safe to resume unattended; else Refused."""
+    p = paths(project)
+    try:
+        raw = p['state'].read_bytes()
+    except OSError:
+        raise Refused('no run checkpoint for this project; nothing to resume')
+    try:
+        st = json.loads(raw)
+    except ValueError:
+        raise Refused('the checkpoint is unreadable; inspect it with `crosstalk status`')
+    status = st.get('status')
+    if status == 'done':
+        raise Refused('the run already finished')
+    if status != 'paused':
+        raise Refused(f'the run is {status!r}, not paused; wake only resumes a paused run')
+    for s in st.get('steps') or []:
+        if s.get('state') in ('running', 'interrupted'):
+            raise Refused(f'step "{clip(s.get("title"), 60)}" is {s["state"]}: partial edits need your inspection '
+                          'and `crosstalk resume --continue-interrupted`; wake never does that')
+    reason = f'{st.get("pause_reason") or ""} | {st.get("next") or ""}'
+    if UNSAFE_RE.search(reason):
+        raise Refused(f'the run paused for a reason that needs you: {clip(reason)}')
+    scheduled = st.get('scheduled') is True and not st.get('steps')   # `crosstalk run --wake-at`: not planned yet
+    if not scheduled and not CAPACITY_RE.search(reason):
+        raise Refused(f'the run did not pause for capacity: {clip(reason)}')
+    return st, hashlib.sha256(raw).hexdigest()
+
+
+# ---------- reset times ----------
+
+def agent_ready(agent, snap, blocks, now, fresh):
+    """(ready_at|None, note, out). ready_at None = unknown; ready_at == now = capacity now.
+    out = known to be without capacity now (a future ready_at, or a confirmed limit whose reset is
+    unknown). Weekly and 5h both count; the later reset wins. Unknown or stale data is never a reset."""
+    contrib, out_unknown = [], None
+    b = (blocks or {}).get(agent)
+    if isinstance(b, (int, float)) and not isinstance(b, bool) and b > now:   # 0 = this run only; resume clears it
+        contrib.append((b, 'quota failure in this run'))
+    unknown = None
+    for key, label in ((agent, '5h'), (f'{agent}_wk', 'weekly')):
+        e = (snap or {}).get(key)
+        if e and e.get('exhausted') and e.get('pct') is not None and not e.get('resets_at'):
+            out_unknown = f'confirmed {label} limit, reset unknown'
+            continue
+        if not e or e.get('pct') is None or not e.get('resets_at') or e['resets_at'] <= now:
+            unknown = unknown or f'{label} window unknown'
+            continue
+        left = 100.0 - e['pct']
+        if left <= BLOCK_BELOW or e.get('exhausted'):   # used up: stays out until its reset, even if old
+            contrib.append((e['resets_at'], f'{label} {left:.0f}% left' + (' (confirmed)' if e.get('exhausted') else '')))
+        elif now - (e.get('seen_at') or 0) > fresh:
+            unknown = unknown or f'{label} data is stale ({left:.0f}% left when seen)'
+    if contrib:
+        t, why = max(contrib)
+        if out_unknown or unknown:      # out now, but when it returns is not known: no guess
+            return None, f'{agent}: out until at least {when(t)} ({why}); {out_unknown or unknown}', True
+        return t, f'{agent}: out until {when(t)} ({why})', True
+    if out_unknown:
+        return None, f'{agent}: out, reset unknown ({out_unknown})', True
+    if unknown:
+        return None, f'{agent}: {unknown}', False
+    return now, f'{agent}: has capacity now', False
+
+
+def readiness(snap, blocks, now, fresh):
+    return {a: agent_ready(a, snap, blocks, now, fresh) for a in AGENTS}
+
+
+def all_out(R):
+    return all(out for _, _, out in R.values())
+
+
+def parse_at(text, now):
+    """Local wall-clock time: 'HH:MM' (next occurrence) or 'YYYY-MM-DD HH:MM'."""
+    s = text.strip().replace('T', ' ')
+    base = datetime.fromtimestamp(now)
+    for fmt in ('%Y-%m-%d %H:%M', '%Y-%m-%d %H:%M:%S'):
+        try:
+            return datetime.strptime(s, fmt).timestamp()
+        except ValueError:
+            pass
+    try:
+        hm = datetime.strptime(s, '%H:%M')
+    except ValueError:
+        raise Refused(f'--at {text!r}: use HH:MM or "YYYY-MM-DD HH:MM" (local time)')
+    t = base.replace(hour=hm.hour, minute=hm.minute, second=0, microsecond=0)
+    if t.timestamp() <= now:
+        t += timedelta(days=1)
+    return t.timestamp()
+
+
+def parse_in(text):
+    parts = re.findall(r'(\d+(?:\.\d+)?)\s*([smhd])', text.strip().lower())
+    if not parts or re.sub(r'[\d.\s smhd]', '', text.lower()):
+        raise Refused(f'--in {text!r}: use a duration like 45m, 2h or 1h30m')
+    return sum(float(n) * {'s': 1, 'm': 60, 'h': 3600, 'd': 86400}[u] for n, u in parts)
+
+
+# ---------- waiting and firing ----------
+
+def wait_until(job, p, clock, sleep, out, tick):
+    """'due' | 'expired' | 'cancelled'. Re-reads the wall clock every tick (survives laptop sleep)."""
+    while True:
+        now = clock()
+        if p['cancel'].exists():
+            return 'cancelled'
+        if now >= job['target']:
+            return 'expired' if now > job['expires'] else 'due'
+        step = max(0.0, min(tick, job['target'] - now))
+        sleep(step)
+        after = clock()
+        if after - now > step + JUMP:
+            out(f'clock advanced {int(after - now)}s during a {step:.0f}s wait (sleep or clock change); rechecking')
+        elif after < now - JUMP:
+            out(f'clock moved back {int(now - after)}s; rechecking')
+
+
+def default_fire(project):
+    from . import orchestrate as o
+    os.environ[WAKE_ENV] = '1'               # agents started by the resumed run inherit it: no nested wake
+    return o.main(['resume', '--project', str(project)])
+
+
+def finish(p, job, status, note='', **kw):
+    job.update(status=status, note=clip(note, 300), finished_at=time.time(), **kw)
+    write_json(p['job'], job)
+    try:
+        p['cancel'].unlink()
+    except FileNotFoundError:
+        pass
+
+
+def execute_job(project, out=say, clock=time.time, sleep=time.sleep, fire=default_fire,
+                snap_fn=None, tick=None):
+    """Wait for the job's target, re-check everything, then fire resume once. Caller holds the lock."""
+    p = paths(project)
+    job = read_json(p['job'])
+    if not job or job.get('status') not in ACTIVE:
+        raise Refused(f'no armed wake job (status {job and job.get("status")}); it fires only once')
+    job.update(status='waiting', pid=os.getpid())
+    write_json(p['job'], job)
+    out(f'waiting until {when(job["target"])} ({job["source"]}); Ctrl-C or `crosstalk wake cancel` stops it')
+    try:
+        res = wait_until(job, p, clock, sleep, out, TICK if tick is None else tick)
+    except KeyboardInterrupt:
+        res = 'cancelled'
+    if res == 'cancelled':
+        finish(p, job, 'cancelled', 'cancelled before firing')
+        out('wake cancelled; nothing was run')
+        return 0
+    if res == 'expired':
+        finish(p, job, 'expired', f'woke at {when(clock())}, after the expiry {when(job["expires"])}')
+        out('wake expired (the machine slept past the window); nothing was run')
+        return 1
+    try:
+        _, sha = check_checkpoint(project)
+    except Refused as e:
+        finish(p, job, 'refused', str(e))
+        out(f'not resuming: {e}')
+        return 1
+    if sha != job['checkpoint_sha']:
+        finish(p, job, 'refused', 'the checkpoint changed since the wake was armed')
+        out('not resuming: the checkpoint changed since the wake was armed; check `crosstalk status`')
+        return 1
+    now = clock()
+    try:
+        snap = (snap_fn or (lambda: usage.snapshot(now)))() or {}
+    except Exception:
+        snap = {}
+    st = read_json(p['state']) or {}
+    R = readiness(snap, st.get('blocks'), now, fresh_secs())
+    if all_out(R):                           # includes confirmed limits whose reset is unknown
+        known = [t for t, _, _ in R.values() if t is not None]
+        later = f'earliest {when(min(known))}' if known else 'reset unknown'
+        finish(p, job, 'skipped', f'local quota data still shows both CLIs out ({later})')
+        out(f'not resuming: both CLIs still out by local data ({later}). Arm again if you want.')
+        return 1
+    if p['cancel'].exists():
+        finish(p, job, 'cancelled', 'cancelled before firing')
+        out('wake cancelled; nothing was run')
+        return 0
+    job.update(status='fired', fired_at=time.time())
+    write_json(p['job'], job)                 # marked before resume starts: never fires twice
+    out(f'firing once: crosstalk resume --project {project}')
+    try:
+        code = fire(project)
+    except BaseException as e:               # includes SystemExit / KeyboardInterrupt from the run
+        code = getattr(e, 'code', None)
+        code = code if isinstance(code, int) else 1
+        finish(p, job, 'finished', f'resume raised {type(e).__name__}', result_code=code)
+        raise
+    finish(p, job, 'finished', 'resume completed' if code == 0 else
+           'resume paused again' if code == 2 else f'resume exited {code}', result_code=code)
+    out(f'wake done: resume exited {code}; see `crosstalk status`')
+    return code
+
+
+# ---------- arm / status / cancel ----------
+
+def plan_target(st, at, in_, now, snap, out):
+    R = readiness(snap, st.get('blocks'), now, fresh_secs())
+    for _, note, _ in R.values():
+        out(f'  {note}')
+    if at or in_:
+        t = parse_at(at, now) if at else now + parse_in(in_)
+        src = f'--at {at}' if at else f'--in {in_}'
+    else:
+        ready_now = [a for a, (t, _, _) in R.items() if t is not None and t <= now]
+        if ready_now:
+            raise Refused(f'{ready_now[0]} appears to have capacity now; run `crosstalk resume` yourself '
+                          '(or pass --at / --in to schedule anyway)')
+        known = [(t, a) for a, (t, _, _) in R.items() if t is not None]
+        if not known:
+            raise Refused('reset time is unknown for both CLIs (unknown is not a reset); pass --at or --in')
+        t, a = min(known)
+        t += GRACE
+        src = f'inferred: {a} capacity returns {when(t - GRACE)} (+{GRACE}s)'
+    if t <= now:
+        raise Refused(f'target {when(t)} is not in the future')
+    if t - now > MAX_AHEAD:
+        raise Refused(f'target {when(t)} is more than 8 days away')
+    return t, src
+
+
+def arm(project='.', at=None, in_=None, background=False, dry=False, expire_hours=EXPIRE_HOURS,
+        out=say, clock=time.time, snap_fn=None, spawn=None, **run_kw):
+    guard()
+    if at and in_:
+        raise Refused('use either --at or --in, not both')
+    project = Path(project).resolve()
+    st, sha = check_checkpoint(project)
+    now = clock()
+    try:
+        snap = (snap_fn or (lambda: usage.snapshot(now)))() or {}
+    except Exception:
+        snap = {}
+    out(f'crosstalk wake · project {project}')
+    out(f'  paused: {clip(st.get("pause_reason"), 120)}')
+    target, src = plan_target(st, at, in_, now, snap, out)
+    p = paths(project)
+    job = dict(version=1, id=os.urandom(6).hex(), project=str(project), action='resume', target=target,
+               source=src, expires=target + expire_hours * 3600, checkpoint_sha=sha, armed_at=now,
+               background=bool(background), status='starting', pid=None, note='')
+    out(f'  target: {when(target)} ({src}); expires {when(job["expires"])}')
+    out(f'  then, once: crosstalk resume --project {project}  (never --continue-interrupted)')
+    if dry:
+        out(f'dry run: nothing armed, no file written (metadata would go to {p["job"]})')
+        return 0
+    lock = WakeLock(p['lock']).acquire()
+    try:
+        try:
+            p['cancel'].unlink()
+        except FileNotFoundError:
+            pass
+        write_json(p['job'], job)
+        if not background:
+            return execute_job(project, out=out, clock=clock, snap_fn=snap_fn, **run_kw)
+        pid = (spawn or spawn_child)(project, p)
+        lock.handoff(pid)
+    finally:
+        if lock.owned:
+            lock.release()
+    for _ in range(100):
+        j = read_json(p['job']) or {}
+        if j.get('status') != 'starting':
+            break
+        time.sleep(0.05)
+    if j.get('status') == 'waiting':
+        out(f'armed in the background (pid {pid}). `crosstalk wake status` · `crosstalk wake cancel` · log {p["log"]}')
+        return 0
+    out(f'background wake did not start ({j.get("status")}: {j.get("note") or "see " + str(p["log"])})')
+    return 1
+
+
+def spawn_child(project, p):
+    env = dict(os.environ, **{JOB_ENV: str(p['job']), WAKE_ENV: '1'})
+    src = str(Path(__file__).resolve().parents[1])
+    env['PYTHONPATH'] = src + (os.pathsep + env['PYTHONPATH'] if env.get('PYTHONPATH') else '')
+    fd = os.open(str(p['log']), os.O_WRONLY | os.O_CREAT | os.O_APPEND, 0o600)
+    try:
+        proc = subprocess.Popen([sys.executable, '-m', 'crosstalk.wake', '--child'], stdin=subprocess.DEVNULL,
+                                stdout=fd, stderr=subprocess.STDOUT, cwd=str(project), env=env,
+                                start_new_session=True, close_fds=True)
+    finally:
+        os.close(fd)
+    _detached.append(proc)                   # detached on purpose; keep the handle so it is not reaped noisily
+    return proc.pid
+
+
+_detached = []
+
+
+def child_main():
+    """Detached background process. Its argv carries nothing but --child."""
+    jp = os.environ.get(JOB_ENV)
+    if not jp or os.environ.get(DEPTH_ENV):
+        say('crosstalk wake: refusing (no job, or inside a coordinated run)')
+        return 1
+    job = read_json(jp) or {}
+    project = job.get('project')
+    if not project:
+        say('crosstalk wake: job file unreadable')
+        return 1
+    p = paths(project)
+    if p['job'].resolve() != Path(jp).resolve():
+        say('crosstalk wake: job file is not where this project keeps it; refusing')
+        return 1
+
+    def term(*_):
+        raise KeyboardInterrupt
+    signal.signal(signal.SIGTERM, term)
+    signal.signal(signal.SIGHUP, signal.SIG_IGN)
+    say(f'[{when(time.time())}] wake job {job.get("id")} started (pid {os.getpid()})')
+    try:
+        adopt(p['lock'])
+        return execute_job(project)
+    except Refused as e:
+        j = read_json(p['job']) or job
+        if j.get('status') in ACTIVE:
+            finish(p, j, 'refused', str(e))
+        say(f'crosstalk wake: {e}')
+        return 1
+    finally:
+        WakeLock(p['lock']).release()
+
+
+def status(project='.', out=say, clock=time.time):
+    project = Path(project).resolve()
+    p = paths(project)
+    job = read_json(p['job'])
+    if not job:
+        out(f'no wake job for {project}')
+        return 1
+    pid = lock_pid(p['lock'])
+    live = job.get('status') in ACTIVE + ('fired',) and pid and alive(pid)
+    out(f'wake:     {job.get("status")}' + (f' ({job["note"]})' if job.get('note') else ''))
+    out(f'target:   {when(job.get("target"))} ({job.get("source")}); expires {when(job.get("expires"))}')
+    if job.get('status') in ACTIVE:
+        left = job['target'] - clock()
+        out(f'remaining: {max(0, int(left // 3600))}h{max(0, int(left % 3600 // 60)):02d}m · process '
+            + (f'{pid} alive' if live else 'not running (stale; arm again)'))
+        try:
+            _, sha = check_checkpoint(project)
+            out('checkpoint: unchanged since armed' if sha == job.get('checkpoint_sha') else
+                'checkpoint: CHANGED since armed (the wake will refuse)')
+        except Refused as e:
+            out(f'checkpoint: no longer eligible ({e})')
+    if job.get('result_code') is not None:
+        out(f'resume exit: {job["result_code"]}')
+    out(f'mode:     {"background" if job.get("background") else "foreground"} · metadata {p["job"]}')
+    return 0
+
+
+def cancel(project='.', out=say, wait=None):
+    project = Path(project).resolve()
+    p = paths(project)
+    job = read_json(p['job'])
+    if not job or job.get('status') not in ACTIVE:
+        out(f'nothing to cancel (status {job and job.get("status")})')
+        return 1
+    pid = lock_pid(p['lock'])
+    if not (pid and alive(pid)):
+        finish(p, job, 'cancelled', 'cancelled; its process was already gone')
+        out('wake cancelled (its process was not running)')
+        return 0
+    p['cancel'].touch(mode=0o600)
+    end = time.time() + (wait if wait is not None else max(5.0, 3 * TICK))
+    while time.time() < end:
+        j = read_json(p['job']) or {}
+        if j.get('status') not in ACTIVE:
+            out(f'wake {j.get("status")}' + (f': {j["note"]}' if j.get('note') else ''))
+            return 0 if j.get('status') == 'cancelled' else 1
+        time.sleep(0.1)
+    out('cancel requested; the wake process will stop at its next clock check (`crosstalk wake status`)')
+    return 0
+
+
+def main(argv):
+    ap = argparse.ArgumentParser(prog='crosstalk wake',
+                                 description='Opt-in local timer: resume one paused coordinated run once, '
+                                             'after quota resets. No model calls while waiting.')
+    ap.add_argument('action', nargs='?', default='arm', choices=['arm', 'status', 'cancel'])
+    ap.add_argument('--project', default='.', help='project directory (default: current)')
+    ap.add_argument('--at', help='local time: HH:MM (next occurrence) or "YYYY-MM-DD HH:MM"')
+    ap.add_argument('--in', dest='in_', metavar='DURATION', help='delay such as 45m, 2h, 1h30m')
+    ap.add_argument('--background', action='store_true', help='detach a local process (status/cancel later)')
+    ap.add_argument('--expire', type=float, default=EXPIRE_HOURS,
+                    help=f'hours after the target when a late (slept-through) wake gives up (default {EXPIRE_HOURS:g})')
+    ap.add_argument('--dry-run', action='store_true', help='show the target and checks; arm nothing')
+    a = ap.parse_args(argv)
+    try:
+        if a.action == 'status':
+            return status(a.project)
+        if a.action == 'cancel':
+            guard()
+            return cancel(a.project)
+        return arm(a.project, a.at, a.in_, a.background, a.dry_run, a.expire)
+    except Refused as e:
+        print(f'crosstalk wake: {e}', file=sys.stderr)
+        return 1
+
+
+if __name__ == '__main__':
+    if sys.argv[1:] == ['--child']:
+        sys.exit(child_main())
+    sys.exit(main(sys.argv[1:]))

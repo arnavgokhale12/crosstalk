@@ -8,14 +8,19 @@ import termios
 import textwrap
 import time
 import tty
+import unicodedata
 from datetime import datetime
+from pathlib import Path
 
-from . import feed
+from . import feed, usage
 
 RGB = {'you': (150, 165, 175), 'codex': (96, 165, 250), 'claude': (232, 128, 88), 'script': (180, 150, 220)}
 NAME = {'you': 'You', 'codex': 'Codex', 'claude': 'Claude', 'script': 'Script', None: ''}
 HOURS = 12
 CSI = '\x1b['
+IDLE_AFTER = 90          # seconds without a new event before an agent counts as idle (matches feed)
+FETCH_EVERY = 3
+ANSI = re.compile(r'\x1b\[[0-9;?]*[A-Za-z]')
 
 
 def fg(who, bold=False):
@@ -39,6 +44,37 @@ def clean(t):
     return t
 
 
+def _cw(ch):
+    if unicodedata.combining(ch) or ch in '​‍️':
+        return 0
+    return 2 if unicodedata.east_asian_width(ch) in ('W', 'F') else 1
+
+
+def fit(s, width):
+    """Cut s to `width` terminal columns, keeping ANSI escapes, so a row never wraps."""
+    if width <= 0:
+        return ''
+    if s.isascii() and '\x1b' not in s:
+        return s[:width]
+    out, used, i, cut = [], 0, 0, False
+    while i < len(s):
+        m = ANSI.match(s, i) if s[i] == '\x1b' else None
+        if m:
+            out.append(m.group())
+            i = m.end()
+            continue
+        w = _cw(s[i])
+        if used + w > width:
+            cut = True
+            break
+        out.append(s[i])
+        used += w
+        i += 1
+    if cut:
+        out.append(RESET)
+    return ''.join(out)
+
+
 def build_lines(d, width, show_work, only_hand):
     lines, last_day = [], ''
     ev = d['events']
@@ -47,7 +83,7 @@ def build_lines(d, width, show_work, only_hand):
     elif not show_work:
         ev = [e for e in ev if e['kind'] != 'work']
     i = 0
-    body_w = max(20, width - 4)
+    body_w = max(8, width - 4)
     while i < len(ev):
         e = ev[i]
         t = datetime.fromtimestamp(e['at'])
@@ -75,10 +111,8 @@ def build_lines(d, width, show_work, only_hand):
             head = (f'{fg(e["frm"], True)}{NAME[e["frm"]]}{RESET} → {fg(e["to"], True)}{NAME[e["to"]]}{RESET}'
                     + (f' {INV}{fg(e["frm"])} handoff {RESET}' if hand else ''))
         lines += ['', f'{head}  {DIM}{stamp}{RESET}']
-        text = clean(e['text'])
-        paras = text.split('\n')
         out = []
-        for p in paras:
+        for p in clean(e['text']).split('\n'):
             out += textwrap.wrap(p, body_w) or ['']
         if len(out) > 14:
             out = out[:13] + [f'… ({len(out) - 13} more lines)']
@@ -88,93 +122,367 @@ def build_lines(d, width, show_work, only_hand):
     return lines
 
 
-def header(d, width, show_work, only_hand):
-    now = time.time()
+def content_key(d):
+    """Small fingerprint of the events; the body is rewrapped only when it changes."""
+    return hash(tuple((e['at'], e['frm'], e['to'], e['kind'], len(e['text'])) for e in d['events']))
+
+
+class Body:
+    """Wrapped body lines, cached until the events, the filter or the width change."""
+
+    def __init__(self):
+        self.key, self.lines = None, []
+
+    def get(self, d, width, show_work, only_hand):
+        key = (content_key(d), width, show_work, only_hand)
+        grew = 0
+        if key != self.key:
+            new = build_lines(d, width, show_work, only_hand)
+            if self.key and self.key[1:] == key[1:]:
+                grew = len(new) - len(self.lines)
+            self.key, self.lines = key, new
+        return self.lines, grew
+
+
+def busy(st, now, at=None):
+    """True while the agent is really active. `at` is when the snapshot was taken: a fresh snapshot's
+    `active` is trusted (feed keeps open turns active past 90s silence until they go stale); an old
+    one (fetches failing) goes idle on its own. Without `at`, fall back to the last event time."""
+    if not st or not st.get('active'):
+        return False
+    ref = at if at else st.get('last')
+    return not ref or now - ref < IDLE_AFTER
+
+
+def tasks_of(st):
+    """Running tasks, newest first. Falls back to the single since/doing pair when `tasks` is absent."""
+    ts = st.get('tasks')
+    if ts is None:
+        return [dict(since=st['since'], doing=st.get('doing'), kind='turn')] if st.get('since') else []
+    return [t for t in ts if isinstance(t, dict)]
+
+
+def dur(since, now):
+    if not since or since > now + 5:
+        return 'time unknown'
+    s = max(0, int(now - since))
+    if s >= 3600:
+        return f'{s // 3600}h {s % 3600 // 60:02d}m'
+    return f'{s // 60}m {s % 60:02d}s' if s >= 60 else f'{s}s'
+
+
+def _row(who, indent, label, since, doing, now, width, spin):
+    head = f'{indent}{spin} {label} {dur(since, now)}'
+    room = width - len(head) - 3
+    tail = f' · {doing}' if doing and room >= 8 else ''
+    return fit(f'{fg(who, True)}{head}{RESET}{DIM}{tail}{RESET}', width)
+
+
+def footer(d, width, rows=30, now=None):
+    """Live timers pinned to the bottom. Codex turns, with the Claude tasks Codex delegated nested
+    under them; Claude's own turns stay separate (they are other sessions). Nothing when idle."""
+    now = time.time() if now is None else now
+    st = d['status']
+    spin = '◐◓◑◒'[int(now * 2) % 4]
+    at = d.get('now')
+    codex = tasks_of(st.get('codex', {})) if busy(st.get('codex'), now, at) else []
+    claude = tasks_of(st.get('claude', {})) if busy(st.get('claude'), now, at) else []
+    deleg = [t for t in claude if t.get('kind') == 'delegated']
+    own = [t for t in claude if t.get('kind') != 'delegated']
+    out = []          # (priority, line): lower priority survives a small window
+    for n, t in enumerate(codex):
+        out.append((0 if n == 0 else 2, _row('codex', '', 'Codex turn', t.get('since'), t.get('doing'), now, width, spin)))
+        if len(codex) == 1:   # several Codex turns: can't tell which one delegated, so don't guess
+            for k, c in enumerate(deleg):
+                out.append((1 if k == 0 else 3, _row('claude', '  └ ', 'Claude task for Codex', c.get('since'),
+                                                     c.get('doing'), now, width, spin)))
+    if deleg and len(codex) != 1:
+        for k, c in enumerate(deleg):
+            out.append((1 if k == 0 else 3, _row('claude', '', 'Claude task for Codex', c.get('since'),
+                                                 c.get('doing'), now, width, spin)))
+    for k, t in enumerate(own):
+        out.append((1 if k == 0 else 3, _row('claude', '', 'Claude turn', t.get('since'), t.get('doing'), now, width, spin)))
+    if not out:
+        return []
+    cap = max(1, min(6, (rows - 6) // 3))
+    if len(out) > cap:
+        keep = sorted(range(len(out)), key=lambda i: (out[i][0], i))[:cap - 1 if cap > 1 else 1]
+        hidden = len(out) - len(keep)
+        lines = [out[i][1] for i in sorted(keep)]
+        if cap > 1:
+            lines.append(fit(f'{DIM}  +{hidden} more running{RESET}', width))
+        else:
+            lines[0] = fit(lines[0], max(0, width - 8 - len(str(hidden)))) + f'{DIM} +{hidden} more{RESET}'
+    else:
+        lines = [l for _, l in out]
+    return ([''] + lines) if rows - len(lines) > 8 else lines
+
+
+def header(d, width, show_work, only_hand, now=None):
+    now = time.time() if now is None else now
     parts = []
     for who in ('you', 'codex', 'claude'):
-        s = d['status'][who]
-        active, limited = s['active'], s['limited']
-        dot = f'{CSI}38;2;74;222;128m●' if active else (f'{CSI}38;2;248;113;113m●' if limited else f'{DIM}○')
+        s = d['status'].get(who, {})
+        active = busy(s, now, d.get('now')) if who != 'you' else s.get('active')
+        dot = f'{CSI}38;2;74;222;128m●' if active else (f'{CSI}38;2;248;113;113m●' if s.get('limited') else f'{DIM}○')
         parts.append(f'{dot}{RESET} {fg(who, True)}{NAME[who]}{RESET}')
     tok = d.get('codex_context_tokens')
     note = f'{DIM}Codex context {round(tok / 1000)}k tokens/step{RESET}' if tok else ''
     mode = 'Codex↔Claude only' if only_hand else ('all + work' if show_work else 'messages')
     title = f'{CSI}1mcrosstalk{RESET}  ' + '  '.join(parts) + f'   {note}'
-    keys = f'{DIM}[w] work  [h] handoffs  [j/k] scroll  [g] latest  [q] quit · {mode} · {datetime.now():%-I:%M:%S %p}{RESET}'
+    keys = (f'{DIM}[w] work  [h] handoffs  [j/k] scroll  [g] latest  [q] quit · {mode} · '
+            f'{datetime.fromtimestamp(now):%-I:%M:%S %p}{RESET}')
     return [title, keys, DIM + '─' * width + RESET]
 
 
-def footer(d, width):
-    """Codex-style 'Working (3m 34s)' lines pinned to the bottom, one per busy agent."""
-    now = time.time()
+# ---------- lead capacity banner ----------
+
+STALE_AFTER = 600        # seconds; older usage readings are ignored (except a confirmed limit of 0)
+LEAD_TTL = 15            # seconds the lead lookup is reused (no file IO per frame)
+WARN_AT, SAVE_AT = 5.0, 2.0
+_lead_cache = {'at': None, 'cwd': None, 'val': None}
+
+
+def _state_lead(project):
+    """Lead of an unfinished `crosstalk run` for this project, or None. Read-only; never creates files."""
+    try:
+        from . import orchestrate
+        st = orchestrate.load_state(project)
+    except Exception:
+        return None
+    if isinstance(st, dict) and st.get('status') != 'done' and st.get('lead') in ('codex', 'claude'):
+        return st['lead']
+    return None
+
+
+def lead_agent(now=None, project=None):
+    """Active run's lead for this project, else CROSSTALK_LEAD, else Codex. Cached for LEAD_TTL seconds."""
+    now = time.time() if now is None else now
+    project = project or os.getcwd()
+    c = _lead_cache
+    if c['at'] is not None and c['cwd'] == project and 0 <= now - c['at'] < LEAD_TTL:
+        return c['val']
+    env = os.environ.get('CROSSTALK_LEAD', '').strip().lower()
+    val = _state_lead(Path(project)) or (env if env in ('codex', 'claude') else 'codex')
+    c.update(at=now, cwd=project, val=val)
+    return val
+
+
+def _usable(entry, now):
+    """Entry if it is trustworthy now: not reset yet, and fresh, or a confirmed limit of 0 left
+    (a confirmed limit may have no known reset: resets_at None)."""
+    if not isinstance(entry, dict) or entry.get('pct') is None:
+        return None
+    if not entry.get('resets_at'):
+        return entry if entry.get('exhausted') else None
+    if entry['resets_at'] <= now:
+        return None
+    seen = entry.get('seen_at')
+    if seen is not None and now - seen > STALE_AFTER and entry['pct'] < 100:
+        return None
+    return entry
+
+
+def _when(ts, now):
+    if not ts:
+        return '(reset unknown)'
+    t = datetime.fromtimestamp(ts)
+    if t.date() == datetime.fromtimestamp(now).date():
+        return t.strftime('%-I:%M%p').lower()
+    return t.strftime('%a %-m/%-d %-I:%M%p').replace('AM', 'am').replace('PM', 'pm')
+
+
+def _windows(snap, who, now):
+    """[(remaining %, label, entry)] for the usable 5h and weekly windows of one agent."""
     out = []
-    for who in ('codex', 'claude'):
-        st = d['status'][who]
-        if not st.get('since'):
-            continue
-        secs = int(now - st['since'])
-        dur = f'{secs // 60}m {secs % 60:02d}s' if secs >= 60 else f'{secs}s'
-        spin = '◐◓◑◒'[int(now * 2) % 4]
-        head = f'{spin} {NAME[who]} working ({dur})'
-        room = width - len(head) - 4
-        doing = f' · {st["doing"][:room]}' if st.get('doing') and room > 10 else ''
-        out.append(f'{fg(who, True)}{head}{RESET}{DIM}{doing}{RESET}')
-    return ([''] + out) if out else []
+    for key, label in ((who, '5h'), (f'{who}_wk', 'weekly')):
+        e = _usable(snap.get(key), now)
+        if e:
+            out.append((100.0 - e['pct'], label, e))
+    return out
+
+
+def _back_at(wins):
+    """When an exhausted agent can work again (latest reset of its exhausted windows): an epoch,
+    0 when exhausted with an unknown reset (confirmed limit), or None when not exhausted."""
+    gone = [e.get('resets_at') for rem, _, e in wins if rem <= 0]
+    if not gone:
+        return None
+    return 0 if any(not g for g in gone) else max(gone)
+
+
+def lead_banner(snap, lead, now):
+    """(level, text) for the lead's capacity, or None. Levels: warn (<=5%), save (<=2%), out, both."""
+    if not snap or lead not in ('codex', 'claude'):
+        return None
+    mine = _windows(snap, lead, now)
+    if not mine:
+        return None
+    name, peer = NAME[lead], 'claude' if lead == 'codex' else 'codex'
+    back = _back_at(mine)
+    if back is not None:
+        peer_back = _back_at(_windows(snap, peer, now))
+        lim = '/'.join(lbl for rem, lbl, _ in mine if rem <= 0)
+        if peer_back is not None:
+            return 'both', (f'■ Both agents exhausted · wait for reset · {name} back {_when(back, now)}, '
+                            f'{NAME[peer]} back {_when(peer_back, now)}')
+        until = f'until {_when(back, now)}' if back else '(reset unknown)'
+        return 'out', f'■ {name} (lead) {lim} usage exhausted {until} · hand the lead to {NAME[peer]}'
+    rem, lbl, e = min(mine, key=lambda w: w[0])
+    pct = f'{rem:.0f}%' if rem >= 1 else f'{rem:.1f}%'
+    if rem <= SAVE_AT:
+        return 'save', (f'▲ {name} (lead) {pct} {lbl} left · Save remaining usage until '
+                        f'{_when(e["resets_at"], now)} reset')
+    if rem <= WARN_AT:
+        return 'warn', f'▲ {name} (lead) {pct} {lbl} left · checkpoint now (resets {_when(e["resets_at"], now)})'
+    return None
+
+
+BANNER_STYLE = {'warn': f'{CSI}1;38;2;250;204;21m', 'save': f'{CSI}1;7;38;2;248;113;113m',
+                'out': f'{CSI}1;7;38;2;248;113;113m', 'both': f'{CSI}1;7;38;2;248;113;113m'}
+
+
+def banner_line(snap, now, lead=None):
+    """Styled banner row, or None when the lead has enough capacity (or nothing trustworthy is known)."""
+    try:
+        b = lead_banner(snap, lead or lead_agent(now), now)
+    except Exception:
+        return None
+    return f'{BANNER_STYLE[b[0]]} {b[1]} {RESET}' if b else None
+
+
+def compose(d, cols, rows, view_state, body, now=None, snap=None, lead=None):
+    """The full screen as exactly `rows` lines, each at most `cols` wide. Updates view_state['scroll']."""
+    now = time.time() if now is None else now
+    rows, cols = max(1, rows), max(1, cols)
+    if d is None:
+        screen = ['crosstalk', '', 'Could not read the session logs yet. Retrying…']
+    else:
+        sw, oh = view_state['show_work'], view_state['only_hand']
+        head = header(d, cols, sw, oh, now)
+        head[2:2] = ['', '']      # rows for the weekly quota bars, above the rule
+        lines, grew = body.get(d, cols, sw, oh)
+        scroll = view_state['scroll']
+        if scroll and grew > 0:
+            scroll += grew        # keep the scrolled-back view still while new lines arrive
+        foot = footer(d, cols, rows, now)
+        if scroll:
+            head[2] = f'{INV} scrolled back {scroll} lines · g for latest {RESET}'
+        if snap is None:
+            try:
+                snap = usage.snapshot()
+            except Exception:
+                snap = {}
+        head[:4] = usage.overlay(head[:4], cols, RGB, snap)
+        warn = banner_line(snap, now, lead)
+        if warn:
+            head.append(warn)                        # just below the rule, above the messages
+        if rows < len(head) + len(foot) + 3:         # tiny pane: keep the title, drop the rest of the header
+            head = ([head[0]] + ([warn] if warn and rows >= len(foot) + 3 else [])
+                    + ([head[2]] if scroll and rows >= len(foot) + 4 + bool(warn) else []))
+        room = max(0, rows - len(head) - len(foot))
+        scroll = max(0, min(scroll, max(0, len(lines) - room)))
+        view_state['scroll'] = scroll
+        end = len(lines) - scroll
+        view = lines[max(0, end - room):end] if room else []
+        screen = head + view + [''] * (room - len(view)) + foot
+    screen = screen[:rows] + [''] * (rows - len(screen))
+    return [fit(s, cols) for s in screen]
+
+
+class Screen:
+    """Writes only the rows that changed since the last frame; full repaint after a resize."""
+
+    def __init__(self, out):
+        self.out, self.prev, self.size = out, None, None
+
+    def draw(self, lines, size):
+        buf = []
+        if self.prev is None or size != self.size:
+            buf.append(f'{CSI}H{CSI}2J')
+            self.prev = [None] * len(lines)
+            self.size = size
+        for i, ln in enumerate(lines):
+            if ln != self.prev[i]:
+                buf.append(f'{CSI}{i + 1};1H{ln}{RESET}{CSI}K')
+        self.prev = list(lines)
+        if buf:
+            self.out.write(''.join(buf))
+            self.out.flush()
+        return len(buf)
+
+
+KEYS = {'q': 'quit', '\x03': 'quit', 'w': 'work', 'h': 'hand', 'k': 'up', 'j': 'down', 'g': 'latest',
+        '\x1b[A': 'up', '\x1b[B': 'down', '\x1b[5~': 'pgup', '\x1b[6~': 'pgdn'}
+
+
+def keys(s):
+    """Split a read() chunk into actions; arrow and page keys arrive as escape sequences."""
+    i = 0
+    while i < len(s):
+        for seq in ('\x1b[A', '\x1b[B', '\x1b[5~', '\x1b[6~'):
+            if s.startswith(seq, i):
+                yield KEYS[seq]
+                i += len(seq)
+                break
+        else:
+            m = ANSI.match(s, i) if s[i] == '\x1b' else None
+            if m:
+                i = m.end()
+                continue
+            if s[i] in KEYS:
+                yield KEYS[s[i]]
+            i += 1
+
+
+def apply_key(action, vs, page):
+    if action == 'work':
+        vs['show_work'] = not vs['show_work']
+    elif action == 'hand':
+        vs['only_hand'] = not vs['only_hand']
+    elif action == 'up':
+        vs['scroll'] += 3
+    elif action == 'down':
+        vs['scroll'] = max(0, vs['scroll'] - 3)
+    elif action == 'pgup':
+        vs['scroll'] += max(1, page)
+    elif action == 'pgdn':
+        vs['scroll'] = max(0, vs['scroll'] - max(1, page))
+    elif action == 'latest':
+        vs['scroll'] = 0
 
 
 def main():
     fd = sys.stdin.fileno()
     old = termios.tcgetattr(fd)
     tty.setcbreak(fd)
-    sys.stdout.write(f'{CSI}?1049h{CSI}?25l')
-    show_work, only_hand, scroll = True, False, 0
-    d, last_fetch, dirty = None, 0, True
+    out = sys.stdout
+    out.write(f'{CSI}?1049h{CSI}?25l{CSI}?7l')     # alt screen, hide cursor, no autowrap
+    out.flush()
+    vs = dict(show_work=True, only_hand=False, scroll=0)
+    body, scr = Body(), Screen(out)
+    d, last_fetch, last_tick, dirty = None, 0.0, -1, True
     try:
         while True:
-            if time.time() - last_fetch > 3:
+            now = time.time()
+            if now - last_fetch > FETCH_EVERY:
                 nd = fetch()
                 last_fetch = time.time()
                 if nd is not None:
                     d, dirty = nd, True
-            if dirty:
-                cols, rows = shutil.get_terminal_size((100, 30))
-                if d is None:
-                    screen = ['crosstalk', '', 'Could not read the session logs yet. Retrying…']
-                else:
-                    head = header(d, cols, show_work, only_hand)
-                    body = build_lines(d, cols, show_work, only_hand)
-                    foot = footer(d, cols)
-                    room = rows - len(head) - len(foot)
-                    scroll = max(0, min(scroll, max(0, len(body) - room)))
-                    end = len(body) - scroll
-                    view = body[max(0, end - room):end]
-                    if scroll:
-                        head[1] += f'  {INV} scrolled back {scroll} lines · g for latest {RESET}'
-                    screen = head + view + [''] * (room - len(view)) + foot
-                sys.stdout.write(f'{CSI}H{CSI}2J' + '\n'.join(s for s in screen) + RESET)
-                sys.stdout.flush()
-                dirty = False
-            if d is not None and any(st.get('since') for st in d['status'].values()):
-                dirty = True
+            cols, rows = shutil.get_terminal_size((100, 30))
+            tick = int(now * 2)       # header clock and spinner; Screen only rewrites rows that changed
+            if dirty or tick != last_tick or (cols, rows) != scr.size:
+                scr.draw(compose(d, cols, rows, vs, body, now), (cols, rows))
+                dirty, last_tick = False, tick
             r, _, _ = select.select([sys.stdin], [], [], 0.5)
             if r:
-                ch = os.read(fd, 8).decode(errors='ignore')
-                if ch in ('q', '\x03'):
-                    break
-                if ch == 'w':
-                    show_work = not show_work
-                elif ch == 'h':
-                    only_hand = not only_hand
-                elif ch in ('k', '\x1b[A'):
-                    scroll += 3
-                elif ch in ('j', '\x1b[B'):
-                    scroll = max(0, scroll - 3)
-                elif ch == 'g':
-                    scroll = 0
+                for action in keys(os.read(fd, 64).decode(errors='ignore')):
+                    if action == 'quit':
+                        return
+                    apply_key(action, vs, rows - 8)
                 dirty = True
     finally:
         termios.tcsetattr(fd, termios.TCSADRAIN, old)
-        sys.stdout.write(f'{RESET}{CSI}?25h{CSI}?1049l')
-        sys.stdout.flush()
-
-
+        out.write(f'{RESET}{CSI}?7h{CSI}?25h{CSI}?1049l')
+        out.flush()
