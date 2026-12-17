@@ -4,12 +4,13 @@
 
 Run `crosstalk` to see each agent’s current turn, delegated work and remaining usage. The viewer reads local logs and makes zero model calls. For a new coordinated job, `crosstalk run` starts CLI calls that consume their respective quotas.
 
+- [Five-hour history and session handoffs](#five-hour-history-and-session-handoffs) · Press **u** in the terminal or select **Windows** in the browser.
 - [Roadmap and acceptance checks](ROADMAP.md) · Verification, recovery and the two-week field trial.
 - [Implementation guide](docs/implementation.md) · Plan for M4–M10, separating built from planned work, plus guardrails and acceptance tests.
 - [Performance and memory](docs/performance.md) · Peak memory fell from 1,079 to 85 MiB in a local log benchmark.
 - [Nine live trials](docs/pilot.md) · Parallel scheduling took 28.4% less time than serial execution across three lookups. Standalone Codex was fastest overall.
 - [Parallel work and handoffs](#coordinated-runs-opt-in) · Independent research can run alongside an edit. Each dependent step waits for its inputs.
-- [Waiting for a reset](docs/wake.md) · Arm a one-time local timer for a paused job.
+- [Waiting for a reset](docs/wake.md) · Automatic wake for eligible capacity pauses, manual schedules and cancellation.
 
 ![Codex on the left, crosstalk on the right, in one iTerm2 window](docs/side-by-side.png)
 
