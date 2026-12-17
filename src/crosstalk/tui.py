@@ -9,7 +9,7 @@ import textwrap
 import time
 import tty
 import unicodedata
-from datetime import datetime
+from datetime import datetime, timezone
 from pathlib import Path
 
 from . import feed, usage, scout, agy_usage
@@ -179,7 +179,30 @@ def _row(who, indent, label, since, doing, now, width, spin):
     return fit(f'{fg(who, True)}{head}{RESET}{DIM}{tail}{RESET}', width)
 
 
-def footer(d, width, rows=30, now=None):
+def scout_row(record, now, width, spin):
+    """One scout timer. Completed jobs stay visible for two minutes with a frozen duration."""
+    state = record.get('state')
+    provider = record.get('provider', 'agy')
+    if provider not in ('agy', 'codex', 'claude', 'routing') or state not in ('running', 'done', 'failed'):
+        return None
+    try:
+        def stamp(key):
+            return datetime.strptime(record[key], '%Y-%m-%dT%H:%M:%SZ').replace(tzinfo=timezone.utc).timestamp()
+        start = stamp('started')
+        finish = now if state == 'running' else stamp('finished')
+    except (ValueError, KeyError, TypeError, OverflowError, OSError):
+        return None
+    if not 0 < start <= finish <= now or now - finish > 120:
+        return None
+    label = 'Scout routing' if provider == 'routing' else NAME[provider] + ' scout'
+    if state != 'running':
+        spin = '✓' if state == 'done' else '×'
+        label += ' ' + state + ' in'
+    return _row('script' if provider == 'routing' else provider, '', label,
+                start, '', finish, width, spin)
+
+
+def footer(d, width, rows=30, now=None, scout_record=None):
     """Live timers pinned to the bottom. Codex turns, with the Claude tasks Codex delegated nested
     under them; Claude's own turns stay separate (they are other sessions). Nothing when idle."""
     now = time.time() if now is None else now
@@ -203,6 +226,9 @@ def footer(d, width, rows=30, now=None):
                                                  c.get('doing'), now, width, spin)))
     for k, t in enumerate(own):
         out.append((1 if k == 0 else 3, _row('claude', '', 'Claude turn', t.get('since'), t.get('doing'), now, width, spin)))
+    scout_line = scout_row(scout_record or {}, now, width, spin)
+    if scout_line:
+        out.append((0 if scout_record['state'] == 'running' else 4, scout_line))
     if not out:
         return []
     cap = max(1, min(6, (rows - 6) // 3))
@@ -492,17 +518,18 @@ def compose(d, cols, rows, view_state, body, now=None, snap=None, lead=None):
         if now >= view_state.get('scout_next', 0):
             view_state['scout_next'] = now + 1
             try:
-                view_state['scout_state'] = scout.status().get('state')
+                view_state['scout_record'] = scout.status()
             except Exception:
-                view_state['scout_state'] = None
-        sstate = view_state.get('scout_state')
+                view_state['scout_record'] = {}
+        record = view_state.get('scout_record', {})
+        sstate = record.get('state') if record.get('provider','agy') == 'agy' else None
         head = header(d, cols, sw, oh, now, sstate)
         head[2:2] = ['', '', '']  # weekly quota rows (Codex, Claude, Antigravity), above the rule
         lines, grew = body.get(d, cols, sw, oh)
         scroll = view_state['scroll']
         if scroll and grew > 0:
             scroll += grew        # keep the scrolled-back view still while new lines arrive
-        foot = footer(d, cols, rows, now)
+        foot = footer(d, cols, rows, now, record)
         if scroll:
             head[2] = f'{INV} scrolled back {scroll} lines · g for latest {RESET}'
         if snap is None:

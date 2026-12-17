@@ -24,7 +24,7 @@ def _run_text(agent, path, prompt, timeout):
     return ''.join(c for c in proc.stdout.strip() if c.isprintable() or c in ('\n', '\t'))
 
 
-def run(prompt, timeout, lead):
+def run(prompt, timeout, lead, selected=lambda agent: None):
     from .agy_usage import read_quota
     if os.environ.get(coord.DEPTH_ENV):
         raise RuntimeError('cannot start a cascade inside a coordinated run')
@@ -32,6 +32,7 @@ def run(prompt, timeout, lead):
         entry = read_quota()
         # Unknown telemetry does not justify sending the input to another provider.
         if not entry or entry.get('pct') != 100 or (entry.get('resets_at') or 0) <= time.time():
+            selected('agy')
             print('scout via Antigravity', file=sys.stderr)
             return scout._run_agy(prompt, timeout)
     for agent in (coord.other(lead), lead):
@@ -44,6 +45,7 @@ def run(prompt, timeout, lead):
             windows = coord.windows_left(agent, snap, now)
             if any(v is None or v < coord.RESERVE for v in windows.values()):
                 continue
+        selected(agent)
         print(f'scout via {agent}', file=sys.stderr)
         answer = _run_text(agent, health['path'], prompt, timeout)
         if answer is not None:

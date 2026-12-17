@@ -65,6 +65,15 @@ After the manual pilot, evaluate an opt-in Crosstalk integration that reads an a
 
 Use the same local report for the terminal and morning summary. Show each task's owner, dependency, latest evidence, last quota observation and wake time. Put a blocked question or failed check first. Test narrow and wide terminals, stale readings, zero capacity, and a resumed job. Opening the report must make zero model calls. Keep prompts, personal information and raw logs out of shared reports.
 
+### Proposed continuation workflow
+
+1. **One terminal entry point.** Start with `crosstalk`, check availability without sending a prompt and display the assigned roles. Offer setup for missing providers without blocking work that can run. Keep a passive view available. Typing a goal starts a conversation with the lead.
+2. **A shared queue.** Both the lead and secondary can propose bounded jobs for Antigravity. A single dispatcher checks scope, records dependencies, assigns one owner and delivers the result to the requesting agent. The requester verifies the result. No agent starts its own chain of agents.
+3. **Continue approved work.** Pick the next independent task at each checkpoint. Track decisions and registration steps as blocked. Resume on new capacity or a user answer without duplicating side effects. Test a lost connection, a second worker claiming the same task, duplicate answers and an interrupted write.
+4. **Phone access.** Begin with a paired, authenticated mobile view for status and scoped replies to pending questions. Keep the existing local viewer bound to loopback. Never forward raw logs or interpret a reply as an arbitrary shell command. Add a messaging bridge only after testing identity, expiration, revocation and duplicate delivery.
+
+The current release has a local viewer, per-run scheduling and explicit scout requests. This proposed workflow would connect them across runs.
+
 ## M5 · Field trial
 
 Start with private, read-only inputs and local drafts. No automatic sends, applications, deployments or trades.

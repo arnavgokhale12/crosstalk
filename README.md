@@ -61,7 +61,7 @@ Keys in the terminal view: `w` show or hide work steps (commands, edits, searche
 | ▸ steps | each tool call, one line: commands, file edits, searches |
 | ■ limit | Codex reported a usage limit |
 
-The terminal header shows the remaining five-hour and weekly windows separately. The context count is a per-step measurement. It cannot tell you how much subscription capacity remains. A stale percentage is the last observation. A confirmed five-hour limit sets only that window to zero until reset.
+The terminal header shows separate five-hour and weekly readings for Codex and Claude when available. Antigravity shows the Gemini weekly allowance exposed by its CLI. A missing window is never estimated. The context count is a per-step measurement. It cannot tell you how much subscription capacity remains. A stale percentage is the last observation. A confirmed five-hour limit sets only that window to zero until reset.
 
 For Claude usage, configure a Claude Code status line command using the Python interpreter that has Crosstalk installed. If you already have a status line, preserve it and pass a copy of its JSON input to the hook.
 
@@ -90,9 +90,9 @@ crosstalk scout "Group these non-sensitive errors by likely cause" --file sample
 crosstalk scout --status
 ```
 
-Supply a task and optionally one UTF-8 file of at most 32 KiB under the current directory. Hidden paths, symlinks and parent traversal are rejected. The default timeout is 120 seconds. Choose 1–600 seconds with `--timeout`. The terminal shows the most recent Crosstalk scout status on this machine. A single scout can run at a time. The dot reflects scout jobs launched by Crosstalk. Separate interactive Antigravity chats do not change it.
+Supply a task and optionally one UTF-8 file of at most 32 KiB under the current directory. Hidden paths, symlinks and parent traversal are rejected. The default timeout is 120 seconds. Choose 1–600 seconds with `--timeout`. The terminal shows the most recent Crosstalk scout status on this machine. A single scout can run at a time. The dot and bottom timer track Antigravity scout jobs launched by Crosstalk. A completed or failed job stays visible for two minutes with its final duration. A fallback shows the provider that handled it. Separate interactive Antigravity chats do not change it.
 
-Crosstalk sends the task and optional text to Antigravity over stdin. It runs `agy` in plan mode with `--sandbox` inside a temporary directory and instructs it to avoid tools. These precautions cannot guarantee isolation. Use only data you can share with that provider. Antigravity may keep its own history. The local Crosstalk status file contains the process ID, times and state only. The viewer reads it at most once per second. The interactive header also checks the Gemini weekly allowance with `agy usage --json` every five minutes. The viewer never launches a model.
+Crosstalk sends the task and optional text to Antigravity over stdin. It runs `agy` in plan mode with `--sandbox` inside a temporary directory and instructs it to avoid tools. These precautions cannot guarantee isolation. Use only data you can share with that provider. Antigravity may keep its own history. The local Crosstalk status file contains the process ID, times, state and, for cascades, the selected provider. The viewer reads it at most once per second. The interactive header also checks the Gemini weekly allowance with `agy usage --json` every five minutes. The viewer never launches a model.
 
 ### Prioritize the third CLI
 

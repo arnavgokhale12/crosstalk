@@ -34,7 +34,10 @@ def _sanitize(raw: object) -> dict:
         return {}
     if "finished" not in raw or pid > 2147483647:
         return {}
-    return {k: raw[k] for k in ("pid", "started", "finished", "state")}
+    data = {k: raw[k] for k in ("pid", "started", "finished", "state")}
+    if raw.get("provider") in ("codex", "claude", "routing", "agy"):
+        data["provider"] = raw["provider"]
+    return data
 
 
 def _atomic_write(path: Path, data: dict) -> None:
@@ -175,10 +178,13 @@ def _run_agy(prompt, timeout):
     return "".join(c for c in answer.strip() if c.isprintable() or c in ("\n", "\t"))
 
 
-def _claim(path, started):
+def _claim(path, started, cascade=False):
     if _read_state(path).get("state") == "running":
         return False
-    _atomic_write(path, dict(pid=os.getpid(), started=started, finished=None, state="running"))
+    record = dict(pid=os.getpid(), started=started, finished=None, state="running")
+    if cascade:
+        record["provider"] = "routing"
+    _atomic_write(path, record)
     return True
 
 
@@ -221,14 +227,22 @@ def _main(argv: list[str] | None = None) -> int:
         )
         return 0
     started = _now()
-    if not _with_lock(lambda path: _claim(path, started)):
+    if not _with_lock(lambda path: _claim(path, started, args.cascade)):
         print("scout already running", file=sys.stderr)
         return 1
     ok = False
+    provider = "routing"
+
+    def selected(name):
+        nonlocal provider
+        provider = name
+        _with_lock(lambda p: _atomic_write(p, dict(pid=os.getpid(), started=started,
+                        finished=None, state="running", provider=name)))
+
     try:
         if args.cascade:
             from . import cascade
-            print(cascade.run(prompt, args.timeout, args.lead or "codex"))
+            print(cascade.run(prompt, args.timeout, args.lead or "codex", selected))
         else:
             print(_run_agy(prompt, args.timeout))
         ok = True
@@ -244,6 +258,7 @@ def _main(argv: list[str] | None = None) -> int:
                     "pid": os.getpid(),
                     "started": started,
                     "finished": _now(),
+                    **({"provider": provider} if args.cascade else {}),
                     "state": "done" if ok else "failed",
                 },
             )

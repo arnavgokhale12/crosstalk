@@ -47,3 +47,6 @@ Codex reached 4% at 18:04 Central. Claude owns the Antigravity header and usage 
 
 ## Scout priority and continuity
 The installed terminal shows Antigravity in the agent list and its weekly quota on a fifth row. A live cascade read the public pilot through Antigravity. The secondary and primary paths passed offline tests. All 333 tests passed including independent progress while blocked. Reloaded the viewer once. The continuation rule covers approved work. New independent jobs outside a coordinated run still need dispatch. Standalone scout remains Antigravity-only unless --cascade is specified.
+
+## Scout timer
+The terminal now pins an active scout alongside Codex and Claude and retains the finished duration for two minutes. A live CSS review showed Antigravity running at six seconds and done in 21 seconds. All 353 offline tests passed. The installed viewer was reloaded once. Separate interactive Antigravity sessions remain outside the timer. The roadmap records the proposed shared queue and phone view.
