@@ -9,10 +9,55 @@ import tempfile
 import time
 import unittest
 from pathlib import Path
+from unittest import mock
 
 ROOT = Path(__file__).resolve().parents[1]
 sys.path.insert(0, str(ROOT / 'src'))
 from crosstalk import orchestrate as o  # noqa: E402
+from crosstalk import usage as _usage  # noqa: E402
+
+
+def isolated_env(tmp, bin_dir):
+    """Env for a CLI process that can't see the real HOME, quota caches, exhaustion marks or CLIs."""
+    t = Path(tmp)
+    home = t / 'home'
+    home.mkdir(exist_ok=True)
+    return {'HOME': str(home), 'XDG_CACHE_HOME': str(home / '.cache'),
+            'XDG_STATE_HOME': str(home / '.local' / 'state'),
+            'CODEX_HOME': str(t / 'nocodex'), 'CLAUDE_CONFIG_DIR': str(t / 'noclaude'),
+            'CROSSTALK_CLAUDE_USAGE': str(t / 'none.json'), 'CROSSTALK_USAGE_DIR': str(t / 'usage'),
+            'CROSSTALK_CODEX_BIN': str(Path(bin_dir) / 'codex'),
+            'CROSSTALK_CLAUDE_BIN': str(Path(bin_dir) / 'claude')}
+
+
+class isolated_process:
+    """Apply isolated_env to this process, including usage paths fixed at import and its snapshot cache."""
+    def __init__(self, tmp, bin_dir):
+        self.env = isolated_env(tmp, bin_dir)
+
+    def __enter__(self):
+        self._old_env = {k: os.environ.get(k) for k in self.env}
+        os.environ.update(self.env)
+        self._old_attrs = {k: getattr(_usage, k) for k in ('HOME', 'CODEX_HOME', 'CLAUDE_PROJECTS')}
+        _usage.HOME = Path(self.env['HOME'])
+        _usage.CODEX_HOME = Path(self.env['CODEX_HOME'])
+        _usage.CLAUDE_PROJECTS = Path(self.env['CLAUDE_CONFIG_DIR']) / 'projects'
+        self._old_snap = dict(_usage._snap)
+        _usage._snap.update(at=0.0, val=None)
+        _usage._file_cache.clear()
+        return self
+
+    def __exit__(self, *exc):
+        for k, v in self._old_env.items():
+            if v is None:
+                os.environ.pop(k, None)
+            else:
+                os.environ[k] = v
+        for k, v in self._old_attrs.items():
+            setattr(_usage, k, v)
+        _usage._snap.clear()
+        _usage._snap.update(self._old_snap)
+        _usage._file_cache.clear()
 
 FAKE = r'''#!@PY@
 import json, os, re, sys, time
@@ -205,14 +250,55 @@ class DryRun(Base):
         self.assertIn('substantial steps -> claude', text)
 
     def test_cli_entry_dry_run(self):
-        env = dict(os.environ, PYTHONPATH=str(ROOT / 'src'), CODEX_HOME=str(Path(self.tmp.name) / 'nocodex'),
-                   CROSSTALK_CLAUDE_USAGE=str(Path(self.tmp.name) / 'none.json'),
-                   CROSSTALK_CODEX_BIN=str(self.bin / 'codex'), CROSSTALK_CLAUDE_BIN=str(self.bin / 'claude'))
+        env = dict(os.environ, PYTHONPATH=str(ROOT / 'src'), **isolated_env(self.tmp.name, self.bin))
         p = subprocess.run([sys.executable, '-c', 'from crosstalk.cli import main; main()', 'run', 'goal',
                             '--dry-run', '--lead', 'claude', '--project', str(self.project)],
                            capture_output=True, text=True, env=env, timeout=60)
         self.assertEqual(p.returncode, 0, p.stderr)
         self.assertIn('claude leads (preferred, unknown)', p.stdout)
+        self.assertEqual(self.calls(), [])
+
+    def test_cli_dry_runs_ignore_synthetic_outer_exhaustion(self):
+        """Both CLIs marked exhausted in the caller's HOME/cache must not reach isolated CLI runs."""
+        outer = Path(self.tmp.name) / 'outer'
+        cache = outer / '.cache' / 'crosstalk'
+        cache.mkdir(parents=True)
+        now = time.time()
+        for a in ('codex', 'claude'):
+            (cache / f'exhausted-{a}.json').write_text(json.dumps(dict(
+                agent=a, window='five_hour', resets_at=now + 3 * 3600, marked_at=now, source='synthetic', version=1)))
+        leak = {'HOME': str(outer), 'XDG_CACHE_HOME': str(outer / '.cache'), 'CROSSTALK_USAGE_DIR': str(cache),
+                'CROSSTALK_CLAUDE_USAGE': str(cache / 'claude-usage.json')}
+        old = {k: os.environ.get(k) for k in leak}
+        os.environ.update(leak)
+        try:
+            _usage._snap.update(at=0.0, val=None)
+            seen = _usage.snapshot(now)
+            self.assertTrue(seen['codex'].get('exhausted') and seen['claude'].get('exhausted'))  # state is live
+            env = dict(os.environ, PYTHONPATH=str(ROOT / 'src'), **isolated_env(self.tmp.name, self.bin))
+            p = subprocess.run([sys.executable, '-c', 'from crosstalk.cli import main; main()', 'run', 'goal',
+                                '--dry-run', '--lead', 'claude', '--project', str(self.project)],
+                               capture_output=True, text=True, env=env, timeout=60)
+            self.assertEqual(p.returncode, 0, p.stderr)
+            self.assertIn('claude leads (preferred, unknown)', p.stdout)
+            self.assertNotIn('exhausted', p.stdout)
+            with isolated_process(self.tmp.name, self.bin):
+                iso = _usage.snapshot()
+                self.assertFalse(any((iso.get(a) or {}).get('exhausted') for a in ('codex', 'claude')), iso)
+                out = []
+                with mock.patch('builtins.print', side_effect=lambda *a, **k: out.append(' '.join(map(str, a)))):
+                    rc = o.main(['run', 'x', '--lead', 'codex', '--no-return', '--dry-run',
+                                 '--project', str(self.project)])
+                self.assertEqual(rc, 0)
+                self.assertTrue(any('codex leads' in l for l in out), out)
+                self.assertFalse(any('exhausted' in l for l in out), out)
+        finally:
+            for k, v in old.items():
+                if v is None:
+                    os.environ.pop(k, None)
+                else:
+                    os.environ[k] = v
+            _usage._snap.update(at=0.0, val=None)
         self.assertEqual(self.calls(), [])
 
 
@@ -224,10 +310,9 @@ class Routing(Base):
         self.assertEqual(self.state()['steps'][1]['owner'], 'codex')
 
     def test_low_preferred_lead_is_kept_above_warn_and_conserves(self):
-        # Policy change (obsolete expectation replaced): 10% left used to promote the other CLI at
-        # the old 15% threshold. Now an explicit lead stays lead down to 5% and conserves instead:
-        # below its 25% reserve it delegates even the small step.
-        self.snap = snap(codex=10)
+        # An explicit lead stays lead above the 10% warning line and conserves instead:
+        # below its 40% delegation threshold it delegates even the small step.
+        self.snap = snap(codex=11)
         self.assertEqual(self.coord().start('goal', lead='codex'), 0, self.lines)
         st = self.state()
         self.assertEqual(st['lead'], 'codex')
@@ -560,16 +645,41 @@ def H_of(c, s):
 
 
 class ReservePolicy(Base):
-    """Lead conserves (reserve 25%, kept down to 5%, protected at <= 2%); secondary until depleted."""
+    """Lead conserves (delegates below 40%, transfers at <= 10% to 40% headroom, protected at <= 5%);
+    secondary until depleted."""
 
     def lead(self, s, pref='codex', current=None):
         return o.choose_lead(pref, H_of(self.coord(), s), current=current)
 
+    def test_policy_constants_are_shared(self):
+        from crosstalk import usage, wake, tui
+        self.assertEqual((usage.DELEGATE_BELOW, usage.SUCCESSOR_HEADROOM, usage.WARN_LEFT, usage.PROTECT_LEFT,
+                          usage.DEPLETED_LEFT), (40.0, 40.0, 10.0, 5.0, 0.0))
+        self.assertEqual((o.RESERVE, o.HEADROOM, o.WARN, o.PROTECT, o.EXHAUSTED), (40.0, 40.0, 10.0, 5.0, 0.0))
+        self.assertEqual(wake.BLOCK_BELOW, o.PROTECT)
+        self.assertEqual((tui.WARN_AT, tui.SAVE_AT), (o.WARN, o.PROTECT))
+
+    def test_status_boundaries(self):
+        cases = ((10.5, 'ok'), (10.0, 'low'), (5.5, 'low'), (5.0, 'critical'), (0.5, 'critical'), (0, 'exhausted'))
+        for left, want in cases:
+            H = H_of(self.coord(), snap(codex=left))
+            self.assertEqual(H['codex']['status'], want, left)
+
+    def test_delegation_and_headroom_boundaries(self):
+        for left, keeps in ((40, True), (39.5, False)):
+            H = H_of(self.coord(), snap(codex=left, claude=0))
+            ex, why, _ = o.choose_executor('substantial', 'codex', H, False)
+            self.assertEqual(ex, 'codex' if keeps else None, (left, why))
+        self.assertEqual(self.lead(snap(codex=8, claude=40))[0], 'claude')      # exactly 40% is headroom
+        a, why = self.lead(snap(codex=8, claude=39.5))
+        self.assertEqual(a, 'codex')
+        self.assertIn('no known headroom', why)
+
     def test_statuses_and_weekly(self):
-        H = H_of(self.coord(), snap(codex=80, codex_wk=4, claude=1.5))
-        self.assertEqual((H['codex']['status'], H['codex']['left']), ('low', 4))    # weekly counts
+        H = H_of(self.coord(), snap(codex=80, codex_wk=8, claude=4))
+        self.assertEqual((H['codex']['status'], H['codex']['left']), ('low', 8))    # weekly counts
         self.assertEqual(H['claude']['status'], 'critical')
-        H = H_of(self.coord(), snap(codex=0, claude=6))
+        H = H_of(self.coord(), snap(codex=0, claude=11))
         self.assertEqual((H['codex']['status'], H['claude']['status']), ('exhausted', 'ok'))
 
     def test_stale_after_ten_minutes(self):
@@ -587,15 +697,15 @@ class ReservePolicy(Base):
         self.assertIn('reset unknown', H['codex']['note'])
         self.assertEqual(H['claude']['status'], 'exhausted')       # 0% left, stale reading, reset in future
 
-    def test_explicit_lead_kept_down_to_five(self):
-        self.assertEqual(self.lead(snap(codex=6, claude=90))[0], 'codex')
+    def test_explicit_lead_kept_down_to_ten(self):
+        self.assertEqual(self.lead(snap(codex=11, claude=90))[0], 'codex')
 
     def test_low_lead_hands_over_only_with_headroom(self):
-        self.assertEqual(self.lead(snap(codex=4, claude=80))[0], 'claude')
-        a, why = self.lead(snap(codex=4, claude=20))
+        self.assertEqual(self.lead(snap(codex=8, claude=80))[0], 'claude')
+        a, why = self.lead(snap(codex=8, claude=20))
         self.assertEqual(a, 'codex')
         self.assertIn('no known headroom', why)
-        self.assertEqual(self.lead(snap(codex=4, claude=None, claude_wk=None))[0], 'codex')  # unknown != headroom
+        self.assertEqual(self.lead(snap(codex=8, claude=None, claude_wk=None))[0], 'codex')  # unknown != headroom
 
     def test_protected_lead_hands_to_healthy_or_nobody(self):
         self.assertEqual(self.lead(snap(codex=1.5, claude=None, claude_wk=None))[0], 'claude')
@@ -605,7 +715,7 @@ class ReservePolicy(Base):
         self.assertEqual(self.lead(snap(codex=1.5, claude=90), current='codex')[0], 'claude')
 
     def test_auto_never_picks_protected(self):
-        self.assertEqual(o.choose_lead('auto', H_of(self.coord(), snap(codex=1, claude=4)))[0], 'claude')
+        self.assertEqual(o.choose_lead('auto', H_of(self.coord(), snap(codex=1, claude=8)))[0], 'claude')
         self.assertIsNone(o.choose_lead('auto', H_of(self.coord(), snap(codex=1, claude=0)))[0])
 
     def test_secondary_used_until_depleted(self):
@@ -633,8 +743,8 @@ class ReservePolicy(Base):
         self.assertEqual(st['steps'][1]['owner'], 'claude')
         self.assertTrue(any('warning: claude (secondary)' in d and 'until depleted' in d for d in st['decisions']))
 
-    def test_warns_at_five_and_two(self):
-        self.snap = snap(codex=4, claude=20)
+    def test_warns_at_ten(self):
+        self.snap = snap(codex=8, claude=20)
         self.coord().start('goal', lead='codex')
         st = self.state()
         self.assertTrue(any('warning: codex (lead) is low' in d for d in st['decisions']))

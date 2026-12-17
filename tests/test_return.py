@@ -10,7 +10,7 @@ from pathlib import Path
 sys.path.insert(0, str(Path(__file__).resolve().parent))
 sys.path.insert(0, str(Path(__file__).resolve().parents[1] / 'src'))
 from crosstalk import orchestrate as o  # noqa: E402
-from test_orchestrate import PLAN, QUOTA, Base, win  # noqa: E402
+from test_orchestrate import PLAN, QUOTA, Base, isolated_process, win  # noqa: E402
 
 ACK = [{'out': 'ACK: lead. Taking over.'}]
 
@@ -92,7 +92,7 @@ class InitialFallbackAndReturn(ReturnBase):
         self.run_direction('claude')
 
     def test_intent_persisted_at_start(self):
-        self.snap = snapshot(codex=3)                  # never recovers
+        self.snap = snapshot(codex=8)                  # never recovers
         self.assertEqual(self.coord().start('ship it', lead='codex'), 0, self.lines)
         st = self.state()
         self.assertEqual(st['lead'], 'claude')
@@ -138,11 +138,11 @@ class BothWindows(ReturnBase):
         self.assertEqual(self.transfers(), [])
 
     def test_weekly_fresh_below_headroom_waits(self):
-        self.after('planner', snapshot(codex=3), snapshot(codex=95, codex_wk=20))
+        self.after('planner', snapshot(codex=8), snapshot(codex=95, codex_wk=39))
         self.assertEqual(self.coord().start('ship it', lead='codex'), 0, self.lines)
         self.assertEqual(self.state()['lead'], 'claude')
         self.assertEqual(self.transfers(), [])
-        self.assertIn('below the 25% headroom', self.ret()['waiting'])
+        self.assertIn('below the 40% headroom', self.ret()['waiting'])
 
     def test_both_windows_limiting_uses_later_reset(self):
         both = snapshot(codex=entry(2, reset_in=1800), codex_wk=entry(1, reset_in=86400))
@@ -348,7 +348,8 @@ class OptOutAndSticky(ReturnBase):
         old = sys.stdout
         try:
             sys.stdout = open(os.devnull, 'w')
-            rc = o.main(['run', 'x', '--lead', 'codex', '--no-return', '--dry-run', '--project', str(self.project)])
+            with isolated_process(self.tmp.name, self.bin):
+                rc = o.main(['run', 'x', '--lead', 'codex', '--no-return', '--dry-run', '--project', str(self.project)])
         finally:
             sys.stdout.close()
             sys.stdout = old
@@ -406,7 +407,7 @@ class HealthyLeadAndCriticalFallback(ReturnBase):
 
 class Display(ReturnBase):
     def test_dry_run_shows_return(self):
-        self.snap = snapshot(codex=3)
+        self.snap = snapshot(codex=8)
         self.assertEqual(self.coord().start('ship it', lead='codex', dry=True), 0)
         text = '\n'.join(self.lines)
         self.assertIn('return: on · claude leads now; codex (preferred) is low: limiting 5h', text)

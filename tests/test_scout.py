@@ -97,6 +97,15 @@ class ScoutTest(unittest.TestCase):
         with patch.object(scout, "_alive", return_value=False):
             self.assertEqual(scout.status()["state"], "failed")
 
+    def test_cascade_dry_run_uses_shared_delegation_threshold(self):
+        from crosstalk import usage
+        self.assertEqual(self.call("check", "--cascade", "--dry-run", "--lead", "claude"), 0)
+        plan = json.loads(self.output.getvalue())
+        self.assertEqual(plan["priority"], ["agy", "codex", "claude"])
+        self.assertEqual(plan["primary_min_left"], usage.DELEGATE_BELOW)
+        self.assertEqual(plan["primary_min_left"], 40)
+        self.run.assert_not_called()
+
 
 class CascadeTest(unittest.TestCase):
     def test_priority_and_recovery(self):

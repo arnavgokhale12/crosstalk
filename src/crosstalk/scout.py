@@ -4,6 +4,8 @@ import argparse, json, math, os, re, shutil, stat, subprocess, sys, tempfile, ti
 from datetime import datetime, timezone
 from pathlib import Path
 
+from . import usage
+
 MAX_BYTES = 32 * 1024
 HISTORY_FILE = "scout-history.json"
 HISTORY_ENV = "CROSSTALK_SCOUT_HISTORY"
@@ -420,7 +422,7 @@ def _main(argv: list[str] | None = None) -> int:
     prompt = _prompt(args.task, text)
     if args.cascade and args.dry_run:
         lead = args.lead or "codex"
-        print(json.dumps({"priority": ["agy", "claude" if lead=="codex" else "codex", lead], "primary_min_left": 25}))
+        print(json.dumps({"priority": ["agy", "claude" if lead=="codex" else "codex", lead], "primary_min_left": usage.DELEGATE_BELOW}))
         return 0
     if args.dry_run:
         print(

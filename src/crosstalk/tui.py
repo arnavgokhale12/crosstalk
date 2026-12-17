@@ -247,11 +247,32 @@ def shimmer(lines, view_state, now):
     return out
 
 
+# Playful word after a running timer only. Changes every VERB_EVERY seconds; each agent starts at its
+# own place in the list so rows differ. Never shown for completed rows or with reduced motion.
+VERBS = ('tinkering', 'noodling', 'percolating', 'puzzling', 'whittling', 'brewing', 'spelunking',
+         'untangling', 'pondering', 'sleuthing', 'conjuring', 'tidying', 'wrangling', 'mulling',
+         'simmering', 'sketching', 'rummaging', 'calibrating', 'finessing', 'scheming', 'polishing',
+         'weaving', 'fiddling', 'distilling', 'juggling')
+VERB_EVERY = 15
+VERB_STRIDE = 7          # coprime with len(VERBS): consecutive words are far apart in the list
+
+
+def activity_verb(who, now):
+    """Stable for `who` within each VERB_EVERY-second window (deterministic across restarts)."""
+    seed = sum(map(ord, str(who))) * 11
+    return VERBS[(seed + int(now // VERB_EVERY) * VERB_STRIDE) % len(VERBS)]
+
+
 def _row(who, indent, label, since, doing, now, width, spin, live=True):
     head = f'{indent}{spin} {label} {dur(since, now)}'
+    animate = live and not reduced_motion()
+    verb = f' {activity_verb(who, now)}…' if animate else ''
     room = width - len(head) - 3
-    tail = f' · {doing}' if doing and room >= 8 else ''
-    if live and not reduced_motion():
+    if len(verb) > room + 3:
+        verb = ''
+    room -= len(verb)
+    tail = verb + (f' · {doing}' if doing and room >= 8 else '')
+    if animate:
         return Live(who, head, tail, width, now)
     return fit(f'{fg(who, True)}{head}{RESET}{DIM}{tail}{RESET}', width)
 
@@ -341,9 +362,9 @@ def agents_line(d, now, agy_state=None):
 def header(d, width, show_work, only_hand, now=None, agy_state=None):
     now = time.time() if now is None else now
     tok = d.get('codex_context_tokens')
-    note = f'{DIM}Codex context {round(tok / 1000)}k tokens/step{RESET}' if tok else ''
+    note = f'{DIM}Codex last input {round(tok / 1000)}k{RESET}' if tok else ''
     mode = 'agent handoffs' if only_hand else ('all + work' if show_work else 'messages')
-    title = agents_line(d, now, agy_state) + f'   {note}'
+    title = agents_line(d, now, agy_state) + (f'   {note}' if note else '')
     keys = (f'{DIM}[w] work  [h] handoffs  [j/k] scroll  [g] latest  [q] quit · {mode} · '
             f'{datetime.fromtimestamp(now):%-I:%M:%S %p}{RESET}')
     return [title, keys, DIM + '─' * width + RESET]
@@ -353,7 +374,7 @@ def header(d, width, show_work, only_hand, now=None, agy_state=None):
 
 STALE_AFTER = 600        # seconds; older usage readings are ignored (except a confirmed limit of 0)
 LEAD_TTL = 15            # seconds the lead lookup is reused (no file IO per frame)
-WARN_AT, SAVE_AT = 5.0, 2.0
+WARN_AT, SAVE_AT = usage.WARN_LEFT, usage.PROTECT_LEFT
 _lead_cache = {'at': None, 'cwd': None, 'val': None}
 
 
@@ -426,7 +447,7 @@ def _back_at(wins):
 
 
 def lead_banner(snap, lead, now):
-    """(level, text) for the lead's capacity, or None. Levels: warn (<=5%), save (<=2%), out, both."""
+    """(level, text) for the lead's capacity, or None. Levels: warn (<= WARN_AT), save (<= SAVE_AT), out, both."""
     if not snap or lead not in ('codex', 'claude'):
         return None
     mine = _windows(snap, lead, now)
@@ -475,8 +496,8 @@ RETURN_STYLE = {'restored': f'{CSI}1;38;2;74;222;128m', 'passed': DIM}
 
 
 class ReturnWatch:
-    """Remembers, per viewer and only in memory, which agent this viewer saw low (<=5%, protected
-    or confirmed exhausted), and says when it is back. Healthy needs both 5h and weekly fresh and >5%."""
+    """Remembers, per viewer and only in memory, which agent this viewer saw low (<= WARN_AT, protected
+    or confirmed exhausted), and says when it is back. Healthy needs both 5h and weekly fresh and > WARN_AT."""
 
     def __init__(self):
         self.low = {}        # who -> {key: (resets_at, seen_at)} of the limiting windows last seen low
@@ -563,25 +584,20 @@ def return_line(view_state, snap, now, cols):
         return None
 
 
-def _title_row(title, d, now, agy_state, snap, cols):
-    """Title with the Codex 5h meter. Agent names are never cut for it; only the note may be."""
-    try:
-        keep = usage.vlen(agents_line(d, now, agy_state))
-        return usage.place(title, usage.variants('Codex', (snap or {}).get('codex'), RGB['codex']),
-                           cols - 1, keep=keep)
-    except Exception:
-        return title
-
-
-def agy_5h_row(left, snap, now, cols):
-    """Third header row, under Claude 5h: Antigravity reports no 5h window, so it says so
-    ('unavailable') unless the caller supplies a real snap['agy'] reading. Never estimated."""
-    try:
-        e = (snap or {}).get('agy')
-        opts = usage.variants(NAME['agy'], e if isinstance(e, dict) else None, RGB['agy'], False, now)
-        return usage.place(left, opts, cols - 1, keep=usage.vlen(left))
-    except Exception:
-        return left
+QUOTA_SHORT = {'codex': 'Codex', 'claude': 'Claude', 'agy': 'Agy'}
+QUOTA_TINY = {'codex': 'Cod', 'claude': 'Cla', 'agy': 'Agy'}
+# (names, gap, bar_n, show_left, show_reset, show_tag, show_stale, pad_pct, na_text, sep)
+QUOTA_TIERS = (
+    (NAME,        '  ', 10, True,  True,  True,  True,  True,  'unavailable', f'  {DIM}│{RESET}  '),
+    (NAME,        '  ', 10, False, True,  True,  True,  True,  'unavailable', f'  {DIM}│{RESET}  '),
+    (NAME,        '  ',  5, False, True,  True,  True,  True,  'unavailable', f' {DIM}│{RESET} '),
+    (NAME,        ' ',   0, False, True,  True,  True,  True,  'n/a',         f' {DIM}│{RESET} '),
+    (NAME,        ' ',   0, False, False, True,  True,  True,  'n/a',         f' {DIM}│{RESET} '),
+    (QUOTA_SHORT, ' ',   0, False, False, True,  True,  False, 'n/a',         ' '),
+    (QUOTA_TINY,  ' ',   0, False, False, True,  True,  False, 'n/a',         ' '),
+    (QUOTA_TINY,  ' ',   0, False, False, False, True,  False, 'n/a',         ' '),
+    (QUOTA_TINY,  ' ',   0, False, False, False, False, False, 'n/a',         ' '),
+)
 
 
 def promoted(snap, lead, now, quota):
@@ -590,19 +606,73 @@ def promoted(snap, lead, now, quota):
             and bool(_usable(quota, now)) and quota['pct'] < 100)
 
 
-def agy_row(agy_state, snap, now, cols, lead=None):
-    """Sixth header row: scout status left, Antigravity weekly meter right. The quota is
-    snap['agy_wk'] when the caller supplies it, else the in-memory background reading (never runs agy)."""
-    left = f'{DIM}scout · {agy_state}{RESET}' if agy_state else ''
+def _quota_cell(who, entry, weekly, now, tier):
+    """Render one 5h or weekly cell for `who` at the given QUOTA_TIERS spec."""
+    _, _, bar_n, show_left, show_reset, show_tag, show_stale, pad_pct, na_text, _ = tier
+    win = 'wk' if weekly else '5h'
+    tag = f'{DIM}{win}{RESET} ' if show_tag else ''
+    if not isinstance(entry, dict) or entry.get('pct') is None:
+        return f'{tag}{DIM}{na_text}{RESET}'
+    c = fg(who)
+    rem = max(0.0, min(100.0, usage.left(entry)))
+    parts = [tag] if tag else []
+    if bar_n:
+        k = int(round(rem / 100 * bar_n))
+        parts.append(f'{c}{"█" * k}{RESET}{DIM}{"░" * (bar_n - k)}{RESET} ')
+    pct = f'{round(rem)}%'
+    parts.append(f'{c}{pct:>4}{RESET}' if pad_pct else f'{c}{pct}{RESET}')
+    if show_left:
+        parts.append(' left')
+    if show_reset:
+        rt = '↻' + usage.reset_text(entry, weekly)
+        pad = 8 if not weekly else (10 if show_stale and usage.is_stale(entry, now) else 0)
+        parts.append(f' {DIM}{rt:<{pad}}{RESET}' if pad else f' {DIM}{rt}{RESET}')
+    if show_stale and usage.is_stale(entry, now):
+        parts.append(f' {DIM}stale{RESET}')
+    return ''.join(parts)
+
+
+def _render_quota_tier(entries, now, tier):
+    """Render all three agent quota rows with aligned columns for one tier."""
+    names, gap, _, _, _, _, _, _, _, sep = tier
+    nw = max(len(names[who]) for who, _, _ in entries)
+    c5s = [_quota_cell(who, e5, False, now, tier) for who, e5, _ in entries]
+    cws = [_quota_cell(who, ew, True, now, tier) for who, _, ew in entries]
+    w5 = max(usage.vlen(c) for c in c5s)
+    rows = []
+    for (who, _, _), c5, cw in zip(entries, c5s, cws):
+        label = f'{fg(who, True)}{names[who]:<{nw}}{RESET}'
+        pad5 = ' ' * (w5 - usage.vlen(c5))
+        rows.append(f'{label}{gap}{c5}{pad5}{sep}{cw}')
+    return rows
+
+
+def _quota_entries(snap, now):
+    """[(who, 5h_entry, wk_entry)] for Codex, Claude, Antigravity. Never estimates Antigravity 5h."""
+    snap = snap or {}
+    agy_5h = snap.get('agy') if isinstance(snap.get('agy'), dict) and snap['agy'].get('pct') is not None else None
     try:
-        snap = snap or {}
-        e = snap['agy_wk'] if 'agy_wk' in snap else agy_usage.cached(now)
-        if promoted(snap, lead or lead_agent(now), now, e):
-            left = f'{fg("agy", True)}Antigravity · secondary{RESET}' + (f' · {agy_state}' if agy_state else '')
-        opts = usage.variants(NAME['agy'], e, RGB['agy'], True, now)
-        return usage.place(left, opts, cols - 1, keep=usage.vlen(left))
+        agy_wk = snap['agy_wk'] if 'agy_wk' in snap else agy_usage.cached(now)
     except Exception:
-        return left
+        agy_wk = None
+    return [
+        ('codex', snap.get('codex'), snap.get('codex_wk')),
+        ('claude', snap.get('claude'), snap.get('claude_wk')),
+        ('agy', agy_5h, agy_wk),
+    ]
+
+
+def quota_rows(snap, now, cols):
+    """Three aligned quota rows (Codex, Claude, Antigravity), richest tier fitting `cols`."""
+    try:
+        entries = _quota_entries(snap, now)
+    except Exception:
+        entries = [('codex', None, None), ('claude', None, None), ('agy', None, None)]
+    for tier in QUOTA_TIERS:
+        rows = _render_quota_tier(entries, now, tier)
+        if max(usage.vlen(r) for r in rows) <= cols:
+            return rows
+    return [fit(r, cols) for r in rows]
 
 
 def compose(d, cols, rows, view_state, body, now=None, snap=None, lead=None):
@@ -622,35 +692,30 @@ def compose(d, cols, rows, view_state, body, now=None, snap=None, lead=None):
                 view_state['scout_record'] = {}
         record = view_state.get('scout_record', {})
         sstate = record.get('state') if record.get('provider','agy') == 'agy' else None
-        head = header(d, cols, sw, oh, now, sstate)
-        head[2:2] = ['', '', '', '']  # Antigravity 5h, then weekly Codex, Claude, Antigravity; above the rule
-        lines, grew = body.get(d, cols, sw, oh)
-        scroll = view_state['scroll']
-        if scroll and grew > 0:
-            scroll += grew        # keep the scrolled-back view still while new lines arrive
-        foot = footer(d, cols, rows, now, record)
-        if scroll:
-            head[2] = f'{INV} scrolled back {scroll} lines · g for latest {RESET}'
         if snap is None:
             try:
                 snap = usage.snapshot()
             except Exception:
                 snap = {}
-        title = head[0]
-        quota = usage.overlay([head[0], head[1], head[3], head[4]], cols, RGB, snap)
-        head[0], head[1], head[3], head[4] = quota
-        head[0] = _title_row(title, d, now, sstate, snap, cols)
-        head[2] = agy_5h_row(head[2], snap, now, cols)
-        head[5] = agy_row(sstate, snap, now, cols, lead)
+        head = header(d, cols, sw, oh, now, sstate)
+        head[2:2] = quota_rows(snap, now, cols)     # Codex, Claude, Antigravity 5h | wk above the rule
+        lines, grew = body.get(d, cols, sw, oh)
+        scroll = view_state['scroll']
+        if scroll and grew > 0:
+            scroll += grew        # keep the scrolled-back view still while new lines arrive
+        scroll_line = f'{INV} scrolled back {scroll} lines · g for latest {RESET}' if scroll else None
+        foot = footer(d, cols, rows, now, record)
         warn = banner_line(snap, now, lead)
         if warn:
             head.append(warn)                        # just below the rule, above the messages
+        if scroll_line:
+            head.append(scroll_line)
         back = return_line(view_state, snap, now, cols)
         if back and rows >= len(head) + len(foot) + 4:
             head.append(back)                        # below the lead warning; dropped first when short
         if rows < len(head) + len(foot) + 3:        # tiny pane: keep the title, drop the rest of the header
             head = ([head[0]] + ([warn] if warn and rows >= len(foot) + 3 else [])
-                    + ([head[2]] if scroll and rows >= len(foot) + 4 + bool(warn) else []))
+                    + ([scroll_line] if scroll_line and rows >= len(foot) + 4 + bool(warn) else []))
         room = max(0, rows - len(head) - len(foot))
         scroll = max(0, min(scroll, max(0, len(lines) - room)))
         view_state['scroll'] = scroll

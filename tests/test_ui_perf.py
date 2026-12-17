@@ -140,9 +140,9 @@ class ComposeTests(unittest.TestCase):
         body = tui.Body()
         d = data(n=40)
         self.vs['scroll'] = 10
-        before = self.compose(d, 80, 20, body)[5:12]
+        before = self.compose(d, 80, 20, body)[7:14]
         d2 = dict(d, events=d['events'] + [dict(at=NOW, frm='codex', to='claude', kind='say', text='new')])
-        after = self.compose(d2, 80, 20, body)[5:12]
+        after = self.compose(d2, 80, 20, body)[7:14]
         self.assertEqual(before, after)
         self.assertGreater(self.vs['scroll'], 10)
 
@@ -152,10 +152,14 @@ class ComposeTests(unittest.TestCase):
         st = busy_status()
         st['codex']['last'] = st['claude']['last'] = NOW - 200
         scr = [vis(l) for l in tui.compose(dict(data(st), now=NOW - 1), 160, 30, self.vs, tui.Body(), NOW, snap)]
-        self.assertEqual(sum('%' in l for l in scr[:6]), 5)
-        self.assertIn('Antigravity 5h unavailable', scr[2])
-        self.assertIn('Antigravity', scr[5])                # sixth quota row: Antigravity weekly
-        self.assertTrue(set(scr[6]) <= {'─'})
+        self.assertTrue(scr[0].startswith('crosstalk'))
+        self.assertIn('[q] quit', scr[1])
+        self.assertEqual(sum('%' in l for l in scr[2:5]), 3)
+        self.assertTrue(scr[2].startswith('Codex'))
+        self.assertTrue(scr[3].startswith('Claude'))
+        self.assertTrue(scr[4].startswith('Antigravity'))
+        self.assertIn('5h unavailable', scr[4])
+        self.assertTrue(set(scr[5]) <= {'─'})
         self.assertIn('Codex turn 3m 34s', scr[-4])
         self.assertIn('Claude turn time unknown', scr[-1])
 

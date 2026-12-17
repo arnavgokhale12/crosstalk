@@ -154,15 +154,20 @@ class Layout(NoAgy):
             for tok in (None, 123456):
                 scr = self.compose(cols, agy=e, state='running', tok=tok)
                 self.assertTrue(scr[0].startswith(AGENTS.replace('○ Antigravity', '● Antigravity')), (cols, scr[0]))
-                self.assertIn('Codex', scr[0][len(AGENTS):])           # Codex 5h meter still on row 1
-                self.assertIn('Claude', scr[1])
-                self.assertIn('Antigravity 5h unavailable', scr[2])
-                self.assertIn('Codex', scr[3])
-                self.assertIn('Claude', scr[4])
-                self.assertTrue(scr[5].startswith('scout · running'), scr[5])
-                self.assertIn('Antigravity wk', scr[5])
-                self.assertIn('86% left', scr[5])
-                self.assertTrue(set(scr[6]) <= {'─'}, scr[6])
+                if tok and cols >= 100:
+                    self.assertIn('Codex last input 123k', scr[0])
+                if cols >= 100:
+                    self.assertIn('[q] quit · all + work ·', scr[1])
+                self.assertTrue(scr[2].startswith('Codex') and '5h' in scr[2] and 'wk' in scr[2], scr[2])
+                self.assertTrue(scr[3].startswith('Claude') and '5h' in scr[3] and 'wk' in scr[3], scr[3])
+                self.assertTrue(scr[4].startswith('Antigravity') and '5h unavailable' in scr[4], scr[4])
+                self.assertIn('wk', scr[4])
+                self.assertIn('86%', scr[4])
+                if cols >= 100:
+                    self.assertIn('86% left', scr[4])
+                    self.assertIn('↻', scr[4])
+                self.assertFalse(any('scout' in ln or 'secondary' in ln for ln in scr[:6]))
+                self.assertTrue(set(scr[5]) <= {'─'}, scr[5])
                 for ln in scr:
                     self.assertLessEqual(len(ln), cols)
 
@@ -171,20 +176,21 @@ class Layout(NoAgy):
             for cols in (80, 100, 136):
                 scr = self.compose(cols)
                 self.assertTrue(scr[0].startswith(AGENTS), scr[0])
-                self.assertIn('Antigravity wk', scr[5])
-                self.assertNotIn('scout', scr[5])
-                self.assertNotIn('Antigravity', scr[4])            # existing rows keep their meters only
+                self.assertIn('Antigravity', scr[4])
+                self.assertIn('5h unavailable', scr[4])
+                self.assertIn('wk unavailable', scr[4])
+                self.assertFalse(any('scout' in ln for ln in scr[:6]))
             cached.assert_called()
 
     def test_scout_status_states(self):
         for st in ('running', 'done', 'failed'):
             scr = self.compose(100, agy=None, state=st)
-            self.assertTrue(scr[5].startswith(f'scout · {st}'))
+            self.assertFalse(any('scout' in ln or 'secondary' in ln for ln in scr[:6]))
             self.assertEqual('●' if st == 'running' else '○', scr[0][len(AGENTS) - len('Antigravity') - 2])
 
     def test_stale_reading_is_labelled(self):
         scr = self.compose(136, agy={'pct': 13.69, 'seen_at': NOW - 3600, 'resets_at': NOW + 86400})
-        self.assertIn('stale', scr[5])
+        self.assertIn('stale', scr[4])
 
     def test_header_also_lists_antigravity(self):
         self.assertTrue(vis(tui.header(data(), 80, True, False, NOW)[0]).startswith(AGENTS))
@@ -196,7 +202,7 @@ class Layout(NoAgy):
                 scr = self.compose(100)
             finally:
                 agy_usage._poller._entry = None
-        self.assertIn('86% left', scr[5])
+        self.assertIn('86% left', scr[4])
 
     def test_tiny_panes_fit(self):
         for cols in (1, 30, 80, 100, 136):

@@ -75,33 +75,53 @@ class Motion(unittest.TestCase):
 
 
 class AntigravityFiveHour(Motion):
-    def test_row_order_and_right_edge_alignment(self):
+    def test_row_order_and_aligned_columns(self):
         for cols in (80, 100, 136, 200):
-            scr = [vis(l) for l in self.compose(data(), cols, record=scout())[0]]
-            self.assertIn('Codex', scr[0][len('crosstalk  ○ You  ○ Codex  ○ Claude  ● Antigravity'):])
-            self.assertIn('Claude 5h', scr[1])
-            self.assertTrue(scr[2].endswith('Antigravity 5h unavailable'), (cols, scr[2]))
-            self.assertIn('Codex  wk', scr[3])
-            self.assertIn('Claude wk', scr[4])
-            self.assertTrue(scr[5].startswith('scout · running'), scr[5])     # scout status kept
-            self.assertIn('Antigravity wk', scr[5])
-            self.assertTrue(set(scr[6]) <= {'─'})
-            for i in range(6):                                                 # one right edge
-                self.assertEqual(len(scr[i]), cols - 1, (cols, i, scr[i]))
+            raw, _ = self.compose(data(), cols, record=scout())
+            scr = [vis(l) for l in raw]
+            self.assertTrue(scr[0].startswith('crosstalk  ○ You  ○ Codex  ○ Claude  ● Antigravity'))
+            self.assertIn('[q] quit', scr[1])
+            self.assertTrue(scr[2].startswith('Codex') and '5h' in scr[2] and 'wk' in scr[2])
+            self.assertTrue(scr[3].startswith('Claude') and '5h' in scr[3] and 'wk' in scr[3])
+            self.assertTrue(scr[4].startswith('Antigravity') and '5h unavailable' in scr[4])
+            self.assertIn('wk', scr[4])
+            self.assertTrue(set(scr[5]) <= {'─'})
+            self.assertFalse(any('scout' in ln or 'secondary' in ln for ln in scr[:6]))
+            self.assertIn('Antigravity scout', scr[-1])                # bottom activity kept
+            # Aligned separator and weekly column across all three agent rows, with agent colors.
+            self.assertEqual(len({ln.index('│') for ln in scr[2:5]}), 1, (cols, scr[2:5]))
+            self.assertEqual(len({ln.index('wk') for ln in scr[2:5]}), 1, (cols, scr[2:5]))
+            for row, who in zip(raw[2:5], ('codex', 'claude', 'agy')):
+                self.assertIn(tui.fg(who, True), row)
+            if cols >= 100:
+                for ln in scr[2:4]:
+                    self.assertIn('█', ln)
+                    self.assertEqual(ln.count('↻'), 2, ln)
+                self.assertIn('█', scr[4])
+                self.assertEqual(scr[4].count('↻'), 1, scr[4])
 
     def test_never_guesses_from_weekly_or_activity(self):
         for agy_wk in (w(0), w(14), w(99.9), None):
             snap = {'codex': w(10), 'claude': w(30), 'agy_wk': agy_wk}
-            row = vis(self.compose(data(), 120, snap=snap, record=scout())[0][2])
-            self.assertIn('Antigravity 5h unavailable', row)
-            self.assertNotIn('%', row)
+            row = vis(self.compose(data(), 120, snap=snap, record=scout())[0][4])
+            self.assertIn('5h unavailable', row)
+            self.assertNotIn('%', row.split('│')[0])
         for bad in ('80', 80, [], 0):
-            row = vis(self.compose(data(), 120, snap={'agy': bad})[0][2])
-            self.assertIn('unavailable', row)
+            row = vis(self.compose(data(), 120, snap={'agy': bad})[0][4])
+            self.assertIn('5h unavailable', row)
 
-    def test_narrow_uses_short_form_and_small_screens_fit(self):
-        row = vis(self.compose(data(), 22)[0][2])
-        self.assertTrue(row.endswith('Antigravity 5h n/a'), row)
+    def test_narrow_prioritizes_percentages_and_small_screens_fit(self):
+        scr22 = [vis(l) for l in self.compose(data(), 22)[0]]
+        self.assertIn('90%', scr22[2])
+        self.assertIn('80%', scr22[2])
+        self.assertIn('5h n/a', scr22[4])
+        self.assertIn('86%', scr22[4])
+        stale = {'codex': dict(w(10), seen_at=NOW - 1200), 'claude': w(30), 'codex_wk': w(20),
+                 'claude_wk': w(40), 'agy_wk': w(14)}
+        scr36 = [vis(l) for l in self.compose(data(), 36, snap=stale)[0]]
+        self.assertIn('90%', scr36[2])
+        self.assertIn('stale', scr36[2])
+        self.assertIn('80%', scr36[2])
         for cols in (1, 5, 20, 30, 60, 80):
             for rows in (1, 2, 3, 4, 6, 8, 9, 12, 30):
                 for d in (data(), data(codex=True, claude=True), None):
@@ -178,7 +198,50 @@ class Sheen(Motion):
             self.assertNotIsInstance(tui.scout_row(scout(), NOW, 80, '◐'), tui.Live)
             _, vs = self.compose(data(codex=True, claude=True), record=scout())
             self.assertEqual(vs['live'], [])
-        self.assertEqual(vis(r), vis(self.row()))
+        verb = f' {tui.activity_verb("codex", NOW)}…'
+        self.assertEqual(vis(r), vis(self.row()).replace(verb, '', 1))      # same text, minus the verb
+
+
+class ActivityVerbs(Motion):
+    def row(self, now, who='codex', label='Codex turn', live=True, width=100):
+        return vis(tui._row(who, '', label, NOW - 300, 'pytest -q', now, width, '◐', live=live))
+
+    def test_after_timer_with_literal_label_and_fixed_timer_position(self):
+        base = NOW - NOW % tui.VERB_EVERY
+        for k in range(6):
+            t = base + k * tui.VERB_EVERY
+            r = self.row(t)
+            timer = tui.dur(NOW - 300, t)
+            self.assertEqual(r, f'◐ Codex turn {timer} {tui.activity_verb("codex", t)}… · pytest -q')
+            self.assertEqual(r.index(timer), len('◐ Codex turn '))
+
+    def test_rotates_every_15s_and_stable_within_window(self):
+        base = NOW - NOW % 15
+        for who in ('codex', 'claude', 'agy', 'script'):
+            words = [tui.activity_verb(who, base + 15 * k) for k in range(8)]
+            self.assertTrue(all(a != b for a, b in zip(words, words[1:])), (who, words))
+            self.assertGreater(len(set(words)), 6)
+            for t in (0, 0.5, 7, 14.99):
+                self.assertEqual(tui.activity_verb(who, base + t), words[0])
+        self.assertEqual(len({tui.activity_verb(a, base) for a in ('codex', 'claude', 'agy', 'script')}), 4)
+
+    def test_running_scout_gets_verb_completed_and_reduced_motion_do_not(self):
+        verb = tui.activity_verb('agy', NOW)
+        running = vis(tui.scout_row(scout(), NOW, 100, '◐'))
+        self.assertTrue(running.startswith('◐ Antigravity scout 42s ' + verb + '…'), running)
+        for st in ('done', 'failed'):
+            done = vis(tui.scout_row(scout(st), NOW, 100, '✓'))
+            self.assertFalse(any(v in done for v in tui.VERBS), done)
+        self.assertFalse(any(v in self.row(NOW, live=False) for v in tui.VERBS))
+        with mock.patch.dict('os.environ', {'CROSSTALK_REDUCED_MOTION': '1'}):
+            self.assertFalse(any(v in self.row(NOW) for v in tui.VERBS))
+            self.assertFalse(any(v in vis(tui.scout_row(scout(), NOW, 100, '◐')) for v in tui.VERBS))
+
+    def test_narrow_rows_fit_and_drop_verb_before_timer(self):
+        for cols in (1, 10, 20, 24, 30, 40):
+            r = self.row(NOW, width=cols)
+            self.assertLessEqual(width(r), cols)
+        self.assertEqual(self.row(NOW, width=20), '◐ Codex turn 5m 00s')
 
 
 class CachedFrames(Motion):

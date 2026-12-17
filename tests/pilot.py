@@ -52,7 +52,7 @@ TASKS = {
     'limits': [
         ('In src/crosstalk/orchestrate.py: what percent of capacity left does the lead keep in reserve instead '
          'of taking substantial execution, and at what percent left is the lead protected (no further calls)?',
-         {'RESERVE_PCT': 25, 'PROTECT_PCT': 2}),
+         {'RESERVE_PCT': 40, 'PROTECT_PCT': 5}),
         ('In src/crosstalk/usage.py: after how many seconds without fresh data is a window labelled stale, and '
          'for how many seconds is a usage snapshot reused?',
          {'STALE_SECS': 600, 'SNAPSHOT_TTL_SECS': 15}),
@@ -70,12 +70,12 @@ TASKS = {
          {'GRACE_SECS': 120, 'EXPIRE_HOURS': 12}),
         ('In src/crosstalk/wake.py: below what percent left does a window count as out until its reset, and '
          'how many days ahead at most can a wake be scheduled?',
-         {'BLOCK_BELOW_PCT': 2, 'MAX_AHEAD_DAYS': 8}),
+         {'BLOCK_BELOW_PCT': 5, 'MAX_AHEAD_DAYS': 8}),
     ],
 }
 SOURCE = {   # KEY: (path, constant, transform)
-    'RESERVE_PCT': ('src/crosstalk/orchestrate.py', 'RESERVE', None),
-    'PROTECT_PCT': ('src/crosstalk/orchestrate.py', 'PROTECT', None),
+    'RESERVE_PCT': ('src/crosstalk/usage.py', 'DELEGATE_BELOW', None),
+    'PROTECT_PCT': ('src/crosstalk/usage.py', 'PROTECT_LEFT', None),
     'STALE_SECS': ('src/crosstalk/usage.py', 'STALE', None),
     'SNAPSHOT_TTL_SECS': ('src/crosstalk/usage.py', 'TTL', None),
     'STEP_STATE_COUNT': ('src/crosstalk/report.py', 'STEP_STATES', len),
@@ -84,7 +84,7 @@ SOURCE = {   # KEY: (path, constant, transform)
     'NOT_RECORDED_COUNT': ('src/crosstalk/report.py', 'NOT_RECORDED', len),
     'GRACE_SECS': ('src/crosstalk/wake.py', 'GRACE', None),
     'EXPIRE_HOURS': ('src/crosstalk/wake.py', 'EXPIRE_HOURS', None),
-    'BLOCK_BELOW_PCT': ('src/crosstalk/wake.py', 'BLOCK_BELOW', None),
+    'BLOCK_BELOW_PCT': ('src/crosstalk/usage.py', 'PROTECT_LEFT', None),
     'MAX_AHEAD_DAYS': ('src/crosstalk/wake.py', 'MAX_AHEAD', lambda v: v / 86400),
 }
 PLANNER = ('Planner instructions (coordinated runs): plan exactly two steps, both "kind":"read" with "deps":[]. '
@@ -461,9 +461,9 @@ def self_check():
     assert [m for _, _, m in sch[:3]] != [m for _, _, m in sch[3:6]]
     assert not verify_keys(rev), f'answer keys drifted: {verify_keys(rev)}'
     k = TASKS['wake'][1][1]
-    assert check_answer('SUMMARY: BLOCK_BELOW_PCT=2.0; MAX_AHEAD_DAYS=8', k)['ok']
-    assert check_answer('BLOCK_BELOW_PCT=2 MAX_AHEAD_DAYS=8 MAX_AHEAD_DAYS=7', k) == dict(ok=False, keys_ok=1, keys=2)
-    assert not check_answer('BLOCK_BELOW_PCT=2', k)['ok'] and check_answer('REPORT_MAX_BYTES=5_000_000',
+    assert check_answer('SUMMARY: BLOCK_BELOW_PCT=5.0; MAX_AHEAD_DAYS=8', k)['ok']
+    assert check_answer('BLOCK_BELOW_PCT=5 MAX_AHEAD_DAYS=8 MAX_AHEAD_DAYS=7', k) == dict(ok=False, keys_ok=1, keys=2)
+    assert not check_answer('BLOCK_BELOW_PCT=5', k)['ok'] and check_answer('REPORT_MAX_BYTES=5_000_000',
                                                                            {'REPORT_MAX_BYTES': 5000000})['ok']
     assert decode('claude', 'not json', '')[2] is None
     assert decode('codex', '{"type":"turn.completed","usage":{"input_tokens":3,"output_tokens":1}}', '')[2] == \

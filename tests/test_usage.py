@@ -194,7 +194,7 @@ class RenderTests(unittest.TestCase):
             'claude_wk': {'pct': 10.0, 'resets_at': NOW + 2 * 86400}}
 
     def head(self):
-        title = '\x1b[1mcrosstalk\x1b[0m  \x1b[2m○\x1b[0m You  ● Codex  ● Claude   \x1b[2mCodex context 12k tokens/step\x1b[0m'
+        title = '\x1b[1mcrosstalk\x1b[0m  \x1b[2m○\x1b[0m You  ● Codex  ● Claude   \x1b[2mCodex last input 12k\x1b[0m'
         keys = '\x1b[2m[w] work  [h] handoffs  [j/k] scroll  [g] latest  [q] quit · all + work · 10:07:15 PM\x1b[0m'
         return [title, keys]
 

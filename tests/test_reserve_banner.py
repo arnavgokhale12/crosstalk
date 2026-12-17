@@ -41,8 +41,14 @@ class BannerLevels(unittest.TestCase):
     def test_healthy_lead_has_no_banner(self):
         self.assertIsNone(text(snap(w(50), w(50), w(99), w(99))))
 
-    def test_five_percent_asks_for_checkpoint(self):
-        level, msg = text(snap(w(95.5), w(40)))
+    def test_warning_boundaries(self):
+        self.assertIsNone(text(snap(w(89.5), w(40))))                     # 10.5% left: quiet
+        self.assertEqual(text(snap(w(90), w(40)))[0], 'warn')             # 10% left: warn
+        self.assertEqual(text(snap(w(94.5), w(40)))[0], 'warn')           # 5.5% left: still warn
+        self.assertEqual(text(snap(w(95), w(40)))[0], 'save')             # 5% left: protected
+
+    def test_ten_percent_asks_for_checkpoint(self):
+        level, msg = text(snap(w(92), w(40)))
         self.assertEqual(level, 'warn')
         self.assertIn('checkpoint', msg)
         self.assertIn('Codex (lead)', msg)
@@ -54,7 +60,7 @@ class BannerLevels(unittest.TestCase):
         self.assertIn('5h', msg)
 
     def test_weekly_low_only(self):
-        level, msg = text(snap(w(10), w(97, reset=3 * 86400)))
+        level, msg = text(snap(w(10), w(92, reset=3 * 86400)))
         self.assertEqual(level, 'warn')
         self.assertIn('weekly', msg)
         self.assertIn(tui._when(NOW + 3 * 86400, NOW), msg)
@@ -76,7 +82,7 @@ class BannerLevels(unittest.TestCase):
         self.assertIn(tui._when(NOW + 7200, NOW), msg)
 
     def test_claude_lead(self):
-        level, msg = text(snap(w(10), w(10), w(96), w(10)), lead='claude')
+        level, msg = text(snap(w(10), w(10), w(92), w(10)), lead='claude')
         self.assertEqual(level, 'warn')
         self.assertIn('Claude (lead)', msg)
 
@@ -132,11 +138,11 @@ class ComposeBanner(unittest.TestCase):
 
     def test_banner_below_rule(self):
         scr = self.compose(dict(snap(w(98.5), w(10)), agy_wk=w(30)))
-        self.assertIn('Antigravity 5h unavailable', scr[2])  # under Claude 5h, never estimated
-        self.assertIn('Antigravity', scr[5])                # sixth quota row: Antigravity weekly
-        self.assertIn('%', scr[5])
-        self.assertTrue(set(scr[6]) <= {'─'})
-        self.assertIn('Save remaining usage until', scr[7])
+        self.assertTrue(scr[4].startswith('Antigravity'))
+        self.assertIn('5h unavailable', scr[4])  # never estimated
+        self.assertIn('%', scr[4])
+        self.assertTrue(set(scr[5]) <= {'─'})
+        self.assertIn('Save remaining usage until', scr[6])
 
     def test_no_banner_keeps_layout(self):
         scr = self.compose(snap(w(10), w(10)))
@@ -157,9 +163,9 @@ class ComposeBanner(unittest.TestCase):
         self.assertIn('Both agents exhausted', scr[1])
 
     def test_scroll_still_works_with_banner(self):
-        scr = self.compose(snap(w(96), w(10)), 100, 20, scroll=5)
-        self.assertTrue(any('scrolled back' in l for l in scr[:5]))
+        scr = self.compose(snap(w(92), w(10)), 100, 20, scroll=5)
         self.assertTrue(any('checkpoint' in l for l in scr[:8]))
+        self.assertTrue(any('scrolled back' in l for l in scr[:9]))
 
 
 if __name__ == '__main__':

@@ -62,6 +62,10 @@ Keys in the terminal view: `w` show or hide work steps (commands, edits, searche
 | ▸ steps | each tool call, one line: commands, file edits, searches |
 | ■ limit | Codex reported a usage limit |
 
+Worker prompts contain the goal, user constraints, current step and direct dependency reports. A lead handoff also includes the plan. Original checkpoints and session logs remain available.
+
+The Codex last input count includes cached tokens. It measures the most recent step and cannot predict how many calls remain. Active timers rotate descriptive words every 15 seconds.
+
 The terminal header shows separate five-hour and weekly readings for Codex and Claude when available. Antigravity shows the Gemini weekly allowance exposed by its CLI. Its five-hour row reads `unavailable` when the CLI supplies no reading. This leaves the weekly balance intact.
 
 A subtle highlight moves across active turns and scouts. Finished rows stay still. Run `CROSSTALK_REDUCED_MOTION=1 crosstalk` to keep all timers static between ordinary updates. A missing window is never estimated. The context count is a per-step measurement. It cannot tell you how much subscription capacity remains. A stale percentage is the last observation. A confirmed five-hour limit sets only that window to zero until reset.
@@ -119,7 +123,7 @@ Use `crosstalk scout --cascade --lead codex "Summarize this" --file example.txt`
 
 1. Try Antigravity first. Skip it if missing or if its weekly quota reports zero with a future reset. Unknown usage still gives it the first attempt.
 2. When skipped, try the secondary while it has capacity. An unconfirmed failure stops the request.
-3. Use the primary only when both recent readings show at least 25% left. A new invocation checks availability again. A failed scout request is never replayed in the same invocation.
+3. Use the primary only when both recent readings show at least 40% left. A new invocation checks availability again. A failed scout request is never replayed in the same invocation.
 
 The cascade handles supplied text only. It does not change routing for edits, share a terminal session, or wait to exhaust a quota before starting independent work.
 
@@ -143,7 +147,7 @@ crosstalk resume --answer "Support both file formats"
 1. **Plan.** The lead proposes up to eight steps. Each declares its size, whether it writes, and the earlier step IDs it needs. Missing dependencies default to the previous step. An invalid plan pauses.
 2. **Schedule.** Each agent can take one call at a time. Independent read-only tasks may overlap each other or one writer. Only one step writes at once. Dependent steps receive earlier answers. `crosstalk status` explains waits. Use `--no-parallel` for serial calls or `--direct` to keep the work with the lead.
 3. **Route.** Choose `--lead codex`, `--lead claude` or `--lead auto`. Auto compares remaining capacity using both windows, favoring Codex on a tie. The coordinator checks before dispatch. A transfer requires an exact `ACK: lead` line. Each run permits up to two fallback transfers and two returns.
-4. **Conserve capacity.** Below 25% the lead favors delegating execution. At 5% the terminal warns and the coordinator looks for a successor with headroom. At 2% the lead is protected. A secondary can keep working until its capacity hits zero. Only coordinated jobs can manage dispatch. An in-flight request can still reach a limit. The viewer cannot intercept commands typed directly into another CLI.
+4. **Conserve capacity.** Below 40% the lead favors delegating execution. At 10% the terminal warns and the coordinator looks for a successor with headroom. At 5% the lead is protected. A secondary can keep working until its capacity hits zero. Only coordinated jobs can manage dispatch. An in-flight request can still reach a limit. The viewer cannot intercept commands typed directly into another CLI.
 5. **Verify.** Research needs a summary. Edits also need a verification report. A lead reviews delegated changes in the working tree and can request one revision. Review does not automatically roll back edits.
 
 ### Checking an edit
@@ -163,11 +167,11 @@ If the selected check fails, inspect the changes, fix the issue and use `crossta
 
 ### Returning after a usage reset
 
-Choose a preferred lead with `--lead codex` or `--lead claude`. If the other CLI takes over, the coordinator remembers the preferred lead and checks again between steps when no work is in flight. With fresh readings it requires at least 25% left in both windows. The returning CLI must acknowledge the saved handoff before ownership changes. Use `--no-return` to stay with the replacement. Automatic selection (`--lead auto`) has no preferred lead.
+Choose a preferred lead with `--lead codex` or `--lead claude`. If the other CLI takes over, the coordinator remembers the preferred lead and checks again between steps when no work is in flight. With fresh readings it requires at least 40% left in both windows. The returning CLI must acknowledge the saved handoff before ownership changes. Use `--no-return` to stay with the replacement. Automatic selection (`--lead auto`) has no preferred lead.
 
 If a known reset passes and readings are missing, the coordinator can send one read-only acknowledgment request per reset, at most twice per run. This uses provider capacity. A known low window prevents that probe. A failed request leaves the current lead in charge. Check `crosstalk status` for the decision and `crosstalk report` for the [run summary](docs/report.md).
 
-The terminal viewer watches locally. After seeing a low reading, it can show that a reset passed while awaiting data or that both windows are fresh and above the 5% warning threshold. This banner does not transfer ownership or start a CLI. An interactive session still needs a user turn to resume. Save the task checkpoint before the context fills, even if usage looks healthy.
+The terminal viewer watches locally. After seeing a low reading, it can show that a reset passed while awaiting data or that both windows are fresh and above the 10% warning threshold. This banner does not transfer ownership or start a CLI. An interactive session still needs a user turn to resume. Save the task checkpoint before the context fills, even if usage looks healthy.
 
 ### Waking a paused run
 

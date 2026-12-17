@@ -14,7 +14,7 @@ Safety rules:
   --continue-interrupted and never answers anything.
 - The checkpoint is hashed when armed; if it changed by fire time (other goal, edits), wake refuses.
 - Reset times come from --at/--in or from local quota windows (5h AND weekly; a window at
-  <= 2% left, or a confirmed limit, is out until its reset). Unknown or stale data is never
+  <= 5% left, or a confirmed limit, is out until its reset). Unknown or stale data is never
   treated as a reset; a confirmed limit with no known reset counts as out, reset unknown.
 - `crosstalk run --wake` arms this once after a pause for capacity (see docs/wake.md).
 - Fires at most once: the job is marked `fired` before resume starts and is never retried.
@@ -43,7 +43,7 @@ WAKE_ENV = 'CROSSTALK_WAKE'           # set inside a wake job: no nested wake
 JOB_ENV = 'CROSSTALK_WAKE_JOB'        # background child finds its job file here (not argv)
 DEPTH_ENV = 'CROSSTALK_RUN_DEPTH'     # set by `crosstalk run` for its agents
 TICK = float(os.environ.get('CROSSTALK_WAKE_TICK', 10))   # seconds between clock checks
-BLOCK_BELOW = 2.0                     # % left in a window that counts as "out" until its reset
+BLOCK_BELOW = usage.PROTECT_LEFT      # % left in a window that counts as "out" until its reset
                                       # (= orchestrate.PROTECT: the lead's protected floor)
 GRACE = 120                           # seconds added after an inferred reset
 EXPIRE_HOURS = 12.0                   # a wake that oversleeps past target+this does not fire

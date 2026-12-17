@@ -15,7 +15,7 @@ Two ways to work: manually by following these rules, or automatically with the o
 
 ## Usage limits
 - Consider both agents' 5-hour and weekly windows, reset times and data freshness when available. Unknown stays unknown; don't guess.
-- At 5% remaining warn the user, checkpoint, and transfer only to an agent with known headroom. Protect the lead’s last 2%. The secondary may work until depleted.
+- Below 40% favor delegation. At 10% remaining warn the user, checkpoint, and transfer only to an agent with known headroom. Protect the lead’s last 5%. The secondary may work until depleted.
 - Before the lead reaches its reserve or the context fills, save a short HANDOFF.md checkpoint with the goal, owner, completed work, evidence, blockers and next safe action. Context space and provider quota are separate limits.
 - At session start or after a reset, either CLI checks HANDOFF.md and `crosstalk status` before taking work. If another agent owns it, let that agent finish the current step. Transfer at a checkpoint only after the returning agent acknowledges ownership. If the handback fails, the active lead remains responsible.
 - A reset time alone never confirms capacity. Review interrupted writes and resolve blockers before retrying. Do not replay finished steps.
@@ -29,6 +29,8 @@ When the secondary has a confirmed usage limit, the primary assigns eligible wor
 - If a scout job fails, report that result. Do not retry it on a paid lead or executor without the user's direction. This is a standalone role. Delegated agents must still obey the recursion rule.
 
 ## Delegation
+- Use one agent for short tasks. Start a fresh job for a separate project with only its goal, constraints, relevant files, verified results and next action. Preserve original logs for recovery. Do not include old conversations in worker prompts.
+- Prefer waiting for completion over frequent progress checks. When the lead is protected, record incoming work in HANDOFF.md and acknowledge briefly until capacity returns.
 - Small tasks: the lead does them directly.
 - Substantial tasks: when authorized and the other agent is healthy, delegate them.
 - Run independent reads concurrently when possible. Allow one writer per project and one call per agent. Wait for required answers before starting dependent work.

@@ -53,3 +53,7 @@ The terminal now pins an active scout alongside Codex and Claude and retains the
 
 ## Visible handoffs and quota reserve
 Codex at 5%, Claude confirmed exhausted. Antigravity handles checks via tracked workspace scout. Installed both-way terminal history, unavailable 5h label and active footer sheen. Pending compact header with one row per agent, no duplicate status, then verify, reload and push feature branch. Portfolio mobile checks and tsc passed locally. No deployment.
+
+## Compact header and capacity policy
+The terminal groups both windows per agent, labels the last Codex input, and rotates active timer words. CLI tests isolate real quota state. The 40/10/5 policy applies to coordinated work and wake checks. Worker prompts skip unrelated steps. Original logs remain unchanged.
+Pending work includes a durable prompt inbox with guarded drain after a confirmed reset, fallback lead support, terminal prompt entry and paired phone access. The viewer cannot currently resume arbitrary CLI chats. Keep the portfolio local.

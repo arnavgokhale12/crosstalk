@@ -7,7 +7,8 @@ Separate from the viewer, which stays passive.
   writer at a time) -> delegated writes are reviewed by the lead (read-only). --direct or
   --no-parallel: one call at a time.
 
-Capacity: the lead conserves (keeps a 25% reserve, stays lead down to 5%, is protected at <= 2%);
+Capacity (shared constants in usage.py): the lead delegates substantial execution below 40% left,
+warns and transfers at <= 10% only to a CLI with 40% known headroom, and is protected at <= 5%;
 the secondary does substantial work until depleted. Readings older than 10 minutes are unknown.
 --wake arms one local wake timer after a pause for capacity; --wake-at HH:MM schedules the goal
 without starting any agent now (see docs/wake.md).
@@ -57,12 +58,12 @@ DEFAULT_LEAD = 'codex'          # AGENTS.md: Codex leads unless the user picks o
 #         known HEADROOM; at <= PROTECT its last capacity is protected: hand over to a healthy CLI or pause.
 #   secondary: preferred for substantial execution and usable until depleted (> 0% left).
 #   reviews and lead transfers: only on healthy capacity (> WARN, or unknown).
-WARN = 5.0                      # % left: warn; a lead this low hands over only to a CLI with headroom
-PROTECT = 2.0                   # % left: the lead's remaining capacity is protected (no calls)
-RESERVE = 25.0                  # % left the lead keeps instead of taking substantial execution
-HEADROOM = RESERVE              # known % left a CLI needs to take over from a low (<= WARN) lead
+WARN = usage.WARN_LEFT          # % left: warn; a lead this low hands over only to a CLI with headroom
+PROTECT = usage.PROTECT_LEFT    # % left: the lead's remaining capacity is protected (no calls)
+RESERVE = usage.DELEGATE_BELOW  # % left the lead keeps instead of taking substantial execution
+HEADROOM = usage.SUCCESSOR_HEADROOM  # known % left a CLI needs to take over from a low (<= WARN) lead
 LOW = WARN                      # compatibility alias
-EXHAUSTED = 0.0                 # % left treated as no capacity at all
+EXHAUSTED = usage.DEPLETED_LEFT  # % left treated as no capacity at all
 FRESH = float(os.environ.get('CROSSTALK_USAGE_FRESH_SECS', getattr(usage, 'STALE', 600)))  # older = unknown
 TIMEOUT = float(os.environ.get('CROSSTALK_STEP_TIMEOUT', 3600))
 MAX_STEPS = 8
@@ -774,7 +775,8 @@ ROLE_TEXT = {
 def prompt(role, st, step=None, extra=''):
     lines = [f'[crosstalk run] ROLE: {role}', f'Project: {st["project"]}', f'Goal: {clip(st["goal"], 2000)}',
              f'Your role: {ROLE_TEXT[role].format(n=MAX_STEPS)}', RULES]
-    if st['steps']:
+    # A worker only needs its instructions and dependency reports. Lead handoffs retain the plan.
+    if not step and st['steps']:
         lines.append('Plan so far:')
         for i, s in enumerate(st['steps'], 1):
             done = f' - {s["summary"]}' if s.get('summary') else ''
@@ -1731,7 +1733,7 @@ class Coordinator:
         snap = self.snapshot()
         H = self.healths(st, snap)
         self.warn_capacity(st, H)
-        self.track(st, H, snap)          # kept at 5%/2% too, even when both are down and the run pauses
+        self.track(st, H, snap)          # kept at WARN/PROTECT too, even when both are down and the run pauses
         cur = st['lead']
         new, why = choose_lead(st['preferred'], H, current=cur)
         if new is None:

@@ -19,6 +19,11 @@ def ts(t):
     return datetime.fromtimestamp(t, timezone.utc).strftime('%Y-%m-%dT%H:%M:%SZ')
 
 
+def verb(who):
+    """The playful word a running row shows after its timer at NOW ('' with reduced motion)."""
+    return '' if tui.reduced_motion() else f' {tui.activity_verb(who, NOW)}…'
+
+
 def rec(state='running', provider=None, started=NOW - 42, finished=None):
     r = {'state': state, 'started': ts(started) if isinstance(started, float) else started}
     if provider is not None:
@@ -48,12 +53,12 @@ class ScoutRow(unittest.TestCase):
         return vis(out) if out else out
 
     def test_running_default_provider_is_antigravity(self):
-        self.assertEqual(self.row(rec()), '◐ Antigravity scout 42s')
+        self.assertEqual(self.row(rec()), '◐ Antigravity scout 42s' + verb('agy'))
 
     def test_running_routed_providers(self):
-        self.assertEqual(self.row(rec(provider='codex')), '◐ Codex scout 42s')
-        self.assertEqual(self.row(rec(provider='claude')), '◐ Claude scout 42s')
-        self.assertEqual(self.row(rec(provider='routing')), '◐ Scout routing 42s')
+        self.assertEqual(self.row(rec(provider='codex')), '◐ Codex scout 42s' + verb('codex'))
+        self.assertEqual(self.row(rec(provider='claude')), '◐ Claude scout 42s' + verb('claude'))
+        self.assertEqual(self.row(rec(provider='routing')), '◐ Scout routing 42s' + verb('script'))
 
     def test_routing_uses_script_color(self):
         raw = tui.scout_row(rec(provider='routing'), NOW, 100, '◐')
@@ -107,7 +112,7 @@ class FooterScout(unittest.TestCase):
 
     def test_scout_alone(self):
         lines = self.foot(data(), rec())
-        self.assertEqual([l for l in lines if l], ['◐ Antigravity scout 42s'])
+        self.assertEqual([l for l in lines if l], ['◐ Antigravity scout 42s' + verb('agy')])
 
     def test_concurrent_codex_claude_and_scout(self):
         lines = [l for l in self.foot(data(codex=True, claude=True), rec(provider='codex')) if l]
