@@ -12,7 +12,7 @@ import unicodedata
 from datetime import datetime
 from pathlib import Path
 
-from . import feed, usage
+from . import feed, usage, scout
 
 RGB = {'you': (150, 165, 175), 'codex': (96, 165, 250), 'claude': (232, 128, 88), 'script': (180, 150, 220)}
 NAME = {'you': 'You', 'codex': 'Codex', 'claude': 'Claude', 'script': 'Script', None: ''}
@@ -459,6 +459,12 @@ def compose(d, cols, rows, view_state, body, now=None, snap=None, lead=None):
         sw, oh = view_state['show_work'], view_state['only_hand']
         head = header(d, cols, sw, oh, now)
         head[2:2] = ['', '']      # rows for the weekly quota bars, above the rule
+        # Local, prompt-free scout state. Read at most once per second per viewer.
+        if now >= view_state.get('scout_next', 0):
+            view_state['scout_next'] = now + 1
+            view_state['scout_state'] = scout.status().get('state')
+        if view_state.get('scout_state'):
+            head[3] = f"{DIM}Antigravity · scout · {view_state['scout_state']}{RESET}"
         lines, grew = body.get(d, cols, sw, oh)
         scroll = view_state['scroll']
         if scroll and grew > 0:

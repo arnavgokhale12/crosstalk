@@ -80,6 +80,20 @@ Both tools already keep local logs. `crosstalk` only reads them:
 
 The viewer leaves those logs intact and never calls either agent. `crosstalk web` listens on `127.0.0.1` only. Your logs contain your conversations, so don't screenshot or share the view without checking what's in it.
 
+## Antigravity scout
+
+For a quick second opinion on a small input, use the Antigravity CLI (`agy`) directly through Crosstalk. This role skips the coordinator, planner and reviewer. It spends Antigravity quota only. A missing CLI, timeout, denied tool request or invalid answer stops the job.
+
+```sh
+crosstalk scout "Summarize the timing tradeoff in two sentences" --file docs/pilot.md
+crosstalk scout "Group these non-sensitive errors by likely cause" --file sample.txt --dry-run
+crosstalk scout --status
+```
+
+Supply a task and optionally one UTF-8 file of at most 32 KiB under the current directory. Hidden paths, symlinks and parent traversal are rejected. The default timeout is 120 seconds. Choose 1–600 seconds with `--timeout`. The terminal shows the most recent Crosstalk scout status on this machine. A single scout can run at a time. External interactive Antigravity conversations and quota bars are outside this integration.
+
+Crosstalk sends the task and optional text to Antigravity over stdin. It runs `agy` in plan mode with `--sandbox` inside a temporary directory and instructs it to avoid tools. These precautions cannot guarantee isolation. Use only data you can share with that provider. Antigravity may keep its own history. The local Crosstalk status file contains the process ID, times and state only. The viewer reads it at most once per second. It never launches a model.
+
 ## Working with both agents
 
 From a trusted project directory, preview the routing decision before starting a job. Neither CLI needs to be open in another window. The coordinator launches its own processes.

@@ -14,6 +14,11 @@ Two ways to work: manually by following these rules, or automatically with the o
 - At session start or after a reset, either CLI checks HANDOFF.md and `crosstalk status` before taking work. If another agent owns it, let that agent finish the current step. Transfer at a checkpoint only after the returning agent acknowledges ownership. If the handback fails, the active lead remains responsible.
 - A reset time alone never confirms capacity. Review interrupted writes and resolve blockers before retrying. Do not replay finished steps.
 
+## Antigravity scout
+- For a standalone first pass on public or synthetic text, prefer `crosstalk scout "task" --file relative/path` when agy is available. Examples include summarizing a public issue, grouping sanitized test failures, and comparing options in a supplied brief. Use local commands for exact lookups and arithmetic.
+- Send only material authorized for Antigravity. Keep private logs, credentials and customer details out. Check important claims against the source. The scout has no ownership of edits or release decisions.
+- If a scout job fails, report that result. Do not retry it on a paid lead or executor without the user's direction. This is a standalone role. Delegated agents must still obey the recursion rule.
+
 ## Delegation
 - Small tasks: the lead does them directly.
 - Substantial tasks: when authorized and the other agent is healthy, delegate them.

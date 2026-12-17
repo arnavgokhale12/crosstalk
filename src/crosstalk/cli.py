@@ -12,6 +12,9 @@ def main(argv=None):
     if argv[:1] and argv[0] in COORD:
         from . import orchestrate      # opt-in coordination; the viewer below stays passive
         sys.exit(orchestrate.main(argv))
+    if argv[:1] == ['scout']:
+        from . import scout
+        sys.exit(scout.main(argv[1:]))
     if argv[:1] == ['report']:
         from . import report           # read-only summary of the run checkpoint; no agent or model call
         sys.exit(report.main(argv[1:]))
@@ -19,7 +22,7 @@ def main(argv=None):
         from . import wake             # opt-in local timer: resumes one paused run once, later
         sys.exit(wake.main(argv[1:]))
     ap = argparse.ArgumentParser(prog='crosstalk', description='Watch Codex CLI and Claude Code work together, live.',
-                                 epilog='Opt-in coordination (separate from the viewer): crosstalk run "goal" '
+                                 epilog='crosstalk scout "task" [--file PATH] (Antigravity only) · Opt-in coordination (separate from the viewer): crosstalk run "goal" '
                                         '[--lead auto|codex|claude] [--dry-run] [--direct] · crosstalk status · '
                                         'crosstalk resume · crosstalk wake [--at HH:MM | --in 2h] [--background] '
                                         '[--dry-run] | wake status | wake cancel · crosstalk report '

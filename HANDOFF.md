@@ -38,3 +38,6 @@ Codex to Claude under a simulated quota drop transferred once. The marker crosse
 
 ## M3 pilot complete · December 16
 All nine runs passed, with complete usage data. See [results](docs/pilot.md). Single-agent lookup was fastest overall. Parallel scheduling saved 28.4% against the serial pair. Keep short lookups with one provider. The live data predates the stricter harness failure checks. Offline self-check passed after those changes.
+
+## Antigravity scout · December 16
+Installed the standalone scout locally and verified the terminal status after one reload. A live scout read docs/pilot.md and identified the correct fastest mode and time. The offline suite passed 319 tests with temporary directory and child process cleanup warnings. Both flagged processes had exited on inspection. No fallback or automatic routing for this role. Next review the failure and cleanup paths before broader field trials.
