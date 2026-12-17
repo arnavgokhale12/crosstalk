@@ -92,7 +92,7 @@ class InitialFallbackAndReturn(ReturnBase):
         self.run_direction('claude')
 
     def test_intent_persisted_at_start(self):
-        self.snap = snapshot(codex=8)                  # never recovers
+        self.snap = snapshot(codex=12)                 # low (<= 15%), never recovers
         self.assertEqual(self.coord().start('ship it', lead='codex'), 0, self.lines)
         st = self.state()
         self.assertEqual(st['lead'], 'claude')
@@ -407,7 +407,7 @@ class HealthyLeadAndCriticalFallback(ReturnBase):
 
 class Display(ReturnBase):
     def test_dry_run_shows_return(self):
-        self.snap = snapshot(codex=8)
+        self.snap = snapshot(codex=12)
         self.assertEqual(self.coord().start('ship it', lead='codex', dry=True), 0)
         text = '\n'.join(self.lines)
         self.assertIn('return: on · claude leads now; codex (preferred) is low: limiting 5h', text)

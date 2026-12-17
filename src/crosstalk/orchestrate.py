@@ -7,11 +7,13 @@ Separate from the viewer, which stays passive.
   writer at a time) -> delegated writes are reviewed by the lead (read-only). --direct or
   --no-parallel: one call at a time.
 
-Capacity (shared constants in usage.py): the lead delegates substantial execution below 40% left,
-warns and transfers at <= 10% only to a CLI with 40% known headroom, and is protected at <= 5%;
-the secondary does substantial work until depleted. Readings older than 10 minutes are unknown.
---wake arms one local wake timer after a pause for capacity; --wake-at HH:MM schedules the goal
-without starting any agent now (see docs/wake.md).
+Capacity (shared constants in usage.py): the lead conserves below 40% left (delegates execution);
+a healthy secondary with more KNOWN capacity also takes small steps; at <= 15% the lead warns and hands
+over (exact ACK) only to a CLI with 40% known headroom; at <= 10% it is protected (no planning, review
+or execution). A lead that handed over for capacity is kept in reserve until known healthy or reset.
+The secondary works until depleted. Readings older than 10 minutes are unknown, never healthy.
+`crosstalk run` arms a bounded local wake after a pause for capacity with a known reset (--no-wake:
+off); --wake-at HH:MM schedules the goal without starting any agent now (see docs/wake.md).
 
 Completion (see docs/verification.md): a write step completes only with `VERIFIED: pass ...` from its
 executor (lead, delegated or rework) and, with --check "argv", only after that user-selected command
@@ -108,6 +110,7 @@ TOUCH_PATH_LEN = 160
 # unknown reset, never before the reset, never by polling: only when the run reaches a checkpoint.
 MAX_RETURNS = MAX_TRANSFERS     # automatic returns per run (counted apart from fallback transfers)
 MAX_PROBES = 2                  # read-only ACK probes per run (and at most one per known reset)
+MAX_WAKES = 3                   # wake timers a run arms itself (a wake job may re-arm, see wake.MAX_REARMS)
 PROBE_TIMEOUT = float(os.environ.get('CROSSTALK_PROBE_TIMEOUT', 300))
 UNSAFE_STATES = ('running', 'interrupted', 'unverified', 'reviewing', 'checking')
 WORK_STATES = ('pending', 'rework', 'review', 'check')
@@ -551,6 +554,23 @@ def pct(h):
     return f'{h["left"]:.0f}% left' if h['left'] is not None else 'capacity unknown'
 
 
+def retire(H, st, now=None):
+    """A lead that handed over for capacity is 'retired' for this run: never used as executor, reviewer,
+    fallback or lead again until it is KNOWN healthy (> WARN, fresh data) or its recorded reset has
+    passed. Missing or stale data keeps it retired (unknown is not recovery). The current lead is never
+    retired. Returns H with status 'retired' for such agents (usable/unprotected/workable are all False)."""
+    now = time.time() if now is None else now
+    for a, r in ((st or {}).get('retired') or {}).items():
+        if a not in H or a == (st or {}).get('lead') or not isinstance(r, dict):
+            continue
+        h, reset = H[a], r.get('reset')
+        if h['status'] in ('ok', 'missing', 'exhausted') or (reset and now >= reset):
+            continue
+        H[a] = dict(h, status='retired', note=f'{h["note"]} · former lead kept in reserve until '
+                                              + (f'{hhmm(reset)} reset' if reset else 'known healthy'))
+    return H
+
+
 def choose_lead(pref, H, current=None):
     """(agent|None, reason). The current lead, else an explicit --lead, is kept while it is
     healthy and down to WARN (no casual promotion, no ping-pong). At <= WARN it hands over only to a
@@ -588,10 +608,18 @@ def choose_lead(pref, H, current=None):
     return None, 'no usable CLI: ' + '; '.join(f'{a} {H[a]["status"]} ({H[a]["note"]})' for a in AGENTS)
 
 
+def secondary_first(L, O):
+    """The healthy secondary has more KNOWN capacity than the lead: even small work goes to it, so the
+    lead is not spent first on trivial choices. Unknown on either side never counts (no guessing)."""
+    return (O['status'] == 'ok' and L['left'] is not None and O['left'] is not None
+            and L['left'] < O['left'])
+
+
 def choose_executor(size, lead, H, direct):
     """(agent|None, reason, delegated). The lead conserves: it executes small steps only while it
-    keeps its RESERVE; the secondary takes substantial work (and small work the lead declines) while it
-    has anything left. The lead executes when the secondary cannot, within lead_may_execute."""
+    keeps its RESERVE and has at least as much known capacity as a healthy secondary; the secondary
+    takes substantial work (and small work the lead declines) while it has anything left. The lead
+    executes when the secondary cannot, within lead_may_execute. --direct opts out of all delegation."""
     o = other(lead)
     L, O = H[lead], H[o]
     if direct:
@@ -599,6 +627,9 @@ def choose_executor(size, lead, H, direct):
             return lead, f'direct mode: {lead} does it', False
         return None, (f'direct mode: {lead} is {L["status"]} ({L["note"]}), protected at <= {PROTECT:g}%; '
                       'no delegation in direct mode'), False
+    if size == 'small' and spare(L) and secondary_first(L, O):
+        return o, (f'small step: healthy {o} has more capacity ({pct(O)}) than lead {lead} ({pct(L)}); '
+                   f'{o} executes, {lead} is kept for planning and reviews'), True
     if size == 'small' and spare(L):
         return lead, f'small step: {lead} does it', False
     if workable(O):
@@ -735,13 +766,83 @@ def return_text(ret, lead, now=None):
 
 # ---------- agent adapters ----------
 
-def build_argv(agent, path, role, project, outfile=None):
+def build_argv(agent, path, role, project, outfile=None, structured=False):
     write = role == 'executor'
     if agent == 'claude':
-        return [path, '-p', '--permission-mode', 'acceptEdits' if write else 'plan', '--output-format', 'text']
+        return [path, '-p', '--permission-mode', 'acceptEdits' if write else 'plan',
+                '--output-format', 'json' if structured else 'text']
     argv = [path, 'exec', '--sandbox', 'workspace-write' if write else 'read-only',
-            '-C', str(project), '--color', 'never']
+            '-C', str(project), '--color', 'never'] + (['--json'] if structured else [])
     return argv + (['-o', outfile] if outfile else []) + ['-']
+
+
+# ---------- structured provider output (--structured, M4) ----------
+# Only the provider's final answer is ever parsed for SUMMARY/VERIFIED: Claude's `result` field, Codex's
+# `-o` last-message file. Intermediate events are never treated as a reply. Raw events are parsed in
+# memory and dropped; only a validated session id is kept (in the private checkpoint).
+
+SESSION_ID_RE = re.compile(r'[A-Za-z0-9][A-Za-z0-9_-]{7,127}')
+
+
+def session_id(v):
+    """A provider session/thread id if it looks like one (bounded, no path or shell characters), else None."""
+    return v if isinstance(v, str) and SESSION_ID_RE.fullmatch(v) else None
+
+
+def parse_claude_json(out):
+    """`claude -p --output-format json` stdout -> (reply, session_id|None, is_error, problem). problem is ''
+    when the output is one well-formed result object; otherwise reply is None (fail safe)."""
+    try:
+        d = json.loads((out or '').strip())
+    except ValueError:
+        return None, None, False, 'malformed JSON from claude'
+    if not isinstance(d, dict) or d.get('type') != 'result':
+        return None, None, False, 'claude JSON is not a result object'
+    res = d.get('result', '')
+    if not isinstance(res, str) or not isinstance(d.get('is_error', False), bool):
+        return None, None, False, 'claude result has unexpected types'
+    sid = session_id(d.get('session_id'))
+    return res, sid, d.get('is_error', False), '' if sid else 'claude result has no valid session_id'
+
+
+def parse_codex_events(out):
+    """`codex exec --json` JSONL stdout -> (thread_id|None, error messages, problem, turn_failed). Unknown
+    event types are ignored; malformed lines or conflicting thread ids are reported and never yield an id.
+    turn_failed: a `turn.failed` event was seen, so the turn did not succeed whatever the exit code or
+    the -o file say (a plain `error` event alone may be a retried transient and is only reported)."""
+    tid, errs, bad, conflict, turn_failed = None, [], 0, False, False
+    for ln in (out or '').splitlines():
+        if not ln.strip():
+            continue
+        try:
+            e = json.loads(ln)
+        except ValueError:
+            bad += 1
+            continue
+        if not isinstance(e, dict):
+            bad += 1
+            continue
+        t = e.get('type')
+        if t == 'thread.started':
+            sid = session_id(e.get('thread_id'))
+            if sid is None:
+                bad += 1
+            elif tid is None:
+                tid = sid
+            elif sid != tid:
+                conflict = True
+        elif t in ('error', 'turn.failed'):
+            turn_failed = turn_failed or t == 'turn.failed'
+            src = e if t == 'error' else e.get('error')
+            msg = src.get('message') if isinstance(src, dict) else None
+            if isinstance(msg, str):
+                errs.append(clip(msg, 300))
+    if conflict:
+        return None, errs, 'codex events name more than one thread id', turn_failed
+    problem = '' if tid else 'codex events have no valid thread.started'
+    if bad:
+        problem = '; '.join(p for p in (problem, f'{bad} malformed codex event line(s)') if p)
+    return tid, errs, problem, turn_failed
 
 
 RULES = ('Rules: you were started by `crosstalk run`. Do not start other agents or delegate '
@@ -801,14 +902,16 @@ def prompt(role, st, step=None, extra=''):
     return '\n'.join(lines) + '\n'
 
 
-def call(agent, path, role, text, project, rdir, timeout=None):
-    """Run one agent turn. -> dict(ok, code, out, quota, timeout)."""
+def call(agent, path, role, text, project, rdir, timeout=None, structured=False):
+    """Run one agent turn. -> dict(ok, code, out, quota, timeout, session, structured).
+    structured: provider JSON output; `session` is {'id': ...} only for a validated id, `structured` names
+    any problem with the events ('' when clean). Malformed Claude JSON fails the call (no reply)."""
     outfile = None
     if agent == 'codex':
         fd, outfile = tempfile.mkstemp(prefix='.codex-last.', suffix='.txt', dir=str(rdir))
         os.close(fd)
     env = dict(os.environ, **{DEPTH_ENV: '1'})
-    argv = build_argv(agent, path, role, project, outfile)
+    argv = build_argv(agent, path, role, project, outfile, structured)
     try:
         p = subprocess.run(argv, input=text, capture_output=True, text=True, cwd=str(project),
                            env=env, timeout=TIMEOUT if timeout is None else timeout)
@@ -819,6 +922,7 @@ def call(agent, path, role, text, project, rdir, timeout=None):
         err = err.decode(errors='replace') if isinstance(err, bytes) else err
     except OSError as e:
         code, out, err, timeout = -1, '', str(e), False
+    raw, last = out, ''
     if outfile:
         try:
             last = Path(outfile).read_text()
@@ -829,9 +933,33 @@ def call(agent, path, role, text, project, rdir, timeout=None):
             os.unlink(outfile)
         except OSError:
             pass
+    sid, problem, failed = None, '', False
+    if structured and agent == 'codex':
+        sid, errs, problem, turn_failed = parse_codex_events(raw)
+        out = last if last.strip() else ''     # events are never a reply: only the -o final message counts
+        if errs:
+            err = '\n'.join([err] + errs) if err else '\n'.join(errs)
+        if turn_failed:                        # exit 0 and an -o file never make a failed turn pass
+            failed = True
+            if not errs:
+                err = '\n'.join(x for x in (err, 'codex reported turn.failed') if x)
+    elif structured and agent == 'claude':
+        reply, sid, is_error, problem = parse_claude_json(raw)
+        if reply is None:                      # fail safe: no trusted reply (a plain-text limit notice still counts)
+            out, failed = '', True
+            if not provider_limit(code, raw, err):
+                err = '\n'.join(x for x in (err, f'structured output unusable: {problem}') if x)
+            else:
+                err = '\n'.join(x for x in (err, raw) if x)
+        else:
+            out = reply
+            if is_error:
+                failed = True
+                err = '\n'.join(x for x in (err, reply) if x)
     limit = '' if timeout else provider_limit(code, out, err)
-    return dict(ok=code == 0 and bool(out.strip()) and not limit, code=code, out=out, err=clip(err, 300),
-                quota=bool(limit), limit=limit, timeout=timeout)
+    return dict(ok=code == 0 and bool(out.strip()) and not limit and not failed, code=code, out=out,
+                err=clip(err, 300), quota=bool(limit), limit=limit, timeout=timeout, failed=failed,
+                session=dict(id=sid) if sid else None, structured=problem if structured else '')
 
 
 def new_step(i, title, size='substantial', instructions='', kind='write', deps=None):
@@ -949,7 +1077,8 @@ class Coordinator:
         now = time.time()
         snap = self.snapshot() if snap is None else snap
         blocks = (st or {}).get('blocks', {})
-        return {a: health(a, snap, now, blocks, self.which) for a in AGENTS}
+        H = {a: health(a, snap, now, blocks, self.which) for a in AGENTS}
+        return retire(H, st, now)
 
     def show_health(self, H):
         for a in AGENTS:
@@ -976,6 +1105,26 @@ class Coordinator:
 
     def save(self, st):
         save_state(st)
+
+    def record_session(self, st, holder, kind, agent, r):
+        """--structured: keep the validated provider session id of this call on its step (or the run, for
+        planning) for follow-up; never raw events. A problem with the events is logged, never fatal here."""
+        if not st.get('structured') or not isinstance(r, dict):
+            return
+        ses = r.get('session') or {}
+        sid = session_id(ses.get('id'))
+        if sid:
+            holder.setdefault('sessions', {})[kind] = dict(agent=agent, id=sid, at=round(time.time()))
+        elif (holder.get('sessions') or {}).pop(kind, None) is not None:
+            # a retry without a valid id: the earlier id belongs to a superseded attempt; never offer it
+            self.decide(st, f'{"step " + str(holder["id"]) if holder is not st else "planning"}: cleared the '
+                            f'earlier {kind} session id (this attempt has no valid id)')
+            if not holder['sessions']:
+                holder.pop('sessions')
+        where = f'step {holder["id"]}' if holder is not st else 'planning'
+        if r.get('structured'):
+            self.decide(st, f'{where}: {agent} structured output: {clip(r["structured"], 160)}'
+                            + ('' if sid else '; no session id recorded'))
 
     def pause(self, st, reason, nxt):
         st['status'], st['pause_reason'], st['next'] = 'paused', clip(reason, 400), nxt
@@ -1011,7 +1160,8 @@ class Coordinator:
             return dict(ok=False, code=-1, out='', err=f'{agent} CLI not found', quota=False, timeout=False)
         st['owner'] = agent
         self.save(st)
-        return call(agent, h['path'], role, text, self.project, self.rdir, timeout=timeout)
+        return call(agent, h['path'], role, text, self.project, self.rdir, timeout=timeout,
+                    structured=bool(st.get('structured')))
 
     # --- return to the preferred lead ---
     def track(self, st, H=None, snap=None):
@@ -1025,7 +1175,7 @@ class Coordinator:
         H = H or self.healths(st, snap)
         pref, now, changed = ret['preferred'], time.time(), False
         h = H[pref]
-        if h['status'] in ('low', 'critical', 'exhausted', 'missing'):
+        if h['status'] in ('low', 'critical', 'exhausted', 'missing', 'retired'):
             window, reset = limit_info(pref, h, snap, st.get('blocks', {}), now)
             if (window, reset) != (ret.get('window'), ret.get('reset_at')):
                 ret.update(window=window, reset_at=reset, noted_at=now)
@@ -1079,6 +1229,7 @@ class Coordinator:
         st['owner'] = None
         if r['ok'] and ack_lead(r['out']):
             st['lead'] = pref
+            (st.get('retired') or {}).pop(pref, None)
             ret['returns'] = (ret.get('returns') or 0) + 1
             ret.update(pending=False, gate=None)
             ret['last']['result'] = 'acknowledged'
@@ -1108,10 +1259,16 @@ class Coordinator:
 
     # --- entry points ---
     def start(self, goal, lead='auto', dry=False, direct=False, fresh=False, parallel=True,
-              wake=False, wake_at=None, check=None, check_timeout=None, no_return=False):
+              wake=False, wake_at=None, check=None, check_timeout=None, no_return=False, structured=False,
+              no_wake=False):
+        """wake: arm a bounded local wake after a capacity pause (the CLI turns it on by default for
+        coordinated runs; --no-wake turns it off). The Python API keeps wake=False unless asked."""
         guard()
         self.check = parse_check(check, check_timeout) if check is not None else None
         self.no_return = bool(no_return)
+        self.no_wake = bool(no_wake)
+        wake = bool(wake) and not self.no_wake
+        self.structured = bool(structured)
         old = load_state(self.project)
         if old and old.get('status') != 'done' and not fresh:
             raise Refused(f'an unfinished run exists ({old.get("status")}: {clip(old.get("goal"), 80)}). '
@@ -1155,7 +1312,7 @@ class Coordinator:
                     parallel=parallel, lead=lead or (pref if pref in AGENTS else DEFAULT_LEAD), owner=None,
                     running={}, status='planning', pause_reason='', next='plan the goal', steps=[], decisions=[],
                     transfers=0, blocks={}, created_at=time.time(), wake=bool(wake), wake_armed=False,
-                    check=getattr(self, 'check', None),
+                    check=getattr(self, 'check', None), structured=getattr(self, 'structured', False),
                     **{'return': new_return(pref, getattr(self, 'no_return', False))})
 
     def archive(self):
@@ -1167,7 +1324,7 @@ class Coordinator:
         with Lock(self.project):
             if archive:
                 self.archive()
-            st = self.new_state(goal, pref, lead, direct, parallel, wake=True)
+            st = self.new_state(goal, pref, lead, direct, parallel, wake=not getattr(self, 'no_wake', False))
             st.update(provisional_lead=True, scheduled=bool(scheduled))
             self.decide(st, why)
             self.warn_capacity(st, H)
@@ -1189,20 +1346,31 @@ class Coordinator:
         return t
 
     def after_pause(self, st, rc):
-        """--wake: after a pause for capacity, arm one local wake (at most once per run)."""
+        """Wake (default for `crosstalk run`, off with --no-wake): after a pause for capacity with a known
+        reset, arm one bounded local wake. Other pauses (BLOCKED, partial or unverified edits, errors) are
+        refused by wake's own checkpoint checks."""
         if rc == 2 and st.get('wake') and st.get('status') == 'paused':
             self.arm_wake(st)
         return rc
 
     def arm_wake(self, st, at=None):
-        """Arm the opt-in wake timer once for this run. True when armed. Eligibility (capacity pause,
-        no BLOCKED/interrupted/changed checkpoint) and the reset time are wake's checks."""
+        """Arm a local wake timer for this run (at most MAX_WAKES per run, one at a time). True when armed.
+        Eligibility (capacity pause, no BLOCKED/interrupted/unverified/changed checkpoint) and the reset
+        time are wake's checks; an unknown reset is never guessed."""
         from . import wake as wk
         if os.environ.get(wk.WAKE_ENV):
-            self.out('wake: not re-armed from inside a wake job (a wake fires once; arm again yourself)')
+            self.out('wake: this run was resumed by a wake job; that job re-arms itself once more if this '
+                     'pause is for capacity with a known later reset (bounded)')
             return False
-        if st.get('wake_armed'):
-            self.out('wake: already armed once for this run; use `crosstalk wake` to arm again')
+        p = wk.paths(self.project)
+        job = wk.read_json(p['job']) or {}
+        pid = wk.lock_pid(p['lock'])
+        if job.get('status') in wk.ACTIVE and pid and wk.alive(pid):   # one timer per project, never two
+            self.out(f'wake: already armed for this project (pid {pid}); not arming a second timer. It refuses '
+                     'at fire time if this checkpoint changed; see `crosstalk wake status`')
+            return False
+        if (st.get('wakes') or 0) >= MAX_WAKES:
+            self.out(f'wake: limit reached ({MAX_WAKES} per run); use `crosstalk wake` to arm again')
             return False
         try:
             wk.check_checkpoint(self.project)      # BLOCKED, interrupted, done...: never armed
@@ -1210,9 +1378,12 @@ class Coordinator:
             self.out(f'wake: not armed: {e}')
             return False
         st['wake_armed'] = True
-        self.decide(st, 'wake: arming one local wake timer' + (f' for {at}' if at else ' for the capacity reset'))
+        st['wakes'] = (st.get('wakes') or 0) + 1
+        self.decide(st, 'wake: arming one local wake timer' + (f' for {at}' if at else ' for the capacity reset')
+                    + f' ({st["wakes"]}/{MAX_WAKES} this run)')
         self.save(st)                  # saved before arming: the wake hashes this exact checkpoint
-        fn = self.wake_fn or (lambda project, at: wk.arm(project, at=at, background=True, out=self.out))
+        fn = self.wake_fn or (lambda project, at: wk.arm(project, at=at, background=True, out=self.out,
+                                                         auto=True))
         try:
             rc = fn(self.project, at)
             err = None if rc == 0 else f'exit {rc}'
@@ -1220,6 +1391,7 @@ class Coordinator:
             err = str(e)
         if err:
             st['wake_armed'] = False
+            st['wakes'] -= 1
             self.decide(st, f'wake not armed: {clip(err, 200)}')
             self.save(st)
             self.out('  arm it yourself later with `crosstalk wake --at HH:MM` (or wait and `crosstalk resume`)')
@@ -1295,17 +1467,23 @@ class Coordinator:
             for a in AGENTS:
                 self.out(f'  {R[a][1]}')
             known = [r[0] for r in R.values() if r[0] is not None and r[0] > now]
-            self.out('• --wake: would save a planning checkpoint (no agent call) and arm one background wake '
+            self.out('• wake: would save a planning checkpoint (no agent call) and arm one background wake '
                      + (f'for about {hhmm(min(known) + wk.GRACE)}' if known else
                         'only with a known reset (unknown is not a reset; use --wake-at HH:MM)'))
             return 0
         if wake:
-            self.out('• --wake: after a pause for capacity, arms one background wake for the known reset (once per run)')
+            self.out(f'• wake: after a pause for capacity, arms a background wake for the known reset '
+                     f'(up to {MAX_WAKES} per run; --no-wake: off)')
         o = other(lead)
-        self.out(f'• plan + reviews: {lead} (read-only): {" ".join(build_argv(lead, H[lead]["path"], "planner", self.project))}')
+        so = getattr(self, 'structured', False)
+        if so:
+            self.out('• --structured: provider JSON output; only the final answer is parsed; validated session '
+                     'ids are kept in the private checkpoint; raw events are not stored')
+        self.out(f'• plan + reviews: {lead} (read-only): '
+                 f'{" ".join(build_argv(lead, H[lead]["path"], "planner", self.project, structured=so))}')
         for size in ('small', 'substantial'):
             ex, r, _ = choose_executor(size, lead, H, direct)
-            argv = ' '.join(build_argv(ex, H[ex]['path'], 'executor', self.project)) if ex else '-'
+            argv = ' '.join(build_argv(ex, H[ex]['path'], 'executor', self.project, structured=so)) if ex else '-'
             self.out(f'• {size} steps -> {ex or "none"}: {r}; {argv}')
         self.out('• independent steps run in parallel (one call per CLI, one writer at a time)' if parallel
                  else '• serial: one agent call at a time')
@@ -1444,6 +1622,8 @@ class Coordinator:
                     continue
             del self.inflight[job['agent']]
             pre = self.halt
+            if job['kind'] != 'check':
+                self.record_session(st, job['step'], job['kind'], job['agent'], r)
             self.finish(st, job, r)
             s = job['step']
             if self.halt and self.halt is not pre and s['state'] in ('interrupted', 'unverified'):
@@ -1522,15 +1702,19 @@ class Coordinator:
                 return None, why
             cands = [ex]
             o = other(ex)
-            if s['kind'] == 'read' and not st['direct'] and self.can_execute(st, o, s, H):
-                cands.append(o)          # read-only work may use whichever allowed CLI is idle
+            lead, sec = st['lead'], other(st['lead'])
+            # read-only work may use whichever allowed CLI is idle, but a busy secondary never pulls the
+            # lead into work while the lead has less known capacity or is below its reserve
+            spend_lead = o != lead or (spare(H[lead]) and not secondary_first(H[lead], H[sec]))
+            if s['kind'] == 'read' and not st['direct'] and spend_lead and self.can_execute(st, o, s, H):
+                cands.append(o)
         for a in cands:
             if a not in self.inflight and self.can_execute(st, a, s, H):
                 return a, why if a == cands[0] else f'{cands[0]} is busy; {a} is idle and allowed'
         busy = [a for a in cands if a in self.inflight]
         if busy:
             return None, f'queued: {busy[0]} is busy with step {self.inflight[busy[0]]["step"]["id"]}'
-        return None, f'{cands[0]} cannot run ({H[cands[0]]["status"]})'
+        return None, f'{cands[0]} cannot run now (capacity: {H[cands[0]]["status"]})'
 
     @staticmethod
     def can_execute(st, a, s, H):
@@ -1570,11 +1754,12 @@ class Coordinator:
         self.inflight[agent] = job
         text = prompt(role, st, s, extra)
         path = H[agent]['path']
+        structured = bool(st.get('structured'))
         self.refresh(st)
 
         def work():
             try:
-                r = call(agent, path, role, text, self.project, self.rdir)
+                r = call(agent, path, role, text, self.project, self.rdir, structured=structured)
             except BaseException as e:      # never lose a result: the coordinator waits for it
                 r = dict(ok=False, code=-1, out='', err=clip(str(e), 300), quota=False, timeout=False)
             self.results.put((job, r))
@@ -1754,15 +1939,30 @@ class Coordinator:
                        'confirm the lead, then `crosstalk resume`')
         st['transfers'] += 1
         old, st['lead'] = st['lead'], new
-        self.decide(st, f'lead transferred {old} -> {new} ({reason}); acknowledged')
+        retired = st.setdefault('retired', {})
+        retired.pop(new, None)
+        snap, now = self.snapshot(), time.time()
+        h = health(old, snap, now, st.get('blocks', {}), self.which)
+        note = ''
+        if h['status'] in ('low', 'critical', 'exhausted', 'missing', 'unknown'):
+            _, reset = limit_info(old, h, snap, st.get('blocks', {}), now)
+            retired[old] = dict(at=round(now), reset=reset, status=h['status'])
+            note = (f'; {old} is kept in reserve (no execution, review or lead) until '
+                    + (f'its {hhmm(reset)} reset' if reset else 'it is known healthy'))
+        self.decide(st, f'lead transferred {old} -> {new} ({reason}); acknowledged{note}')
         self.track(st)
         self.save(st)
 
     def plan(self, st):
         for attempt in range(2):
             lead = st['lead']
+            h = self.healths(st)[lead]
+            if h['path'] and not unprotected(h):     # hard floor: no planning call at <= PROTECT
+                self.pause(st, f'lead {lead} is {h["status"]} ({h["note"]}): capacity protected at '
+                               f'<= {PROTECT:g}%, no planning call', 'wait for capacity, then `crosstalk resume`')
             self.decide(st, f'planning with {lead} (read-only)')
             r = self.agent_call(st, lead, 'planner', prompt('planner', st))
+            self.record_session(st, st, 'plan', lead, r)
             if r['ok']:
                 if tag(r['out'], 'BLOCKED'):
                     self.pause(st, f'{lead} blocked: {tag(r["out"], "BLOCKED")}', 'clarify the goal, then resume')
@@ -1788,7 +1988,7 @@ class Coordinator:
 
     def failure(self, agent, what, r):
         kind = 'quota limit' if r['quota'] else 'timeout' if r['timeout'] else \
-            f'exit {r["code"]}' if r['code'] != 0 else 'empty reply'
+            f'exit {r["code"]}' if r['code'] != 0 else 'provider error' if r.get('failed') else 'empty reply'
         return f'{agent} {what} failed ({kind}){": " + r["err"] if r["err"] else ""}'
 
 
@@ -1811,9 +2011,16 @@ def status(project, out=print, snap_fn=None):
         f'owner: {st.get("owner") or "none"} · transfers {st["transfers"]}/{MAX_TRANSFERS} · '
         f'{"parallel" if st.get("parallel") else "serial"}')
     if st.get('wake'):
-        out('wake:   ' + ('armed once for this run (`crosstalk wake status`)' if st.get('wake_armed')
-                          else 'opt-in; arms once after a pause for capacity'))
+        out('wake:   ' + (f'armed {st.get("wakes") or 1}/{MAX_WAKES} for this run (`crosstalk wake status`)'
+                          if st.get('wake_armed') else
+                          f'on; arms after a pause for capacity with a known reset (up to {MAX_WAKES}; --no-wake: off)'))
+    else:
+        out('wake:   off for this run')
     out(f'return: {return_text(st.get("return"), st["lead"])}')
+    if st.get('structured'):
+        out('output: structured (provider JSON; only final answers parsed; raw events not stored)')
+        for kind, v in sorted((st.get('sessions') or {}).items()):
+            out(f'session: {kind} {v.get("agent")} {v.get("id")}')
     out('check:  ' + (f'{check_text(st["check"])}, selected by you; output not recorded' if st.get('check') else
                       'none: write steps rely on agent-reported verification only'))
     for a, what in sorted((st.get('running') or {}).items()):
@@ -1830,6 +2037,8 @@ def status(project, out=print, snap_fn=None):
             out(f'       {clip(s["summary"], 140)}')
         if s.get('verification'):
             out(f'       verification: {verification_text(s["verification"])}')
+        for kind, v in sorted((s.get('sessions') or {}).items()):
+            out(f'       session: {kind} {v.get("agent")} {v.get("id")}')
         if s.get('touched') and s['state'] != 'done':
             out(f'       files changed: {touched_text(s["touched"])}')
     out(f'next:   {st.get("next") or "-"}')
@@ -1854,14 +2063,20 @@ def main(argv):
     r.add_argument('--fresh', action='store_true', help='archive an unfinished run and start over')
     r.add_argument('--no-parallel', action='store_true', help='one agent call at a time (steps still follow deps)')
     r.add_argument('--wake', action='store_true',
-                   help='opt-in: if the run pauses for capacity (also when both CLIs are out at the start), '
-                        'save the checkpoint and arm one local background wake for the known reset (see docs/wake.md)')
+                   help='default for coordinated runs (kept for compatibility): if the run pauses for capacity with '
+                        'pending safe work (also when both CLIs are out at the start), save the checkpoint and arm '
+                        'a bounded local background wake for the known reset (see docs/wake.md)')
+    r.add_argument('--no-wake', action='store_true',
+                   help='never arm a wake automatically for this run (an explicit --wake-at still schedules the start)')
     r.add_argument('--wake-at', metavar='HH:MM',
                    help='schedule this goal: save a planning checkpoint now, start no agent, and arm one local '
                         'wake that resumes it at HH:MM (or "YYYY-MM-DD HH:MM"), local time')
     r.add_argument('--no-return', action='store_true',
                    help='with --lead codex|claude: keep a fallback lead instead of returning the lead to your '
                         'preferred CLI after its reset (auto is always sticky)')
+    r.add_argument('--structured', action='store_true',
+                   help='opt-in: read provider JSON output (claude --output-format json, codex exec --json) and keep '
+                        'validated session ids in the private checkpoint for follow-up; kept on resume')
     s = sub.add_parser('status', help='show the checkpoint for this project')
     z = sub.add_parser('resume', help='continue a paused run without redoing completed steps')
     z.add_argument('--dry-run', action='store_true')
@@ -1887,8 +2102,8 @@ def main(argv):
         c = Coordinator(a.project)
         if a.cmd == 'run':
             return c.start(a.goal, a.lead, a.dry_run, a.direct, a.fresh, parallel=not a.no_parallel,
-                           wake=a.wake, wake_at=a.wake_at, check=a.check, check_timeout=a.check_timeout,
-                           no_return=a.no_return)
+                           wake=not a.no_wake, wake_at=a.wake_at, check=a.check, check_timeout=a.check_timeout,
+                           no_return=a.no_return, structured=a.structured, no_wake=a.no_wake)
         return c.resume(a.dry_run, a.continue_interrupted, a.answer, check=a.check, check_timeout=a.check_timeout)
     except Refused as e:
         print(f'crosstalk: {e}', file=sys.stderr)

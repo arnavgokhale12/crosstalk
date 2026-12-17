@@ -251,7 +251,7 @@ class WakeOnRealCheckpoint(Recovery):
         j = self.job()
         self.assertEqual(j['status'], 'refused')
         self.assertIn('changed', j['note'])
-        self.assertTrue(any('already armed once' in l for l in self.lines))  # manual resume did not re-arm
+        self.assertTrue(any('already armed for this project' in l for l in self.lines))  # no second timer
 
     def test_cancel_before_target_runs_nothing_and_keeps_checkpoint(self):
         self.during = lambda: w.cancel(self.project, out=self.lines.append, wait=0)

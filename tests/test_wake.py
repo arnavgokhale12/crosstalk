@@ -151,11 +151,11 @@ class Inference(unittest.TestCase):
         self.assertIn('reset unknown', note)
         self.assertTrue(w.all_out(w.readiness(s, {}, NOW, self.F)))
 
-    def test_out_floor_is_the_five_percent_protect_line(self):
+    def test_out_floor_is_the_ten_percent_protect_line(self):
         s = snap_out()
-        s['codex'] = entry(94.5, 3600)                    # 5.5% left: has capacity
+        s['codex'] = entry(89.5, 3600)                    # 10.5% left: has capacity
         self.assertEqual(w.readiness(s, {}, NOW, self.F)['codex'][:3:2], (NOW, False))
-        s['codex'] = entry(95, 3600)                      # exactly 5% left: out until its reset
+        s['codex'] = entry(90, 3600)                      # exactly 10% left: out until its reset
         self.assertEqual(w.readiness(s, {}, NOW, self.F)['codex'][0], NOW + 3600)
         s['codex'] = entry(98.5, 3600)
         self.assertEqual(w.readiness(s, {}, NOW, self.F)['codex'][0], NOW + 3600)

@@ -5,6 +5,7 @@
 Run `crosstalk` to see each agent’s current turn, delegated work and remaining usage. The viewer reads local logs and makes zero model calls. For a new coordinated job, `crosstalk run` starts CLI calls that consume their respective quotas.
 
 - [Roadmap and acceptance checks](ROADMAP.md) · Verification, recovery and the two-week field trial.
+- [Implementation guide](docs/implementation.md) · Plan for M4–M10, separating built from planned work, plus guardrails and acceptance tests.
 - [Performance and memory](docs/performance.md) · Peak memory fell from 1,079 to 85 MiB in a local log benchmark.
 - [Nine live trials](docs/pilot.md) · Parallel scheduling took 28.4% less time than serial execution across three lookups. Standalone Codex was fastest overall.
 - [Parallel work and handoffs](#coordinated-runs-opt-in) · Independent research can run alongside an edit. Each dependent step waits for its inputs.
@@ -129,7 +130,7 @@ The cascade handles supplied text only. It does not change routing for edits, sh
 
 ### Continue without another prompt
 
-A coordinated run dispatches ready steps until it finishes or needs help. When a step reports a blocker, independent steps can continue. Dependent work waits for an answer. Check `crosstalk status` and use `crosstalk resume --answer "…"` to resolve the blocker. Use `--wake` for an eligible capacity pause. The viewer cannot turn a roadmap into authorized work or restart an idle chat.
+A coordinated run dispatches ready steps until it finishes or needs help. When a step reports a blocker, independent steps can continue. Dependent work waits for an answer. Check `crosstalk status` and use `crosstalk resume --answer "…"` to resolve the blocker. An eligible capacity pause with a known reset arms a local wake automatically (`--no-wake` turns it off). The viewer cannot turn a roadmap into authorized work or restart an idle chat.
 
 ## Working with both agents
 
@@ -147,8 +148,12 @@ crosstalk resume --answer "Support both file formats"
 1. **Plan.** The lead proposes up to eight steps. Each declares its size, whether it writes, and the earlier step IDs it needs. Missing dependencies default to the previous step. An invalid plan pauses.
 2. **Schedule.** Each agent can take one call at a time. Independent read-only tasks may overlap each other or one writer. Only one step writes at once. Dependent steps receive earlier answers. `crosstalk status` explains waits. Use `--no-parallel` for serial calls or `--direct` to keep the work with the lead.
 3. **Route.** Choose `--lead codex`, `--lead claude` or `--lead auto`. Auto compares remaining capacity using both windows, favoring Codex on a tie. The coordinator checks before dispatch. A transfer requires an exact `ACK: lead` line. Each run permits up to two fallback transfers and two returns.
-4. **Conserve capacity.** Below 40% the lead favors delegating execution. At 10% the terminal warns and the coordinator looks for a successor with headroom. At 5% the lead is protected. A secondary can keep working until its capacity hits zero. Only coordinated jobs can manage dispatch. An in-flight request can still reach a limit. The viewer cannot intercept commands typed directly into another CLI.
+4. **Conserve capacity.** Below 40% the lead delegates execution. When both readings are fresh and the healthy secondary has more left than the lead, the secondary also takes small steps, and a busy secondary never pulls a weaker lead into parallel reads. At 15% the terminal warns and the lead hands over, with an exact ACK, only to a CLI with at least 40% known headroom. At 10% the lead is protected: no planning, review or execution. A lead that handed over for capacity stays in reserve until fresh data shows it healthy or its recorded reset passes. Lead changes are capped at two per run. A secondary can keep working until its capacity hits zero. Unknown readings never count as healthy or low. `--direct` opts out of delegation. Only coordinated jobs can manage dispatch. An in-flight request can still reach a limit. The viewer cannot intercept commands typed directly into another CLI.
 5. **Verify.** Research needs a summary. Edits also need a verification report. A lead reviews delegated changes in the working tree and can request one revision. Review does not automatically roll back edits.
+
+### Structured output (opt-in)
+
+`crosstalk run "…" --structured` runs `claude -p --output-format json` and `codex exec --json` (still with `-o` for the final message). Only the final answer is checked for `SUMMARY`/`VERIFIED`. Progress events never count. Valid provider session IDs are saved for each step in the private checkpoint and shown by `crosstalk status`. Raw events aren't stored. Malformed Claude JSON pauses the step, and malformed Codex events mean no ID is recorded. Resume keeps the mode. See the [implementation guide](docs/implementation.md#m4--structured-provider-events-and-durable-session-ids).
 
 ### Checking an edit
 
@@ -171,14 +176,14 @@ Choose a preferred lead with `--lead codex` or `--lead claude`. If the other CLI
 
 If a known reset passes and readings are missing, the coordinator can send one read-only acknowledgment request per reset, at most twice per run. This uses provider capacity. A known low window prevents that probe. A failed request leaves the current lead in charge. Check `crosstalk status` for the decision and `crosstalk report` for the [run summary](docs/report.md).
 
-The terminal viewer watches locally. After seeing a low reading, it can show that a reset passed while awaiting data or that both windows are fresh and above the 10% warning threshold. This banner does not transfer ownership or start a CLI. An interactive session still needs a user turn to resume. Save the task checkpoint before the context fills, even if usage looks healthy.
+The terminal viewer watches locally. After seeing a low reading, it can show that a reset passed while awaiting data or that both windows are fresh and above the 15% warning threshold. This banner does not transfer ownership or start a CLI. An interactive session still needs a user turn to resume. Save the task checkpoint before the context fills, even if usage looks healthy.
 
 ### Waking a paused run
 
-Use `--wake` on a run to request one automatic resume after a capacity pause. Use `--wake-at` to queue a specific task for a local time. The background timer uses the computer’s clock and makes no model calls while waiting. Keep the computer signed in. Check `crosstalk wake status` to confirm that a timer was actually armed.
+A coordinated run that pauses for capacity with pending safe work and a known reset arms a background wake by default. At the reset plus two minutes the timer rechecks capacity and the checkpoint, then resumes once. If that run pauses again for capacity with a later known reset, the same timer re-arms itself (at most twice). It never re-arms after a question, a partial or unverified edit, an error or a changed checkpoint, and an unknown reset is never guessed. Use `--no-wake` to opt out. Use `--wake-at` to queue a specific task for a local time. The timer uses the computer’s clock and makes no model calls while waiting. It is a detached process, not a system service, so a reboot or logout ends it. Check `crosstalk wake status` to confirm that a timer was actually armed. See [wake](docs/wake.md).
 
 ```sh
-crosstalk run "Review the parser and update its tests" --lead codex --wake
+crosstalk run "Review the parser and update its tests" --lead codex
 crosstalk wake status
 crosstalk wake cancel
 ```

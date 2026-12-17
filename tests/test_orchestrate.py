@@ -310,9 +310,9 @@ class Routing(Base):
         self.assertEqual(self.state()['steps'][1]['owner'], 'codex')
 
     def test_low_preferred_lead_is_kept_above_warn_and_conserves(self):
-        # An explicit lead stays lead above the 10% warning line and conserves instead:
+        # An explicit lead stays lead above the 15% handoff line and conserves instead:
         # below its 40% delegation threshold it delegates even the small step.
-        self.snap = snap(codex=11)
+        self.snap = snap(codex=16)
         self.assertEqual(self.coord().start('goal', lead='codex'), 0, self.lines)
         st = self.state()
         self.assertEqual(st['lead'], 'codex')
@@ -645,7 +645,7 @@ def H_of(c, s):
 
 
 class ReservePolicy(Base):
-    """Lead conserves (delegates below 40%, transfers at <= 10% to 40% headroom, protected at <= 5%);
+    """Lead conserves (delegates below 40%, transfers at <= 15% to 40% headroom, protected at <= 10%);
     secondary until depleted."""
 
     def lead(self, s, pref='codex', current=None):
@@ -654,13 +654,13 @@ class ReservePolicy(Base):
     def test_policy_constants_are_shared(self):
         from crosstalk import usage, wake, tui
         self.assertEqual((usage.DELEGATE_BELOW, usage.SUCCESSOR_HEADROOM, usage.WARN_LEFT, usage.PROTECT_LEFT,
-                          usage.DEPLETED_LEFT), (40.0, 40.0, 10.0, 5.0, 0.0))
-        self.assertEqual((o.RESERVE, o.HEADROOM, o.WARN, o.PROTECT, o.EXHAUSTED), (40.0, 40.0, 10.0, 5.0, 0.0))
+                          usage.DEPLETED_LEFT), (40.0, 40.0, 15.0, 10.0, 0.0))
+        self.assertEqual((o.RESERVE, o.HEADROOM, o.WARN, o.PROTECT, o.EXHAUSTED), (40.0, 40.0, 15.0, 10.0, 0.0))
         self.assertEqual(wake.BLOCK_BELOW, o.PROTECT)
         self.assertEqual((tui.WARN_AT, tui.SAVE_AT), (o.WARN, o.PROTECT))
 
     def test_status_boundaries(self):
-        cases = ((10.5, 'ok'), (10.0, 'low'), (5.5, 'low'), (5.0, 'critical'), (0.5, 'critical'), (0, 'exhausted'))
+        cases = ((15.5, 'ok'), (15.0, 'low'), (10.5, 'low'), (10.0, 'critical'), (0.5, 'critical'), (0, 'exhausted'))
         for left, want in cases:
             H = H_of(self.coord(), snap(codex=left))
             self.assertEqual(H['codex']['status'], want, left)
@@ -670,16 +670,16 @@ class ReservePolicy(Base):
             H = H_of(self.coord(), snap(codex=left, claude=0))
             ex, why, _ = o.choose_executor('substantial', 'codex', H, False)
             self.assertEqual(ex, 'codex' if keeps else None, (left, why))
-        self.assertEqual(self.lead(snap(codex=8, claude=40))[0], 'claude')      # exactly 40% is headroom
-        a, why = self.lead(snap(codex=8, claude=39.5))
+        self.assertEqual(self.lead(snap(codex=12, claude=40))[0], 'claude')      # exactly 40% is headroom
+        a, why = self.lead(snap(codex=12, claude=39.5))
         self.assertEqual(a, 'codex')
         self.assertIn('no known headroom', why)
 
     def test_statuses_and_weekly(self):
-        H = H_of(self.coord(), snap(codex=80, codex_wk=8, claude=4))
-        self.assertEqual((H['codex']['status'], H['codex']['left']), ('low', 8))    # weekly counts
+        H = H_of(self.coord(), snap(codex=80, codex_wk=12, claude=4))
+        self.assertEqual((H['codex']['status'], H['codex']['left']), ('low', 12))    # weekly counts
         self.assertEqual(H['claude']['status'], 'critical')
-        H = H_of(self.coord(), snap(codex=0, claude=11))
+        H = H_of(self.coord(), snap(codex=0, claude=16))
         self.assertEqual((H['codex']['status'], H['claude']['status']), ('exhausted', 'ok'))
 
     def test_stale_after_ten_minutes(self):
@@ -697,15 +697,16 @@ class ReservePolicy(Base):
         self.assertIn('reset unknown', H['codex']['note'])
         self.assertEqual(H['claude']['status'], 'exhausted')       # 0% left, stale reading, reset in future
 
-    def test_explicit_lead_kept_down_to_ten(self):
-        self.assertEqual(self.lead(snap(codex=11, claude=90))[0], 'codex')
+    def test_explicit_lead_kept_above_fifteen_then_hands_over(self):
+        self.assertEqual(self.lead(snap(codex=16, claude=90))[0], 'codex')
+        self.assertEqual(self.lead(snap(codex=15, claude=90))[0], 'claude')     # proactive at <= 15%
 
     def test_low_lead_hands_over_only_with_headroom(self):
-        self.assertEqual(self.lead(snap(codex=8, claude=80))[0], 'claude')
-        a, why = self.lead(snap(codex=8, claude=20))
+        self.assertEqual(self.lead(snap(codex=12, claude=80))[0], 'claude')
+        a, why = self.lead(snap(codex=12, claude=20))
         self.assertEqual(a, 'codex')
         self.assertIn('no known headroom', why)
-        self.assertEqual(self.lead(snap(codex=8, claude=None, claude_wk=None))[0], 'codex')  # unknown != headroom
+        self.assertEqual(self.lead(snap(codex=12, claude=None, claude_wk=None))[0], 'codex')  # unknown != headroom
 
     def test_protected_lead_hands_to_healthy_or_nobody(self):
         self.assertEqual(self.lead(snap(codex=1.5, claude=None, claude_wk=None))[0], 'claude')
@@ -715,7 +716,8 @@ class ReservePolicy(Base):
         self.assertEqual(self.lead(snap(codex=1.5, claude=90), current='codex')[0], 'claude')
 
     def test_auto_never_picks_protected(self):
-        self.assertEqual(o.choose_lead('auto', H_of(self.coord(), snap(codex=1, claude=8)))[0], 'claude')
+        self.assertEqual(o.choose_lead('auto', H_of(self.coord(), snap(codex=1, claude=12)))[0], 'claude')
+        self.assertIsNone(o.choose_lead('auto', H_of(self.coord(), snap(codex=1, claude=8)))[0])   # both <= 10
         self.assertIsNone(o.choose_lead('auto', H_of(self.coord(), snap(codex=1, claude=0)))[0])
 
     def test_secondary_used_until_depleted(self):
@@ -743,8 +745,8 @@ class ReservePolicy(Base):
         self.assertEqual(st['steps'][1]['owner'], 'claude')
         self.assertTrue(any('warning: claude (secondary)' in d and 'until depleted' in d for d in st['decisions']))
 
-    def test_warns_at_ten(self):
-        self.snap = snap(codex=8, claude=20)
+    def test_warns_at_fifteen(self):
+        self.snap = snap(codex=12, claude=20)
         self.coord().start('goal', lead='codex')
         st = self.state()
         self.assertTrue(any('warning: codex (lead) is low' in d for d in st['decisions']))
@@ -846,8 +848,8 @@ class WakeOnRun(Base):
         self.assertEqual(len(self.fake.calls), 1)
         self.snap = out
         self.assertEqual(self.coord().resume(), 2)
-        self.assertEqual(len(self.fake.calls), 1)                        # armed once per run
-        self.assertTrue(any('already armed once' in l for l in self.lines))
+        self.assertEqual(len(self.fake.calls), 1)                        # never a second simultaneous timer
+        self.assertTrue(any('already armed for this project' in l for l in self.lines))
 
     def test_blocked_pause_never_arms(self):
         self.update(**{'claude:executor': [{'out': 'BLOCKED: needs a password'}]})
@@ -941,7 +943,7 @@ class WakeOnRun(Base):
         self.coord().start('goal', wake_at='23:59')
         out = []
         o.status(self.project, out=out.append, snap_fn=lambda: self.snap)
-        self.assertTrue(any('armed once' in l for l in out), out)
+        self.assertTrue(any(f'armed 1/{o.MAX_WAKES}' in l for l in out), out)
 
 
 if __name__ == '__main__':

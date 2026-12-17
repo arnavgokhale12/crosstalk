@@ -12,10 +12,16 @@
 | M2 · Resume safely | Passed with one intervention | A handoff that preserves progress after interruption | Both directions work in a disposable checkout without duplicate edits |
 | M3 · Measure the tradeoff | Pilot complete | A local per-run report and a matched comparison | Publish results with failures and missing data included |
 | M3.5 · Ship a change through review | Proposed alongside M3 | Ticket, branch, pull request, automated checks and QA evidence | One real ticket reaches main with passing checks and an auditable review |
-| M4 · Show what needs attention | Planned after M3 | A terminal summary and a morning report | A user can identify the result, blocker and next safe action without reading logs |
-| M5 · Field trial | Planned after M4 | Two weeks of real, bounded work | Decide which workflows to keep based on verified outcomes and cost |
+| M4 · Structured events and session IDs | Slice built (offline, opt-in `--structured`) | Provider JSON output, validated session IDs per step in the checkpoint | Follow-up by session ID and token counts pass offline plus one disposable-checkout rehearsal |
+| M5 · Direct `@agent` inbox and ACK | Planned after M4 | Messages delivered once at task boundaries, exact ACK | No duplicate delivery, pending items visible |
+| M6 · Three-agent quota routing and wake | Planned after M5 and M8 | Antigravity as a routed secondary, wake across three resets | Boundary tests per provider, one fallback per step |
+| M7 · Isolated worktrees | Planned, independent | One worktree per write step, reviewed merge | Conflicts pause, nothing deleted that Crosstalk didn't create |
+| M8 · Scoped memory and token accounting | Planned after M4 | Bounded per-step context, measured token counts | Unknown stays unknown, no private material in prompts |
+| M9 · Authenticated mobile | Planned after M5 | Paired status and answers, no shell | Expiry, revocation and replay rejected |
+| M10 · Adoption and benchmarks | Planned last | Matched benchmarks and the field trial (formerly M5) | Keep workflows that preserve acceptance and cut time or interventions |
+| Attention view (formerly M4) | Planned, uses M4 events | A terminal summary and a morning report | A user can identify the result, blocker and next safe action without reading logs |
 
-Claude owns implementation and first-pass tests. Codex reviews behavior and records evidence. Either can take over with an acknowledged handoff when capacity changes. Update this table and [the checkpoint](HANDOFF.md) together after each milestone. A passing offline suite alone cannot close M2.
+The [implementation guide](docs/implementation.md) gives dependencies, acceptance tests, guardrails and rollout for M4–M10, and separates what is built from what is planned. Claude owns implementation and first-pass tests. Codex reviews behavior and records evidence. Either can take over with an acknowledged handoff when capacity changes. Update this table and [the checkpoint](HANDOFF.md) together after each milestone. A passing offline suite alone cannot close M2.
 
 ## M1 · Trust the result
 
@@ -61,22 +67,28 @@ Start with QA as a stage on the PR. Introduce a shared `qa` branch only for rele
 
 After the manual pilot, evaluate an opt-in Crosstalk integration that reads an assigned ticket, prepares a branch and draft PR, and attaches check results. Require explicit authorization for publishing changes. Keep automatic merges out of the pilot.
 
-## M4 · Show what needs attention
+## M4 · Structured events and session IDs
+
+December 17 · Opt-in `crosstalk run --structured` captures Claude's `session_id` and `result` and Codex's `thread.started` plus its `-o` final message. It stores validated IDs for each step in the private checkpoint and shows them in `crosstalk status`. Raw events are not stored. Malformed data fails safe. A Codex `turn.failed` fails the call even with exit 0 and an `-o` message, and a malformed retry clears the earlier session ID. 18 offline cases are in [tests/test_structured.py](tests/test_structured.py). There has been no live provider run yet.
+
+December 17 · Capacity policy moved to 40/15/10 with secondary-first small steps, a reserved former lead and default bounded wake with safe re-arm for coordinated runs. See [the implementation guide](docs/implementation.md#capacity-policy-and-automatic-wake-current-december-17). Offline only. See the [implementation guide](docs/implementation.md) for M5–M10.
+
+## Attention view (formerly M4) · Show what needs attention
 
 Use the same local report for the terminal and morning summary. Show each task's owner, dependency, latest evidence, last quota observation and wake time. Put a blocked question or failed check first. Test narrow and wide terminals, stale readings, zero capacity, and a resumed job. Opening the report must make zero model calls. Keep prompts, personal information and raw logs out of shared reports.
 
 ### Proposed continuation workflow
 
 1. **One terminal entry point.** Start with `crosstalk`, check availability without sending a prompt and display the assigned roles. Offer setup for missing providers without blocking work that can run. Keep a passive view available. Typing a goal starts a conversation with the lead.
-2. **A shared queue.** Both the lead and secondary can propose bounded jobs for Antigravity. A single dispatcher checks scope, records dependencies, assigns one owner and delivers the result to the requesting agent. The requester verifies the result. No agent starts its own chain of agents. If the secondary disconnects before delivery, retain the result for the lead to review and block dependent work until review. Test that reconnecting never repeats the edit.
+2. **A shared queue (now M5/M6).** Both the lead and secondary can propose bounded jobs for Antigravity. A single dispatcher checks scope, records dependencies, assigns one owner and delivers the result to the requesting agent. The requester verifies the result. No agent starts its own chain of agents. If the secondary disconnects before delivery, retain the result for the lead to review and block dependent work until review. Test that reconnecting never repeats the edit.
 
    Compare matched tasks with and without Antigravity. Include review time, retries and failures. Record elapsed time, acceptance rate and measured token use by agent where available. Expand delegation when it saves lead or secondary effort without lowering acceptance.
 3. **Continue approved work.** Pick the next independent task at each checkpoint. Track decisions and registration steps as blocked. Resume on new capacity or a user answer without duplicating side effects. Test a lost connection, a second worker claiming the same task, duplicate answers and an interrupted write.
-4. **Phone access.** Begin with a paired, authenticated mobile view for status and scoped replies to pending questions. Keep the existing local viewer bound to loopback. Never forward raw logs or interpret a reply as an arbitrary shell command. Add a messaging bridge only after testing identity, expiration, revocation and duplicate delivery.
+4. **Phone access (now M9).** Begin with a paired, authenticated mobile view for status and scoped replies to pending questions. Keep the existing local viewer bound to loopback. Never forward raw logs or interpret a reply as an arbitrary shell command. Add a messaging bridge only after testing identity, expiration, revocation and duplicate delivery.
 
 The current release has a local viewer, per-run scheduling and explicit scout requests. This proposed workflow would connect them across runs.
 
-## M5 · Field trial
+## Field trial (formerly M5, now part of M10)
 
 Start with private, read-only inputs and local drafts. No automatic sends, applications, deployments or trades.
 

@@ -54,10 +54,10 @@ FILES = 3             # newest rollouts searched
 TTL = 15              # seconds a snapshot is reused
 STALE = 600           # seconds without fresh data before a window is labelled stale
 # Capacity policy, shared by orchestrate, wake, scout and the viewer (% LEFT, min of 5h and weekly).
-DELEGATE_BELOW = 40.0  # below this the lead delegates substantial execution instead of doing it
+DELEGATE_BELOW = 40.0  # below this the lead conserves: it delegates execution instead of doing it
 SUCCESSOR_HEADROOM = 40.0  # known % left a CLI needs to take over from a low lead
-WARN_LEFT = 10.0      # warn, checkpoint and transfer the lead (to known headroom only)
-PROTECT_LEFT = 5.0    # the lead's last capacity is protected (no further lead calls)
+WARN_LEFT = 15.0      # warn, checkpoint and hand the lead over proactively (to known headroom only, with ACK)
+PROTECT_LEFT = 10.0   # the lead's last capacity is protected (no planning, review or execution calls)
 DEPLETED_LEFT = 0.0   # no capacity at all; a secondary stays usable down to this
 AGENTS = ('codex', 'claude')
 CLAUDE_PROJECTS = Path(os.environ.get('CLAUDE_CONFIG_DIR') or HOME / '.claude') / 'projects'

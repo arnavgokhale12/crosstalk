@@ -14,10 +14,13 @@ Safety rules:
   --continue-interrupted and never answers anything.
 - The checkpoint is hashed when armed; if it changed by fire time (other goal, edits), wake refuses.
 - Reset times come from --at/--in or from local quota windows (5h AND weekly; a window at
-  <= 5% left, or a confirmed limit, is out until its reset). Unknown or stale data is never
+  <= 10% left (the protect line), or a confirmed limit, is out until its reset). Unknown or stale data is never
   treated as a reset; a confirmed limit with no known reset counts as out, reset unknown.
-- `crosstalk run --wake` arms this once after a pause for capacity (see docs/wake.md).
-- Fires at most once: the job is marked `fired` before resume starts and is never retried.
+- `crosstalk run` arms this by default after a pause for capacity with a known reset (`--no-wake`
+  turns that off; see docs/wake.md). Only such run-armed jobs (`auto`) may re-arm themselves, at most
+  MAX_REARMS times, when the resumed run pauses again for capacity with a strictly later known reset;
+  the same eligibility checks apply each time. Manual `crosstalk wake` jobs never re-arm.
+- Each target fires at most once: the job is marked `fired` before resume starts and is never retried.
 - One wake per project (lock file); refused inside a coordinated run or another wake.
 - Metadata lives next to the run checkpoint (private, 0600, outside the repo): wake.json,
   wake.lock, wake.cancel, wake.log. The background process argv holds no goal, path or
@@ -55,6 +58,7 @@ UNSAFE_RE = re.compile(r'blocked|interrupt|files changed|changing files|acknowle
 CAPACITY_RE = re.compile(r'quota|usage limit|rate limit|no usable CLI|no CLI can execute|cannot execute|'
                          r'cannot rework|capacity', re.I)
 ACTIVE = ('starting', 'waiting')
+MAX_REARMS = 2                        # automatic re-arms of one run-armed job after a safe capacity re-pause
 
 
 class Refused(Exception):
@@ -408,10 +412,58 @@ def execute_job(project, out=say, clock=time.time, sleep=time.sleep, fire=defaul
         code = code if isinstance(code, int) else 1
         finish(p, job, 'finished', f'resume raised {type(e).__name__}', result_code=code)
         raise
+    cancelled = p['cancel'].exists()          # a cancel during the resumed run also stops any re-arm
     finish(p, job, 'finished', 'resume completed' if code == 0 else
            'resume paused again' if code == 2 else f'resume exited {code}', result_code=code)
     out(f'wake done: resume exited {code}; see `crosstalk status`')
+    nxt = rearm(project, job, p, out, clock, snap_fn, cancelled=cancelled) if code == 2 else None
+    if nxt:
+        return execute_job(project, out=out, clock=clock, sleep=sleep, fire=fire, snap_fn=snap_fn, tick=tick)
     return code
+
+
+def rearm(project, job, p, out=say, clock=time.time, snap_fn=None, cancelled=False):
+    """After a resumed run paused again: arm the next wake in this same process (it still holds the lock,
+    so no second timer or run can start) only when ALL hold: the job was armed by a coordinated run
+    (auto), the run keeps wake on, fewer than MAX_REARMS re-arms so far, the checkpoint is eligible
+    again (capacity pause; no BLOCKED, partial, unverified or error pause), no CLI has capacity now,
+    and a known reset lies strictly after this job's target. Else None (nothing armed, reason logged)."""
+    def no(why):
+        out(f'wake: not re-armed: {why}')
+        j = read_json(p['job']) or job
+        j['rearm'] = clip(f'not re-armed: {why}', 200)
+        write_json(p['job'], j)
+        return None
+    if not job.get('auto'):
+        return no('armed by hand (`crosstalk wake`); only run-armed wakes re-arm')
+    n = int(job.get('rearms') or 0)
+    if n >= MAX_REARMS:
+        return no(f're-arm limit reached ({MAX_REARMS})')
+    if cancelled or p['cancel'].exists():
+        return no('cancelled')
+    try:
+        st, sha = check_checkpoint(project)
+    except Refused as e:
+        return no(str(e))
+    if not st.get('wake'):
+        return no('wake is off for this run (--no-wake)')
+    now = clock()
+    try:
+        snap = (snap_fn or (lambda: usage.snapshot(now)))() or {}
+    except Exception:
+        snap = {}
+    try:
+        target, src = plan_target(st, None, None, now, snap, lambda s: None)
+    except Refused as e:
+        return no(str(e))
+    if target <= job['target']:
+        return no(f'next reset {when(target)} is not after the last target {when(job["target"])}')
+    new = dict(job, id=os.urandom(6).hex(), target=target, source=src, expires=target + (job['expires'] - job['target']),
+               checkpoint_sha=sha, armed_at=now, status='waiting', note='', rearms=n + 1, previous=job.get('id'),
+               fired_at=None, finished_at=None, result_code=None, rearm='')
+    write_json(p['job'], new)
+    out(f'wake: re-armed {n + 1}/{MAX_REARMS} for {when(target)} ({src}); `crosstalk wake cancel` stops it')
+    return new
 
 
 # ---------- arm / status / cancel ----------
@@ -442,7 +494,8 @@ def plan_target(st, at, in_, now, snap, out):
 
 
 def arm(project='.', at=None, in_=None, background=False, dry=False, expire_hours=EXPIRE_HOURS,
-        out=say, clock=time.time, snap_fn=None, spawn=None, **run_kw):
+        out=say, clock=time.time, snap_fn=None, spawn=None, auto=False, **run_kw):
+    """auto: armed by a coordinated run (may re-arm itself after a safe capacity re-pause; see rearm)."""
     guard()
     if at and in_:
         raise Refused('use either --at or --in, not both')
@@ -459,7 +512,7 @@ def arm(project='.', at=None, in_=None, background=False, dry=False, expire_hour
     p = paths(project)
     job = dict(version=1, id=os.urandom(6).hex(), project=str(project), action='resume', target=target,
                source=src, expires=target + expire_hours * 3600, checkpoint_sha=sha, armed_at=now,
-               background=bool(background), status='starting', pid=None, note='')
+               background=bool(background), status='starting', pid=None, note='', auto=bool(auto), rearms=0)
     out(f'  target: {when(target)} ({src}); expires {when(job["expires"])}')
     out(f'  then, once: crosstalk resume --project {project}  (never --continue-interrupted)')
     if dry:

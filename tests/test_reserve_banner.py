@@ -42,13 +42,13 @@ class BannerLevels(unittest.TestCase):
         self.assertIsNone(text(snap(w(50), w(50), w(99), w(99))))
 
     def test_warning_boundaries(self):
-        self.assertIsNone(text(snap(w(89.5), w(40))))                     # 10.5% left: quiet
-        self.assertEqual(text(snap(w(90), w(40)))[0], 'warn')             # 10% left: warn
-        self.assertEqual(text(snap(w(94.5), w(40)))[0], 'warn')           # 5.5% left: still warn
-        self.assertEqual(text(snap(w(95), w(40)))[0], 'save')             # 5% left: protected
+        self.assertIsNone(text(snap(w(84.5), w(40))))                     # 15.5% left: quiet
+        self.assertEqual(text(snap(w(85), w(40)))[0], 'warn')             # 15% left: warn
+        self.assertEqual(text(snap(w(89.5), w(40)))[0], 'warn')           # 10.5% left: still warn
+        self.assertEqual(text(snap(w(90), w(40)))[0], 'save')             # 10% left: protected
 
-    def test_ten_percent_asks_for_checkpoint(self):
-        level, msg = text(snap(w(92), w(40)))
+    def test_twelve_percent_asks_for_checkpoint(self):
+        level, msg = text(snap(w(88), w(40)))
         self.assertEqual(level, 'warn')
         self.assertIn('checkpoint', msg)
         self.assertIn('Codex (lead)', msg)
@@ -60,7 +60,7 @@ class BannerLevels(unittest.TestCase):
         self.assertIn('5h', msg)
 
     def test_weekly_low_only(self):
-        level, msg = text(snap(w(10), w(92, reset=3 * 86400)))
+        level, msg = text(snap(w(10), w(88, reset=3 * 86400)))
         self.assertEqual(level, 'warn')
         self.assertIn('weekly', msg)
         self.assertIn(tui._when(NOW + 3 * 86400, NOW), msg)
@@ -82,7 +82,7 @@ class BannerLevels(unittest.TestCase):
         self.assertIn(tui._when(NOW + 7200, NOW), msg)
 
     def test_claude_lead(self):
-        level, msg = text(snap(w(10), w(10), w(92), w(10)), lead='claude')
+        level, msg = text(snap(w(10), w(10), w(88), w(10)), lead='claude')
         self.assertEqual(level, 'warn')
         self.assertIn('Claude (lead)', msg)
 
@@ -163,7 +163,7 @@ class ComposeBanner(unittest.TestCase):
         self.assertIn('Both agents exhausted', scr[1])
 
     def test_scroll_still_works_with_banner(self):
-        scr = self.compose(snap(w(92), w(10)), 100, 20, scroll=5)
+        scr = self.compose(snap(w(88), w(10)), 100, 20, scroll=5)
         self.assertTrue(any('checkpoint' in l for l in scr[:8]))
         self.assertTrue(any('scrolled back' in l for l in scr[:9]))
 
