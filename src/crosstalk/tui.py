@@ -1,4 +1,5 @@
-"""The terminal viewer. Keys: w work steps · h only agent handoffs · j/k scroll · g latest · q quit."""
+"""The terminal viewer. Keys: w work steps · h only agent handoffs · u quota windows report (u/Esc closes)
+· j/k scroll · g latest · q quit."""
 import os
 import re
 import select
@@ -12,7 +13,7 @@ import unicodedata
 from datetime import datetime, timezone
 from pathlib import Path
 
-from . import feed, usage, scout, agy_usage
+from . import feed, usage, scout, agy_usage, web
 
 RGB = {'you': (150, 165, 175), 'codex': (96, 165, 250), 'claude': (232, 128, 88), 'script': (180, 150, 220),
        'agy': (52, 211, 153)}
@@ -365,7 +366,7 @@ def header(d, width, show_work, only_hand, now=None, agy_state=None):
     note = f'{DIM}Codex last input {round(tok / 1000)}k{RESET}' if tok else ''
     mode = 'agent handoffs' if only_hand else ('all + work' if show_work else 'messages')
     title = agents_line(d, now, agy_state) + (f'   {note}' if note else '')
-    keys = (f'{DIM}[w] work  [h] handoffs  [j/k] scroll  [g] latest  [q] quit · {mode} · '
+    keys = (f'{DIM}[w] work  [h] handoffs  [u] windows  [j/k] scroll  [g] latest  [q] quit · {mode} · '
             f'{datetime.fromtimestamp(now):%-I:%M:%S %p}{RESET}')
     return [title, keys, DIM + '─' * width + RESET]
 
@@ -675,11 +676,68 @@ def quota_rows(snap, now, cols):
     return [fit(r, cols) for r in rows]
 
 
+# ---------- windows report overlay (u opens, u/Esc closes, j/k scroll) ----------
+
+REPORT_TTL = 5           # seconds a windows.report() result is reused while the overlay is open
+
+
+def windows_text(view_state, now):
+    """Plain text of windows.render(windows.report()), cached for REPORT_TTL seconds. Never raises."""
+    c = view_state.get('wreport')
+    if c and 0 <= now - c[0] < REPORT_TTL:
+        return c[1]
+    try:
+        from . import windows
+        text = windows.render(windows.report())
+        text = text if isinstance(text, str) else ''
+    except Exception:
+        text = None
+    if not text or not text.strip():
+        text = ('No quota windows recorded yet.\n\nReadings are saved quietly while the viewer or '
+                '`crosstalk web` runs.' if text is not None else 'Windows report unavailable (crosstalk.windows not readable).')
+    view_state['wreport'] = (now, text)
+    return text
+
+
+def windows_body(text, cols):
+    """Report lines wrapped to `cols`, keeping each line's indent. Control characters are dropped."""
+    out, w = [], max(8, cols - 2)
+    for raw in text.splitlines():
+        ln = ANSI.sub('', raw.replace('\t', '    '))
+        ln = ''.join(ch for ch in ln if ch >= ' ' and ch != '\x7f')
+        if not ln.strip():
+            out.append('')
+            continue
+        ind = ' ' * min(len(ln) - len(ln.lstrip(' ')), w // 2)
+        out += textwrap.wrap(ln.strip(), w, initial_indent=ind, subsequent_indent=ind + '  ') or ['']
+    return out
+
+
+def windows_screen(d, cols, rows, view_state, now, record):
+    title = agents_line(d, now) if d else f'{CSI}1mcrosstalk{RESET}'
+    keys = f'{INV} Quota windows {RESET}{DIM}  [j/k] scroll  [g] top  [u/Esc] close  [q] quit{RESET}'
+    head = [title, keys, DIM + '─' * cols + RESET]
+    foot = footer(d, cols, rows, now, record) if d else []
+    body = windows_body(windows_text(view_state, now), cols)
+    room = max(0, rows - len(head) - len(foot))
+    top = max(0, min(view_state.get('wscroll', 0), max(0, len(body) - room)))
+    view_state['wscroll'] = top
+    view = body[top:top + room]
+    if top + room < len(body) and view:
+        view[-1] = f'{DIM}  ↓ {len(body) - top - room + 1} more lines · j to scroll{RESET}'
+    return head + view + [''] * (room - len(view)) + foot
+
+
 def compose(d, cols, rows, view_state, body, now=None, snap=None, lead=None):
     """The full screen as exactly `rows` lines, each at most `cols` wide. Updates view_state['scroll']."""
     now = time.time() if now is None else now
     rows, cols = max(1, rows), max(1, cols)
-    if d is None:
+    if view_state.get('windows'):
+        try:
+            screen = windows_screen(d, cols, rows, view_state, now, view_state.get('scout_record', {}))
+        except Exception:
+            screen = ['crosstalk', '', 'Windows report unavailable. Press u to close.']
+    elif d is None:
         screen = ['crosstalk', '', 'Could not read the session logs yet. Retrying…']
     else:
         sw, oh = view_state['show_work'], view_state['only_hand']
@@ -750,6 +808,7 @@ class Screen:
 
 
 KEYS = {'q': 'quit', '\x03': 'quit', 'w': 'work', 'h': 'hand', 'k': 'up', 'j': 'down', 'g': 'latest',
+        'u': 'windows', '\x1b': 'close',
         '\x1b[A': 'up', '\x1b[B': 'down', '\x1b[5~': 'pgup', '\x1b[6~': 'pgdn'}
 
 
@@ -773,6 +832,20 @@ def keys(s):
 
 
 def apply_key(action, vs, page):
+    if action == 'windows':
+        vs['windows'] = not vs.get('windows')
+        vs['wscroll'], vs['wreport'] = 0, None
+        return
+    if action == 'close':
+        vs['windows'] = False
+        return
+    if vs.get('windows'):        # the report reads top-down: j/down moves forward, g returns to the top
+        step = {'down': 3, 'up': -3, 'pgdn': max(1, page), 'pgup': -max(1, page)}.get(action)
+        if step is not None:
+            vs['wscroll'] = max(0, vs.get('wscroll', 0) + step)
+        elif action == 'latest':
+            vs['wscroll'] = 0
+        return
     if action == 'work':
         vs['show_work'] = not vs['show_work']
     elif action == 'hand':
@@ -798,6 +871,7 @@ def main():
     out.flush()
     vs = dict(show_work=True, only_hand=False, scroll=0)
     agy_usage.start()             # single background daemon: quota query only, every 5 minutes
+    recorder = web.QuotaRecorder()   # passive quota history: at most one local write every 2 minutes, off-thread
     body, scr = Body(), Screen(out)
     d, last_fetch, last_tick, dirty, frame = None, 0.0, -1, True, []
     try:
@@ -808,6 +882,7 @@ def main():
                 last_fetch = time.time()
                 if nd is not None:
                     d, dirty = nd, True
+            recorder.maybe(now)       # non-blocking; returns at once unless a recording is due
             cols, rows = shutil.get_terminal_size((100, 30))
             tick = int(now * 2)       # header clock and spinner; Screen only rewrites rows that changed
             if dirty or tick != last_tick or (cols, rows) != scr.size:

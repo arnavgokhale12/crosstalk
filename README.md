@@ -226,3 +226,17 @@ codex exec --sandbox read-only|workspace-write -C <project> --color never -o <tm
 ## License
 
 MIT
+
+### Five-hour history and session handoffs
+
+Press **u** in the terminal to open the report. Use **j/k** to scroll and **u** or **Esc** to return. In `crosstalk web`, choose **Windows** or bookmark `http://127.0.0.1:8765/#windows` (substitute your port if needed). The browser is read-only.
+
+```sh
+crosstalk windows --goal "Verify the new parser" --focus "Handle offset resets"
+crosstalk windows --done "Verified the parser" --handoff "Run the rollover test before merging"
+crosstalk windows --json
+```
+
+Keep a viewer running to sample local usage. Each provider has its own reset time. An old observation can be the last available evidence, especially overnight. A missed reading stays unknown. A weekly reading cannot supply a five-hour value. Five hours divides into a day 4.8 times on average with continuous activity. Idle periods and different reset schedules make the actual number of windows vary.
+
+Session summaries group work across providers. They use local checkpoints and scout records. A direct conversation outside the coordinator can use quota without producing recorded steps. Include a brief handoff for that work. Notes are private to the local account and visible to people viewing the dashboard. The summary itself makes no model calls.

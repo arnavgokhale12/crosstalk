@@ -1,0 +1,734 @@
+"""Five-hour quota history: per-agent native windows plus a shared session timeline.
+
+record(snapshot) stores what usage.snapshot() actually observed. A window is identified by the
+provider's own 5h reset time (its "reset ID"); nothing is invented: no window is opened at a reset
+until a provider reports the next one, no 100% is assumed, and Antigravity (weekly quota only) gets
+no 5h window. Each window keeps a bounded list of readings (time, % used), so we know the latest and
+lowest trustworthy reading, its age, and whether a closed window's figure was the last one seen or a
+confirmed final (0% left).
+
+Sessions are the shared timeline. They follow the Codex windows first; any time covered only by
+another agent's window (a head or tail around Codex, or no Codex at all) becomes its own session
+for exactly the uncovered portion. Sessions never overlap and together cover every observed
+window, and the timeline is recomputed from the stored windows on every report, so a window that
+appears later reshapes it without leaving gaps. Usage from an agent whose windows are offset is
+split by reading: each increase between two readings counts once, in the session of the later
+reading.
+
+Summaries use structured evidence only: run checkpoints (step counts by owner, status and the
+generic next action from `crosstalk report`), public scout labels and the user's own `--done`
+notes. No prompts, step titles, agent output or transcripts are stored, and nothing calls a model.
+A session with no change is called idle only when evidence was actually checked during it;
+otherwise the summary says the history is missing. Goals, focus, handoff and done notes are short
+text the user enters. Notes are stored by timestamp, not by session, so they stay attached to
+whichever session covers their time when the timeline changes. State is one private JSON file
+outside the repo, written atomically under a lock and bounded in size.
+"""
+import argparse
+import json
+import os
+import re
+import stat
+import tempfile
+import time
+from datetime import datetime
+from pathlib import Path
+
+AGENTS = ('codex', 'claude')
+ANCHOR = 'codex'
+NATIVE_5H = {'codex', 'claude'}          # agy reports a weekly bucket only
+WINDOW = 5 * 3600
+SKEW = 120                               # seconds of reset jitter treated as the same window
+STALE = 600                              # matches usage.STALE
+FUTURE_SKEW = 300
+MAX_WINDOWS = 120
+MAX_READINGS = 48
+MAX_SAMPLES = 240
+MAX_SESSIONS = 60
+MAX_NOTES = 120
+GOAL_DAYS = 14
+MAX_GOALS = 10
+MAX_DONE = 6                             # done notes per annotation and shown per session
+DONE_CHARS = 400                         # bound on the done text inside one summary
+TEXT_MAX = 160
+MAX_RUNS = 8
+RUN_MAX_BYTES = 5_000_000
+STATE_MAX_BYTES = 2_000_000
+CTRL = re.compile(r'\x1b\[[0-9;?]*[A-Za-z]|[\x00-\x1f\x7f]')
+
+
+# ---------- state ----------
+
+def state_dir():
+    from . import orchestrate        # same root as run checkpoints (outside the repo)
+    return orchestrate.state_root()
+
+
+def _paths():
+    d = state_dir()
+    return d, d / 'windows.json', d / 'windows.lock'
+
+
+def _empty():
+    return {'v': 1, 'windows': [], 'samples': [], 'notes': [], 'goals': {}}
+
+
+def _note(n, t=None):
+    """A sanitized note entry {t, focus?, handoff?, done?}, or None."""
+    if not isinstance(n, dict):
+        return None
+    t = _num(n.get('t')) if t is None else t
+    if t is None:
+        return None
+    out = {'t': t}
+    for k in ('focus', 'handoff'):
+        if isinstance(n.get(k), str):
+            out[k] = clean(n[k])
+    if isinstance(n.get('done'), list):
+        done = [clean(d) for d in n['done'] if isinstance(d, str) and clean(d)]
+        if done:
+            out['done'] = done[:MAX_DONE]
+    return out if len(out) > 1 else None
+
+
+def _load_notes(raw):
+    """Timestamped notes. Older state keyed notes by session ('agent:end' or 'next'); each keeps
+    its own annotation time (or the end of its session) so it lands in the same place."""
+    out = []
+    if isinstance(raw, list):
+        out = [n for n in (_note(x) for x in raw) if n]
+    elif isinstance(raw, dict):
+        for key, n in raw.items():
+            t = _num(n.get('t')) if isinstance(n, dict) else None
+            if t is None:
+                try:
+                    t = float(str(key).rsplit(':', 1)[1]) - 1
+                except (IndexError, ValueError):
+                    continue
+            n = _note(n, t)
+            if n:
+                out.append(n)
+    return sorted(out, key=lambda n: n['t'])
+
+
+def _load(path):
+    try:
+        fd = os.open(path, os.O_RDONLY | getattr(os, 'O_NOFOLLOW', 0))
+    except OSError:
+        return _empty()
+    try:
+        with os.fdopen(fd, 'rb') as f:
+            st = os.fstat(f.fileno())
+            if not stat.S_ISREG(st.st_mode) or st.st_size > STATE_MAX_BYTES:
+                return _empty()
+            data = json.loads(f.read().decode('utf-8'))
+    except (OSError, ValueError, RecursionError):
+        return _empty()
+    if not isinstance(data, dict) or data.get('v') != 1:
+        return _empty()
+    out = _empty()
+    for k in ('windows', 'samples'):
+        if isinstance(data.get(k), list):
+            out[k] = [x for x in data[k] if isinstance(x, dict)]
+    out['notes'] = _load_notes(data.get('notes'))
+    if isinstance(data.get('goals'), dict):
+        out['goals'] = {str(d): [clean(g) for g in v if isinstance(g, str)][:MAX_GOALS]
+                        for d, v in data['goals'].items() if isinstance(v, list)}
+    return out
+
+
+def _save(path, data):
+    fd, tmp = tempfile.mkstemp(prefix='.windows-', suffix='.tmp', dir=str(path.parent))
+    try:
+        os.fchmod(fd, 0o600)
+        with os.fdopen(fd, 'w', encoding='utf-8') as f:
+            json.dump(data, f, separators=(',', ':'))
+            f.flush()
+            os.fsync(f.fileno())
+        os.replace(tmp, path)
+    except BaseException:
+        Path(tmp).unlink(missing_ok=True)
+        raise
+
+
+def _locked(fn, write=True):
+    """Run fn(state) under an exclusive lock; save the state when write is true."""
+    import fcntl
+    d, path, lock = _paths()
+    d.mkdir(parents=True, exist_ok=True, mode=0o700)
+    fd = os.open(lock, os.O_CREAT | os.O_RDWR | getattr(os, 'O_NOFOLLOW', 0), 0o600)
+    try:
+        fcntl.flock(fd, fcntl.LOCK_EX)
+        data = _load(path)
+        out = fn(data)
+        if write:
+            _bound(data)
+            _save(path, data)
+        return out
+    finally:
+        fcntl.flock(fd, fcntl.LOCK_UN)
+        os.close(fd)
+
+
+def _bound(data):
+    data['windows'] = sorted(data['windows'], key=lambda w: w.get('reset', 0))[-MAX_WINDOWS:]
+    data['samples'] = sorted(data['samples'], key=lambda s: s.get('t', 0))[-MAX_SAMPLES:]
+    data['notes'] = sorted(data['notes'], key=lambda n: n.get('t', 0))[-MAX_NOTES:]
+    days = sorted(data['goals'])
+    for k in days[:-GOAL_DAYS]:
+        data['goals'].pop(k, None)
+
+
+def _num(v):
+    return float(v) if isinstance(v, (int, float)) and not isinstance(v, bool) and v == v else None
+
+
+def clean(text):
+    t = CTRL.sub(' ', str(text or ''))
+    t = ' '.join(t.split())
+    return t[:TEXT_MAX - 1] + '…' if len(t) > TEXT_MAX else t
+
+
+def _day(t):
+    return datetime.fromtimestamp(t).strftime('%Y-%m-%d')
+
+
+# ---------- observations ----------
+
+def _reading(entry, now):
+    """(reset, seen_at, used %, kind) for a trustworthy 5h entry, else None.
+
+    kind is 'reading' for a provider value or 'limit' for a confirmed limit marker (0% left)."""
+    if not isinstance(entry, dict):
+        return None
+    reset, pct = _num(entry.get('resets_at')), _num(entry.get('pct'))
+    if reset is None or pct is None or not 0 <= pct <= 100:
+        return None
+    if entry.get('exhausted'):
+        seen = _num(entry.get('marked_at')) or _num(entry.get('seen_at'))
+        kind = 'limit'
+    else:
+        seen = _num(entry.get('seen_at'))
+        kind = 'reading'
+    if seen is None or seen > now + FUTURE_SKEW:
+        return None
+    if not seen < reset <= seen + WINDOW + 60:
+        return None                      # the reading does not fall inside the window it names
+    return reset, seen, round(pct, 2), kind
+
+
+def _find(windows, agent, reset):
+    for w in windows:
+        if w.get('agent') == agent and abs((_num(w.get('reset')) or 0) - reset) <= SKEW:
+            return w
+    return None
+
+
+def _add_reading(w, seen, used, kind):
+    rs = w.setdefault('readings', [])
+    if rs and seen <= rs[-1][0]:
+        return False                     # already recorded (snapshot cache or an older value)
+    if rs and rs[-1][1] == used and rs[-1][2] == kind and len(rs) > 1 and rs[-2][1] == used:
+        rs[-1] = [seen, used, kind]      # unchanged plateau: move its end instead of growing
+    else:
+        rs.append([seen, used, kind])
+    if len(rs) > MAX_READINGS:
+        del rs[1]                        # keep the first; merged deltas keep their sum
+    return True
+
+
+def _observe(data, snap, now):
+    seen_any = {}
+    for agent in AGENTS:
+        r = _reading((snap or {}).get(agent), now)
+        if not r:
+            continue
+        reset, seen, used, kind = r
+        w = _find(data['windows'], agent, reset)
+        if w is None:
+            w = {'agent': agent, 'reset': reset, 'start': reset - WINDOW, 'readings': []}
+            data['windows'].append(w)
+        if _add_reading(w, seen, used, kind):
+            w['source'] = clean((snap[agent] or {}).get('source') or '')[:60] or None
+        seen_any[agent] = seen
+    return seen_any
+
+
+# ---------- activity evidence (checkpoints, scout labels) ----------
+
+def _runs():
+    """{run_id: counters} from the newest run checkpoints. Metadata only, never free text."""
+    from . import report
+    root = state_dir() / 'runs'
+    try:
+        dirs = [p for p in root.iterdir() if p.is_dir() and not p.is_symlink()]
+    except OSError:
+        return {}
+    files = []
+    for d in dirs:
+        f = d / 'state.json'
+        try:
+            st = f.lstat()
+        except OSError:
+            continue
+        if stat.S_ISREG(st.st_mode) and st.st_size <= RUN_MAX_BYTES:
+            files.append((st.st_mtime, d.name, f))
+    out = {}
+    for _, name, f in sorted(files, reverse=True)[:MAX_RUNS]:
+        try:
+            st = report.read_checkpoint(f)
+            if not st:
+                continue
+            r = report.build(st)
+        except Exception:
+            continue
+        done = {}
+        for s in r['steps']:
+            if s['state'] == 'done' and s['owner']:
+                done[s['owner']] = done.get(s['owner'], 0) + 1
+        rid = name.rsplit('-', 1)[-1][:12]
+        out[rid] = {'status': r['outcome'], 'done': done, 'steps': r['steps_total'] or 0,
+                    'owner': r['owner'], 'lead': r['lead'], 'blocker': r['blocker'] and clean(r['blocker']),
+                    'next': clean(r['next_safe_action'] or ''), 'updated': _num(st.get('updated_at'))}
+    return out
+
+
+def _scouts(now):
+    """Public scout labels and outcome counts from the bounded scout history."""
+    try:
+        from . import scout
+        items = scout._load_history(scout._cache() / scout.HISTORY_FILE, now)
+    except Exception:
+        return []
+    return [{'at': e['at'], 'id': e['id'], 'type': e['type'], 'who': e['who'],
+             'label': e['text'] if e['type'] == 'req' else None} for e in items]
+
+
+def _sample(data, now, runs, scouts):
+    last = data['samples'][-1] if data['samples'] else None
+    known = {e['id'] for s in data['samples'] for e in s.get('scouts', [])}
+    new_scouts = [e for e in scouts if e['id'] + e['type'] not in known]
+    s = {'t': now, 'runs': runs, 'scouts': [dict(e, id=e['id'] + e['type']) for e in new_scouts]}
+    if last and last.get('runs') == runs and not new_scouts:
+        last['seen'] = max(now, _num(last.get('seen')) or 0)   # checked, unchanged: proves idle time
+        return
+    data['samples'].append(s)
+
+
+def record(snapshot, now=None, evidence=True):
+    """Store one usage.snapshot() observation (and activity counters). Returns the agents observed."""
+    now = time.time() if now is None else float(now)
+    runs = _runs() if evidence else {}
+    scouts = _scouts(now) if evidence else []
+
+    def fn(data):
+        seen = _observe(data, snapshot, now)
+        if evidence:
+            _sample(data, now, runs, scouts)
+        return sorted(seen)
+    return _locked(fn)
+
+
+def annotate(goals=(), focus=None, handoff=None, done=(), now=None):
+    """Add today's goals and a timestamped focus/handoff/done note (user text, clipped).
+
+    The note belongs to whichever session covers its time when a report is built, so it follows
+    the timeline when windows appear later; a note outside every window carries into the next."""
+    now = time.time() if now is None else float(now)
+    items = list(dict.fromkeys(d for d in (clean(x) for x in (done or ())) if d))[:MAX_DONE]
+
+    def fn(data):
+        if goals:
+            day = data['goals'].setdefault(_day(now), [])
+            for g in goals:
+                g = clean(g)
+                if g and g not in day and len(day) < MAX_GOALS:
+                    day.append(g)
+        if focus is not None or handoff is not None or items:
+            note = {'t': now}
+            if focus is not None:
+                note['focus'] = clean(focus)
+            if handoff is not None:
+                note['handoff'] = clean(handoff)
+            if items:
+                note['done'] = items
+            data['notes'].append(note)
+        return True
+    return _locked(fn)
+
+
+# ---------- report ----------
+
+def _window_view(w, now):
+    rs = w.get('readings') or []
+    reset, start = w['reset'], w['start']
+    last = rs[-1] if rs else None
+    left = round(100 - last[1], 2) if last else None
+    lowest = round(100 - max(r[1] for r in rs), 2) if rs else None
+    ended = reset <= now
+    limit = any(r[2] == 'limit' for r in rs) or (left is not None and left <= 0)
+    age = round(now - last[0], 1) if last else None
+    if limit:
+        status = 'exhausted' if not ended else 'ended (limit reached, final 0% left)'
+    elif ended:
+        gap = reset - last[0] if last else None
+        status = f'ended (last seen {_dur(gap)} before reset, not final)' if gap and gap > STALE else \
+            'ended (last seen near reset)'
+    elif age is not None and age > STALE:
+        status = 'stale'
+    else:
+        status = 'active'
+    used = sum(max(0.0, b[1] - a[1]) for a, b in zip(rs, rs[1:]))
+    return {'agent': w['agent'], 'start': start, 'reset': reset,
+            'observed': last[0] if last else None, 'first_observed': rs[0][0] if rs else None,
+            'left': left, 'lowest_left': lowest, 'age': age, 'readings': len(rs),
+            'final': bool(limit), 'used_observed': round(used, 2), 'status': status,
+            'source': w.get('source')}
+
+
+def _subtract(a, b, taken):
+    """Parts of [a, b) not covered by any interval in taken."""
+    frags = [(a, b)]
+    for s, e in taken:
+        nxt = []
+        for x, y in frags:
+            if e <= x or s >= y:
+                nxt.append((x, y))
+                continue
+            if x < s:
+                nxt.append((x, s))
+            if e < y:
+                nxt.append((e, y))
+        frags = nxt
+    return frags
+
+
+def _sessions(windows, now=None):
+    """Non-overlapping timeline covering every observed window.
+
+    Anchor (Codex) windows are placed first; each other window then contributes exactly the
+    portions nobody covers yet (a head before Codex, a tail after it, or all of it), earliest
+    start first. Slivers shorter than SKEW (reset jitter) are absorbed by a touching neighbour."""
+    def rank(w):
+        return (w.get('agent') != ANCHOR, w['start'], w['reset'])
+    taken, out = [], []
+    for w in sorted((w for w in windows if w.get('agent') in AGENTS), key=rank):
+        s, e = w['start'], w['reset']
+        for x, y in _subtract(s, e, taken):
+            taken.append((x, y))
+            out.append({'start': x, 'end': y, 'anchor': w['agent'], 'reset': e,
+                        'partial': (x, y) != (s, e)})
+    out.sort(key=lambda p: p['start'])
+    merged = []
+    for i, p in enumerate(out):
+        if p['end'] - p['start'] < SKEW:
+            if merged and merged[-1]['end'] == p['start']:
+                merged[-1]['end'] = p['end']
+                continue
+            if i + 1 < len(out) and out[i + 1]['start'] == p['end']:
+                out[i + 1]['start'] = p['start']
+                continue
+        merged.append(p)
+    return [{'start': p['start'], 'end': p['end'], 'anchor': p['anchor'], 'partial': p['partial'],
+             'key': f"{p['anchor']}:{int(p['reset'])}:{int(p['start'])}"} for p in merged]
+
+
+def _used_in(windows, start, end):
+    """Per-agent % used whose later reading falls in [start, end): each delta counted once."""
+    out = {}
+    for w in windows:
+        rs = w.get('readings') or []
+        for a, b in zip(rs, rs[1:]):
+            if start <= b[0] < end and b[1] > a[1]:
+                out[w['agent']] = round(out.get(w['agent'], 0) + b[1] - a[1], 2)
+    return out
+
+
+def _quota_measured(windows, start, end):
+    """True when some pair of readings measured quota change (or no change) inside [start, end)."""
+    return any(start <= b[0] < end for w in windows
+               for a, b in zip(w.get('readings') or [], (w.get('readings') or [])[1:]))
+
+
+def _activity_checked(samples, start, end):
+    """True when run/scout evidence was read at some point inside [start, end). A sample covers
+    the span from when it was taken to when it was last confirmed unchanged ('seen')."""
+    for s in samples:
+        t = _num(s.get('t')) or 0
+        seen = max(t, _num(s.get('seen')) or 0)
+        if t < end and seen >= start:
+            return True
+    return False
+
+
+def _goals_for(goals_by_day, days):
+    """(goals, carried_from_day): the goals of these days, else the latest earlier day's goals."""
+    out = []
+    for d in days:
+        for g in goals_by_day.get(d) or []:
+            if g not in out:
+                out.append(g)
+    if out:
+        return out, None
+    earlier = sorted(d for d, v in goals_by_day.items() if v and d < min(days))
+    return (list(goals_by_day[earlier[-1]]), earlier[-1]) if earlier else ([], None)
+
+
+def _work_in(samples, start, end):
+    """Steps completed by owner, scout jobs and the latest run state within [start, end)."""
+    before = None
+    inside = []
+    for s in samples:
+        t = s.get('t', 0)
+        if t < start:
+            before = s
+        elif t < end:
+            inside.append(s)
+    done, last = {}, None
+    if before is None and inside:        # first sample ever: a baseline, not work done here
+        before, inside = inside[0], inside[1:]
+        last = before
+    prev = (before or {}).get('runs') or {}
+    for s in inside:
+        runs = s.get('runs') or {}
+        for rid, r in runs.items():
+            if rid in prev:
+                p = prev[rid].get('done') or {}
+            elif (_num(r.get('updated')) or 0) >= start:
+                p = {}                   # a run first seen here and written during this session
+            else:
+                continue                 # an older run entering view: its steps are not new work
+            for who, n in (r.get('done') or {}).items():
+                if isinstance(n, int) and n > p.get(who, 0):
+                    done[who] = done.get(who, 0) + n - p.get(who, 0)
+        if runs:
+            prev = runs
+        last = s
+    scouts = [e for s in inside for e in s.get('scouts', [])]
+    return done, scouts, last
+
+
+def _latest(notes, field):
+    """The most recent value of field among notes (sorted by time), or None when never set."""
+    for n in reversed(notes):
+        if field in n:
+            return n[field]
+    return None
+
+
+def _clause(text):
+    """Text without trailing separators, so joined clauses never read '.;' or '..'."""
+    return str(text or '').strip().rstrip('.;,: ').strip()
+
+
+def _done_text(items):
+    items = [c for c in (_clause(d) for d in items) if c]
+    shown = []
+    for d in items[:MAX_DONE]:
+        if sum(len(x) + 2 for x in shown) + len(d) > DONE_CHARS:
+            break
+        shown.append(d)
+    more = len(items) - len(shown)
+    return 'done: ' + '; '.join(shown) + (f' (+{more} more)' if more else '')
+
+
+def _summarize(sess, windows, samples, notes, goals_by_day, carry, extra_done=()):
+    start, end = sess['start'], sess['end']
+    used = _used_in(windows, start, end)
+    done, scouts, last = _work_in(samples, start, end)
+    user_done = list(dict.fromkeys([*extra_done, *(d for n in notes for d in n.get('done') or [])]))
+    parts = [_done_text(user_done)] if any(_clause(d) for d in user_done) else []
+    for who in sorted(done):
+        parts.append(f'{who} finished {done[who]} step{"s" * (done[who] != 1)}')
+    reqs = [e for e in scouts if e['type'] == 'req']
+    oks = sum(1 for e in scouts if e['type'] == 'ok')
+    fails = sum(1 for e in scouts if e['type'] == 'fail')
+    if reqs or oks or fails:
+        labels = ', '.join(dict.fromkeys(e['label'] for e in reqs if e.get('label')))
+        parts.append(f'agy scout: {oks} answered, {fails} failed' + (f' ({labels[:80]})' if labels else ''))
+    for who in AGENTS:
+        if who in used:
+            parts.append(f'{who} used {used[who]:g}% of its 5h quota (observed)')
+    nxt = None
+    runs = (last or {}).get('runs') or {}
+    for rid, r in sorted(runs.items(), key=lambda kv: kv[1].get('updated') or 0, reverse=True):
+        if r.get('status') not in ('done', None, 'unknown'):
+            owner = r.get('owner') if r.get('owner') not in (None, 'none', 'unknown') else r.get('lead')
+            blocker, step = _clause(r.get('blocker')), _clause(r.get('next'))
+            nxt = f"run {r['status']}" + (f": {blocker}" if blocker else '') + \
+                  (f"; next {step}" if step else '') + (f' (owner {owner})' if owner else '')
+            break
+    focus = _latest(notes, 'focus') or carry.get('focus') or ''
+    handoff = _latest(notes, 'handoff') or ''
+    agents = sorted(set(used) | set(done) | ({'agy'} if scouts else set()))
+    act = _activity_checked(samples, start, end)
+    quo = _quota_measured(windows, start, end)
+    parts = [c for c in (_clause(p) for p in parts) if c]
+    if parts:
+        summary = '; '.join(parts)
+        if not act:
+            summary += '; run/scout evidence not recorded for this period'
+    elif act and quo:
+        summary = 'idle: no completed steps, scout jobs or quota use observed'
+    elif act:
+        summary = 'idle: no completed steps or scout jobs observed (quota use not measured)'
+    elif quo:
+        summary = ('no quota use observed; run/scout evidence missing for this period '
+                   '(history not recorded, not confirmed idle)')
+    else:
+        summary = 'no activity evidence recorded for this period (history missing, not idle)'
+    if nxt:
+        summary = f'{_clause(summary)}. {_clause(nxt)}'
+    goals, goals_from = _goals_for(goals_by_day, [_day(start), _day(end - 1)])
+    return {'start': start, 'end': end, 'anchor': sess['anchor'], 'partial': sess.get('partial', False),
+            'focus': focus, 'summary': summary, 'handoff': handoff, 'goals': goals,
+            'goals_from': goals_from, 'done': user_done[:MAX_DONE], 'agents': agents,
+            'evidence': {'activity': act, 'quota': quo}, '_next': nxt}
+
+
+def _auto_handoff(views_now, now):
+    """Which agent has observed headroom now, from current (non-ended) windows only."""
+    best = None
+    for v in views_now:
+        if v['reset'] > now and v['left'] is not None and v['status'] in ('active', 'stale'):
+            if best is None or v['left'] > best['left']:
+                best = v
+    if not best:
+        return ''
+    when = datetime.fromtimestamp(best['reset']).strftime('%-I:%M%p').lower()
+    tag = ' (stale reading)' if best['status'] == 'stale' else ''
+    return f"{best['agent']} has {best['left']:g}% left until {when}{tag}"
+
+
+def report(now=None):
+    """JSON-safe history: windows, sessions (newest first), today's goals and the current focus."""
+    now = time.time() if now is None else float(now)
+    try:
+        data = _locked(lambda d: d, write=False)
+    except OSError:
+        data = _empty()
+    wins = [w for w in data['windows'] if _num(w.get('reset')) and w.get('agent') in AGENTS]
+    views = sorted((_window_view(w, now) for w in wins), key=lambda v: v['reset'], reverse=True)
+    sessions, carry = [], {}
+    notes = sorted(data['notes'], key=lambda n: n['t'])
+    timeline = _sessions(wins, now)
+    loose = [n for n in notes if not any(p['start'] <= n['t'] < p['end'] for p in timeline)]
+    for sess in timeline:
+        # notes made outside every window before this session carry into it (nothing is dropped)
+        before = [n for n in loose if n['t'] < sess['start']]
+        loose = [n for n in loose if n['t'] >= sess['start']]
+        for n in before:
+            if n.get('handoff') or n.get('focus'):
+                carry = {'focus': n.get('handoff') or n.get('focus')}
+        inside = [n for n in notes if sess['start'] <= n['t'] < sess['end']]
+        extra = [d for n in before for d in n.get('done') or []]
+        s = _summarize(sess, wins, data['samples'], inside, data['goals'], carry, extra)
+        if sess['end'] <= now and not s['handoff']:
+            s['handoff'] = s['_next'] or ''
+        carry = {'focus': s['handoff'] or s['focus']}
+        s.pop('_next')
+        s['status'] = 'current' if s['start'] <= now < s['end'] else 'ended' if s['end'] <= now else 'upcoming'
+        sessions.append(s)
+    cur = next((s for s in sessions if s['status'] == 'current'), None)
+    pending = {'focus': _latest(loose, 'focus'), 'handoff': _latest(loose, 'handoff')}
+    pending_done = list(dict.fromkeys(d for n in loose for d in n.get('done') or []))[:MAX_DONE]
+    focus = (cur or {}).get('focus') or pending['focus'] or carry.get('focus') or ''
+    live = [v for v in views if v['reset'] > now]
+    if cur is not None and not cur['handoff']:
+        cur['handoff'] = _auto_handoff(live, now)
+    current = {}
+    for a in AGENTS:
+        v = next((v for v in live if v['agent'] == a), None)
+        current[a] = {'status': v['status'], 'left': v['left'], 'reset': v['reset'], 'age': v['age']} if v \
+            else {'status': 'unknown', 'left': None, 'reset': None, 'age': None}
+    current['agy'] = {'status': 'no 5h window (weekly quota only)', 'left': None, 'reset': None, 'age': None}
+    sessions.reverse()
+    goals, goals_from = _goals_for(data['goals'], [_day(now)])
+    return {'v': 1, 'now': now, 'windows': views, 'sessions': sessions,
+            'goals': goals, 'goals_from': goals_from, 'focus': focus,
+            'handoff': (cur or {}).get('handoff') or pending['handoff'] or '',
+            'done': (cur or {}).get('done') or pending_done, 'current': current}
+
+
+# ---------- rendering ----------
+
+def _dur(s):
+    if s is None:
+        return '?'
+    s = int(max(0, s))
+    return f'{s // 3600}h{s % 3600 // 60:02d}m' if s >= 3600 else f'{s // 60}m'
+
+
+def _hm(t):
+    return datetime.fromtimestamp(t).strftime('%a %-I:%M%p').lower() if t else '?'
+
+
+def render(rep):
+    out = []
+    if rep.get('goals'):
+        src = f" (carried from {rep['goals_from']})" if rep.get('goals_from') else ''
+        out.append(f'Goals today{src}: ' + '; '.join(rep['goals']))
+    out.append(f"Focus: {rep.get('focus') or '(none set)'}")
+    if rep.get('handoff'):
+        out.append(f"Handoff: {rep['handoff']}")
+    if rep.get('done'):
+        out.append(_done_text(rep['done']).replace('done: ', 'Done: ', 1))
+    cur = rep.get('current') or {}
+    if cur:
+        bits = []
+        for a, c in cur.items():
+            if c.get('left') is not None:
+                bits.append(f"{a} {c['left']:g}% left, resets {_hm(c['reset'])} "
+                            f"({c['status']}, read {_dur(c['age'])} ago)")
+            else:
+                bits.append(f"{a} {c['status']}")
+        out.append('Now: ' + ' · '.join(bits))
+    out.append('')
+    out.append('Windows (5h, newest first)')
+    if not rep.get('windows'):
+        out.append('  none observed yet')
+    for w in rep.get('windows', [])[:12]:
+        left = '?' if w['left'] is None else f"{w['left']:g}%"
+        low = '' if w['lowest_left'] in (None, w['left']) else f" (lowest {w['lowest_left']:g}%)"
+        out.append(f"  {w['agent']:6} {_hm(w['start'])} → {_hm(w['reset'])}  left {left}{low}  "
+                   f"{w['status']}, {w['readings']} reading{'s' * (w['readings'] != 1)}")
+    out.append('')
+    out.append('Sessions (newest first)')
+    if not rep.get('sessions'):
+        out.append('  none yet')
+    for s in rep.get('sessions', [])[:8]:
+        part = ' (uncovered part)' if s.get('partial') else ''
+        out.append(f"  {_hm(s['start'])} → {_hm(s['end'])}  [{s.get('status', '')}, {s.get('anchor', '')} window{part}]"
+                   + (f"  agents: {', '.join(s['agents'])}" if s['agents'] else ''))
+        if s['focus']:
+            out.append(f"    focus: {s['focus']}")
+        out.append(f"    {s['summary']}")
+        if s['handoff']:
+            out.append(f"    handoff: {s['handoff']}")
+    return '\n'.join(out)
+
+
+# ---------- CLI ----------
+
+def main(argv=None, out=print):
+    ap = argparse.ArgumentParser(prog='crosstalk windows',
+                                 description='Five-hour quota history and session summaries (local, private).')
+    ap.add_argument('--goal', action='append', default=[], help="add a goal for today (repeatable)")
+    ap.add_argument('--focus', help='set the focus of the current session')
+    ap.add_argument('--handoff', help='set the handoff note for the current session')
+    ap.add_argument('--done', action='append', default=[],
+                    help='note real work finished in the current session (repeatable, shown in its summary)')
+    ap.add_argument('--json', action='store_true', help='print the report as JSON')
+    ap.add_argument('--no-record', action='store_true', help='do not record a fresh usage reading first')
+    a = ap.parse_args(argv)
+    if not a.no_record:
+        try:
+            from . import usage
+            record(usage.snapshot())
+        except Exception:
+            pass                         # reporting still works from stored history
+    if a.goal or a.focus is not None or a.handoff is not None or a.done:
+        annotate(a.goal, a.focus, a.handoff, a.done)
+    rep = report()
+    out(json.dumps(rep, indent=2) if a.json else render(rep))
+    return 0

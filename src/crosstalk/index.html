@@ -2,7 +2,7 @@
 <title>crosstalk · live</title>
 <style>
 :root{--you:#5b6770;--codex:#2563c9;--claude:#c15f3c;--bg:#f4f3ee;--ink:#15232b;--line:#e1ded4}
-*{box-sizing:border-box}body{margin:0;font:15px/1.5 -apple-system,system-ui,sans-serif;background:var(--bg);color:var(--ink)}
+*{box-sizing:border-box}[hidden]{display:none!important}body{margin:0;font:15px/1.5 -apple-system,system-ui,sans-serif;background:var(--bg);color:var(--ink)}
 header{position:sticky;top:0;z-index:3;background:#15232b;color:#fff;padding:10px 3vw;display:flex;gap:14px;align-items:center;flex-wrap:wrap}
 header h1{font-size:17px;margin:0 auto 0 0}
 .who{display:flex;align-items:center;gap:7px;background:#ffffff14;border-radius:99px;padding:5px 12px;font-size:13.5px;font-weight:600}
@@ -29,11 +29,43 @@ main{max-width:1000px;margin:0 auto;padding:14px 3vw 120px}
 #jump{position:fixed;right:22px;bottom:22px;background:#15232b;color:#fff;border:0;border-radius:99px;padding:10px 16px;font-weight:700;cursor:pointer;display:none}
 .empty{color:#7a868c;text-align:center;margin:60px 0}
 @media(max-width:640px){.msg,.work{grid-template-columns:1fr}.route{text-align:left;padding:0}}
+.navbtn{color:#fff;text-decoration:none;font-size:13.5px;font-weight:700;border:1px solid #ffffff40;border-radius:99px;padding:5px 13px}
+.navbtn:hover,.navbtn:focus-visible{background:#ffffff1f;outline:none}.navbtn[aria-current=page]{background:#fff;color:#15232b}
+#windows{max-width:1000px;margin:0 auto;padding:18px 3vw 80px}
+#windows h2{font-size:13px;text-transform:uppercase;letter-spacing:.08em;color:#7a868c;margin:26px 0 10px}
+.wcard{background:#fff;border:1px solid var(--line);border-radius:14px;padding:14px 16px}
+.focus{font-size:18px;font-weight:650;margin:2px 0 8px;overflow-wrap:anywhere}
+.goals{display:flex;flex-wrap:wrap;gap:6px;margin:0;padding:0;list-style:none}
+.goals li{background:#eef1ec;border-radius:99px;padding:3px 11px;font-size:13px;overflow-wrap:anywhere}
+.muted{color:#7a868c;font-size:13px}
+.agents{display:grid;grid-template-columns:repeat(3,1fr);gap:12px}
+.acard{border-top:4px solid var(--c)}.acard .pct{font-size:30px;font-weight:750;line-height:1.1;color:var(--c)}
+.acard .nm{font-weight:700}.acard.na{opacity:.6;border-top-color:#b8bfc2}.acard.na .pct{color:#7a868c;font-size:20px}
+.meter{height:7px;border-radius:9px;background:#eceae3;margin:8px 0 6px;overflow:hidden}.meter i{display:block;height:100%;background:var(--c)}
+.from-agy{--c:#0f9d75}.c-agy{color:#0f9d75}
+.lanes{overflow-x:auto}.lanes-in{min-width:560px}
+.lane{display:grid;grid-template-columns:96px 1fr;gap:10px;align-items:center;margin:8px 0}
+.lane .nm{font-weight:700;font-size:13px;color:var(--c)}
+.track{position:relative;height:34px;background:repeating-linear-gradient(90deg,#f3f1ea 0 1px,#0000 1px 12.5%),#faf9f5;border:1px solid var(--line);border-radius:9px}
+.blk{position:absolute;top:3px;bottom:3px;border-radius:6px;background:color-mix(in srgb,var(--c) 16%,#fff);border:1px solid color-mix(in srgb,var(--c) 45%,#fff);overflow:hidden;min-width:3px}
+.blk i{position:absolute;left:0;bottom:0;right:0;background:color-mix(in srgb,var(--c) 55%,#fff)}
+.blk span{position:relative;font-size:11px;font-weight:700;padding:0 4px;line-height:26px;white-space:nowrap;color:#15232b}
+.blk.low{border-color:#dc2626}
+.axis{display:grid;grid-template-columns:96px 1fr;gap:10px;font-size:11.5px;color:#7a868c}.axis div{display:flex;justify-content:space-between}
+.sess{margin:10px 0}.sess .when{font-size:12.5px;color:#7a868c;display:flex;gap:8px;flex-wrap:wrap;align-items:center}
+.chip{font-size:11.5px;font-weight:700;border-radius:99px;padding:1px 8px;background:#eef1ec;color:var(--c,#4d5b62)}
+.sess p,.wcard p.hand{margin:6px 0;white-space:pre-wrap;overflow-wrap:anywhere}.lbl{font-weight:700;font-size:12px;text-transform:uppercase;letter-spacing:.05em;color:#7a868c;display:block}
+.carried{display:block;margin-top:6px;font-style:italic}.chip.partial{background:#fff4e0;color:#8a5a00;border:1px dashed #d9a441}
+.hand{background:#fdf6ee;border-left:4px solid #c15f3c;border-radius:8px;padding:6px 10px}
+table.wt{width:100%;border-collapse:collapse;font-size:13px}.wt th,.wt td{text-align:left;padding:5px 8px;border-bottom:1px solid var(--line)}
+@media(max-width:640px){.agents{grid-template-columns:1fr}.lane,.axis{grid-template-columns:64px 1fr}.focus{font-size:16px}}
+@media(prefers-reduced-motion:reduce){.active .dot{animation:none}}
 </style>
 <header><h1>crosstalk</h1>
 <span class=who id=w-you><span class=dot></span><span style="color:#cbd5da">You</span></span>
 <span class=who id=w-codex><span class=dot></span>Codex <small id=codex-note></small></span>
-<span class=who id=w-claude><span class=dot></span>Claude <small id=claude-note></small></span></header>
+<span class=who id=w-claude><span class=dot></span>Claude <small id=claude-note></small></span>
+<nav style="display:flex;gap:8px"><a class=navbtn id=nav-log href="#log" aria-current=page>Log</a><a class=navbtn id=nav-windows href="#windows" title="Quota windows, goals, sessions and handoffs (shortcut: W)">Windows</a></nav></header>
 <div class=controls>
  <label><input type=checkbox id=show-work checked> Show work steps (commands, files, searches)</label>
  <label><input type=checkbox id=only-handoffs> Only messages between Codex and Claude</label>
@@ -45,12 +77,13 @@ main{max-width:1000px;margin:0 auto;padding:14px 3vw 120px}
 <p>Use <code>crosstalk resume</code> to continue from a saved checkpoint or <code>crosstalk wake status</code> to inspect a local timer. Running an agent consumes its quota.</p></details>
 </div>
 <main id=feed><p class=empty>Loading…</p></main>
+<section id=windows hidden aria-label="Quota windows"></section>
 <button id=jump>↓ Latest</button>
 <script>
 const NAME={you:'You',codex:'Codex',claude:'Claude',script:'Script'};
 const feedEl=document.getElementById('feed'),jump=document.getElementById('jump');
 let follow=true,lastSig='';
-addEventListener('scroll',()=>{follow=innerHeight+scrollY>=document.body.scrollHeight-80;jump.style.display=follow?'none':'block';});
+addEventListener('scroll',()=>{if(feedEl.hidden)return;follow=innerHeight+scrollY>=document.body.scrollHeight-80;jump.style.display=follow?'none':'block';});
 jump.onclick=()=>scrollTo(0,document.body.scrollHeight);
 ['show-work','only-handoffs','hours'].forEach(id=>document.getElementById(id).addEventListener('change',()=>{lastSig='';tick();}));
 const esc=s=>s.replace(/[&<>]/g,c=>({'&':'&amp;','<':'&lt;','>':'&gt;'}[c]));
@@ -91,6 +124,86 @@ function status(d){for(const w of ['codex','claude']){const s=d.status[w],el=doc
  document.getElementById('claude-note').textContent=ls.since?`· working ${dur(ls.since)}`:'';
  document.getElementById('w-codex').title=cs.doing||'';document.getElementById('w-claude').title=ls.doing||'';
  document.getElementById('updated').textContent='Updated '+new Date().toLocaleTimeString([], {hour:'numeric',minute:'2-digit',second:'2-digit'});}
-async function tick(){try{const d=await (await fetch('/feed',{cache:'no-store'})).json();status(d);render(d);}catch(e){document.getElementById('updated').textContent='Feed offline: is crosstalk web still running?';}}
+async function tick(){try{const d=await (await fetch('/feed',{cache:'no-store'})).json();status(d);if(!feedEl.hidden)render(d);}catch(e){document.getElementById('updated').textContent='Feed offline: is crosstalk web still running?';}}
 tick();setInterval(tick,4000);
+// ---------- Windows view: built with DOM nodes and textContent only (no HTML from data) ----------
+const WNAME={codex:'Codex',claude:'Claude',agy:'Antigravity'},WAGENTS=['codex','claude','agy'];
+const winEl=document.getElementById('windows'),controls=document.querySelector('.controls');
+let winTimer=null;
+function el(tag,cls,text){const n=document.createElement(tag);if(cls)n.className=cls;if(text!=null)n.textContent=String(text);return n;}
+const ago=(t,now)=>{if(t==null)return 'never observed';const s=Math.max(0,Math.round(now-t));
+ return s<60?`observed ${s}s ago`:s<3600?`observed ${Math.floor(s/60)}m ago`:s<86400?`observed ${Math.floor(s/3600)}h ${Math.floor(s%3600/60)}m ago`:`observed ${Math.floor(s/86400)}d ago`;};
+const when=t=>t==null?'unknown':new Date(t*1000).toLocaleString([], {weekday:'short',hour:'numeric',minute:'2-digit'});
+const pct=v=>v==null?'—':`${Math.round(v)}%`;
+const isWeekly=w=>w.start!=null&&w.reset!=null&&w.reset-w.start>12*3600;
+function section(title){winEl.appendChild(el('h2',null,title));}
+const carried=d=>el('span','muted carried',`Carried from ${d} (no goals set since)`);
+function renderWindows(r){
+ // keep the reader's place across the 60s refresh: page scroll, lane scroll and expanded history
+ const y=scrollY,oldDet=winEl.querySelector('details.allwin'),oldBox=winEl.querySelector('.lanes'),
+  wasOpen=!!(oldDet&&oldDet.open),lanesX=oldBox?oldBox.scrollLeft:null;
+ winEl.replaceChildren();const now=r.now||Date.now()/1000;
+ if(!r.available){const c=el('div','wcard');c.appendChild(el('p',null,'The windows report is not available yet.'));
+  c.appendChild(el('p','muted','Quota readings are recorded quietly while the viewer or `crosstalk web` runs.'));winEl.appendChild(c);return;}
+ section("Today's focus");
+ const f=el('div','wcard');f.appendChild(el('div','focus',r.focus||'No focus set'));
+ if(r.goals.length){const ul=el('ul','goals');r.goals.forEach(g=>ul.appendChild(el('li',null,g)));f.appendChild(ul);
+  if(r.goals_from)f.appendChild(carried(r.goals_from));}
+ else f.appendChild(el('span','muted','No daily goals recorded.'));
+ if(r.handoff){const p=el('p','hand');p.appendChild(el('span','lbl','Latest handoff'));p.appendChild(document.createTextNode(r.handoff));f.appendChild(p);}
+ winEl.appendChild(f);
+ section('Last observed · % left');
+ const grid=el('div','agents');
+ for(const a of WAGENTS){const ws=r.windows.filter(w=>w.agent===a),five=ws.find(w=>!isWeekly(w)),wk=ws.find(isWeekly),cur=five||wk;
+  const unavailable=!cur||cur.status==='unavailable';
+  const c=el('div',`wcard acard from-${a}${unavailable?' na':''}`);c.appendChild(el('div','nm',WNAME[a]));
+  if(unavailable){c.appendChild(el('div','pct','Unavailable'));c.appendChild(el('div','muted',cur?ago(cur.observed,now):'No reading recorded'));}
+  else{c.appendChild(el('div','pct',pct(cur.left)));const m=el('div','meter'),i=el('i');i.style.width=`${Math.max(0,Math.min(100,cur.left??0))}%`;m.appendChild(i);c.appendChild(m);
+   c.appendChild(el('div','muted',`${five?'5h':'weekly'} · ${cur.status||'ok'} · resets ${when(cur.reset)}`));
+   c.appendChild(el('div','muted',ago(cur.observed,now)));
+   if(five&&wk)c.appendChild(el('div','muted',`weekly ${pct(wk.left)} left · resets ${when(wk.reset)}`));}
+  grid.appendChild(c);}
+ winEl.appendChild(grid);
+ section('5-hour windows · last 24 hours');
+ const span=24*3600,t0=now-span,box=el('div','wcard lanes'),inner=el('div','lanes-in');
+ for(const a of WAGENTS){const lane=el('div',`lane from-${a}`);lane.appendChild(el('div','nm',WNAME[a]));const tr=el('div','track');
+  const ws=r.windows.filter(w=>w.agent===a&&!isWeekly(w)&&w.start!=null&&(w.reset??w.start+5*3600)>t0);
+  if(!ws.length){const e=el('span','muted',a==='agy'?'unavailable':'no windows recorded');e.style.cssText='position:absolute;left:10px;top:7px';tr.appendChild(e);}
+  for(const w of ws){const s=Math.max(w.start,t0),e=Math.min(w.reset??w.start+5*3600,now+5*3600),L=(s-t0)/(span+5*3600)*100,W=Math.max(.4,(e-s)/(span+5*3600)*100);
+   const b=el('div','blk'+(w.left!=null&&w.left<=10?' low':''));b.style.left=L+'%';b.style.width=W+'%';
+   const fill=el('i');fill.style.height=`${Math.max(0,Math.min(100,w.left??0))}%`;b.appendChild(fill);b.appendChild(el('span',null,pct(w.left)));
+   b.title=`${WNAME[a]} · ${when(w.start)} → ${when(w.reset)} · ${pct(w.left)} left · ${w.status||''} · ${ago(w.observed,now)}`;tr.appendChild(b);}
+  lane.appendChild(tr);inner.appendChild(lane);}
+ const ax=el('div','axis');ax.appendChild(el('span'));const tk=el('div');
+ for(let k=0;k<=4;k++)tk.appendChild(el('span',null,new Date((t0+k*(span+5*3600)/4)*1000).toLocaleTimeString([], {hour:'numeric'})));
+ ax.appendChild(tk);inner.appendChild(ax);box.appendChild(inner);
+ box.appendChild(el('div','muted','Each block is one window, placed at its start; the fill shows the % left when last observed.'));winEl.appendChild(box);box.scrollLeft=lanesX??box.scrollWidth;
+ section('Sessions · outcomes and handoffs');
+ if(!r.sessions.length)winEl.appendChild(el('p','muted','No sessions recorded yet.'));
+ for(const s of r.sessions){const c=el('div','wcard sess'),w=el('div','when');
+  w.appendChild(el('span',null,`${when(s.start)} → ${s.end==null?'ongoing':when(s.end)}`));
+  s.agents.forEach(a=>{const ch=el('span',`chip from-${a}`,WNAME[a]||a);w.appendChild(ch);});
+  if(s.partial){const ch=el('span','chip partial','Partial span');ch.title='Only the part of this window not already covered by another session';w.appendChild(ch);}
+  c.appendChild(w);
+  if(s.focus)c.appendChild(el('div','focus',s.focus));
+  if(s.summary){const p=el('p');p.appendChild(el('span','lbl','Outcome'));p.appendChild(document.createTextNode(s.summary));c.appendChild(p);}
+  if(s.handoff){const p=el('p','hand');p.appendChild(el('span','lbl','Handoff'));p.appendChild(document.createTextNode(s.handoff));c.appendChild(p);}
+  if(s.goals.length){const ul=el('ul','goals');s.goals.forEach(g=>ul.appendChild(el('li',null,g)));c.appendChild(ul);
+   if(s.goals_from)c.appendChild(carried(s.goals_from));}
+  winEl.appendChild(c);}
+ const det=el('details','wcard allwin');det.open=wasOpen;det.style.marginTop='18px';det.appendChild(el('summary',null,`All recorded windows (${r.windows.length})`));
+ const tb=el('table','wt'),hr=el('tr');['Agent','Start','Reset','% left','Status','Observed'].forEach(h=>hr.appendChild(el('th',null,h)));tb.appendChild(hr);
+ for(const w of r.windows.slice(0,200)){const tr=el('tr');[WNAME[w.agent]||w.agent,when(w.start),when(w.reset),pct(w.left),w.status,ago(w.observed,now)].forEach(v=>tr.appendChild(el('td',null,v)));tb.appendChild(tr);}
+ const sc=el('div');sc.style.overflowX='auto';sc.appendChild(tb);det.appendChild(sc);winEl.appendChild(det);
+ if(scrollY!==y)scrollTo(0,y);}
+async function loadWindows(){try{const r=await (await fetch('/windows',{cache:'no-store'})).json();renderWindows(r);}
+ catch(e){winEl.replaceChildren(el('p','empty','Windows report offline: is crosstalk web still running?'));}}
+function route(){const w=location.hash==='#windows';winEl.hidden=!w;feedEl.hidden=w;controls.hidden=w;if(w)jump.style.display='none';
+ for(const [id,on] of [['nav-windows',w],['nav-log',!w]]){const n=document.getElementById(id);if(on)n.setAttribute('aria-current','page');else n.removeAttribute('aria-current');}
+ clearInterval(winTimer);winTimer=null;
+ if(w){loadWindows();winTimer=setInterval(()=>{if(!document.hidden)loadWindows();},60000);scrollTo(0,0);}else{lastSig='';tick();}}
+addEventListener('hashchange',route);
+addEventListener('keydown',e=>{if(e.metaKey||e.ctrlKey||e.altKey||/^(INPUT|SELECT|TEXTAREA)$/.test(e.target.tagName))return;
+ if(e.key==='w'||e.key==='W'){location.hash=location.hash==='#windows'?'#log':'#windows';}else if(e.key==='Escape'&&location.hash==='#windows')location.hash='#log';});
+route();
 </script></html>
