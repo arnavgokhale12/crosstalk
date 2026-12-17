@@ -50,3 +50,6 @@ The installed terminal shows Antigravity in the agent list and its weekly quota 
 
 ## Scout timer
 The terminal now pins an active scout alongside Codex and Claude and retains the finished duration for two minutes. A live CSS review showed Antigravity running at six seconds and done in 21 seconds. All 353 offline tests passed. The installed viewer was reloaded once. Separate interactive Antigravity sessions remain outside the timer. The roadmap records the proposed shared queue and phone view.
+
+## Visible handoffs and quota reserve
+Codex at 5%, Claude confirmed exhausted. Antigravity handles checks via tracked workspace scout. Installed both-way terminal history, unavailable 5h label and active footer sheen. Pending compact header with one row per agent, no duplicate status, then verify, reload and push feature branch. Portfolio mobile checks and tsc passed locally. No deployment.

@@ -68,7 +68,9 @@ Use the same local report for the terminal and morning summary. Show each task's
 ### Proposed continuation workflow
 
 1. **One terminal entry point.** Start with `crosstalk`, check availability without sending a prompt and display the assigned roles. Offer setup for missing providers without blocking work that can run. Keep a passive view available. Typing a goal starts a conversation with the lead.
-2. **A shared queue.** Both the lead and secondary can propose bounded jobs for Antigravity. A single dispatcher checks scope, records dependencies, assigns one owner and delivers the result to the requesting agent. The requester verifies the result. No agent starts its own chain of agents.
+2. **A shared queue.** Both the lead and secondary can propose bounded jobs for Antigravity. A single dispatcher checks scope, records dependencies, assigns one owner and delivers the result to the requesting agent. The requester verifies the result. No agent starts its own chain of agents. If the secondary disconnects before delivery, retain the result for the lead to review and block dependent work until review. Test that reconnecting never repeats the edit.
+
+   Compare matched tasks with and without Antigravity. Include review time, retries and failures. Record elapsed time, acceptance rate and measured token use by agent where available. Expand delegation when it saves lead or secondary effort without lowering acceptance.
 3. **Continue approved work.** Pick the next independent task at each checkpoint. Track decisions and registration steps as blocked. Resume on new capacity or a user answer without duplicating side effects. Test a lost connection, a second worker claiming the same task, duplicate answers and an interrupted write.
 4. **Phone access.** Begin with a paired, authenticated mobile view for status and scoped replies to pending questions. Keep the existing local viewer bound to loopback. Never forward raw logs or interpret a reply as an arbitrary shell command. Add a messaging bridge only after testing identity, expiration, revocation and duplicate delivery.
 

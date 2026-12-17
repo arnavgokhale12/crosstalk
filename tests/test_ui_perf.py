@@ -114,6 +114,7 @@ class FooterTests(unittest.TestCase):
         self.assertIn('Codex turn', mid[0]); self.assertIn('+3 more running', mid[1])
 
 
+@mock.patch.object(tui.scout, "status", new=lambda: {})
 class ComposeTests(unittest.TestCase):
     def setUp(self):
         self.vs = dict(show_work=True, only_hand=False, scroll=0)
@@ -151,9 +152,10 @@ class ComposeTests(unittest.TestCase):
         st = busy_status()
         st['codex']['last'] = st['claude']['last'] = NOW - 200
         scr = [vis(l) for l in tui.compose(dict(data(st), now=NOW - 1), 160, 30, self.vs, tui.Body(), NOW, snap)]
-        self.assertEqual(sum('%' in l for l in scr[:5]), 5)
-        self.assertIn('Antigravity', scr[4])                # fifth quota row: Antigravity weekly
-        self.assertTrue(set(scr[5]) <= {'─'})
+        self.assertEqual(sum('%' in l for l in scr[:6]), 5)
+        self.assertIn('Antigravity 5h unavailable', scr[2])
+        self.assertIn('Antigravity', scr[5])                # sixth quota row: Antigravity weekly
+        self.assertTrue(set(scr[6]) <= {'─'})
         self.assertIn('Codex turn 3m 34s', scr[-4])
         self.assertIn('Claude turn time unknown', scr[-1])
 
@@ -176,6 +178,7 @@ class BodyCacheTests(unittest.TestCase):
             self.assertEqual(bl.call_count, 4)
 
 
+@mock.patch.object(tui.scout, "status", new=lambda: {})
 class ScreenTests(unittest.TestCase):
     def test_incremental_rows_no_clear(self):
         out = io.StringIO()

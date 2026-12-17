@@ -1,6 +1,6 @@
 # crosstalk
 
-**Follow Codex CLI and Claude Code in one local timeline, or give them a shared task.**
+**Follow Codex CLI, Claude Code and Antigravity scouts in one local terminal timeline.**
 
 Run `crosstalk` to see each agent’s current turn, delegated work and remaining usage. The viewer reads local logs and makes zero model calls. For a new coordinated job, `crosstalk run` starts CLI calls that consume their respective quotas.
 
@@ -32,13 +32,13 @@ Python 3.9+, no dependencies. macOS and Linux.
 
 ```sh
 crosstalk               # live view in this terminal (great in an iTerm2 split next to Codex)
-crosstalk web           # the same timeline in a browser tab, served on 127.0.0.1 only
+crosstalk web           # Codex and Claude in a browser tab, served on 127.0.0.1 only
 crosstalk dump          # print the last few events and exit
 crosstalk --hours 3     # only the last 3 hours
 crosstalk --demo        # try it with a made-up conversation, no logs needed
 ```
 
-Press `h` to see only the conversation between the two agents:
+Press `h` to filter the terminal to handoffs between agents.
 
 ![Only the Codex and Claude handoffs](docs/terminal-handoffs.png)
 
@@ -46,7 +46,7 @@ Press `h` to see only the conversation between the two agents:
 
 ![crosstalk in the browser](docs/web.png)
 
-Keys in the terminal view: `w` show or hide work steps (commands, edits, searches), `h` only the Codex ↔ Claude messages, `j`/`k` or arrows to scroll, `g` jump to latest, `q` quit.
+Keys in the terminal view: `w` show or hide work steps (commands, edits, searches), `h` only agent handoffs, including Antigravity, `j`/`k` or arrows to scroll, `g` jump to latest, `q` quit.
 
 ## What it shows
 
@@ -56,12 +56,15 @@ Keys in the terminal view: `w` show or hide work steps (commands, edits, searche
 | **Codex → You**, **Claude → You** | their replies |
 | **Codex → Claude** (handoff) | a headless Claude Code session that started within 3 minutes of Codex running `claude -p` |
 | **Claude → Codex** (handoff) | Claude's messages inside that session, which Codex reads back |
+| **Codex ↔ Antigravity**, **Claude ↔ Antigravity** | a scout assignment and the response to its requester in the terminal |
 | **Claude → Codex** (typed) | a message sent into Codex that starts with `[from Claude]`, e.g. from a script that lets Claude ask Codex a question (change the marker with `CROSSTALK_FROM_CLAUDE`) |
 | **Script → Claude** | a headless Claude session no Codex call explains (a cron job, another script) |
 | ▸ steps | each tool call, one line: commands, file edits, searches |
 | ■ limit | Codex reported a usage limit |
 
-The terminal header shows separate five-hour and weekly readings for Codex and Claude when available. Antigravity shows the Gemini weekly allowance exposed by its CLI. A missing window is never estimated. The context count is a per-step measurement. It cannot tell you how much subscription capacity remains. A stale percentage is the last observation. A confirmed five-hour limit sets only that window to zero until reset.
+The terminal header shows separate five-hour and weekly readings for Codex and Claude when available. Antigravity shows the Gemini weekly allowance exposed by its CLI. Its five-hour row reads `unavailable` when the CLI supplies no reading. This leaves the weekly balance intact.
+
+A subtle highlight moves across active turns and scouts. Finished rows stay still. Run `CROSSTALK_REDUCED_MOTION=1 crosstalk` to keep all timers static between ordinary updates. A missing window is never estimated. The context count is a per-step measurement. It cannot tell you how much subscription capacity remains. A stale percentage is the last observation. A confirmed five-hour limit sets only that window to zero until reset.
 
 For Claude usage, configure a Claude Code status line command using the Python interpreter that has Crosstalk installed. If you already have a status line, preserve it and pass a copy of its JSON input to the hook.
 
@@ -92,7 +95,23 @@ crosstalk scout --status
 
 Supply a task and optionally one UTF-8 file of at most 32 KiB under the current directory. Hidden paths, symlinks and parent traversal are rejected. The default timeout is 120 seconds. Choose 1–600 seconds with `--timeout`. The terminal shows the most recent Crosstalk scout status on this machine. A single scout can run at a time. The dot and bottom timer track Antigravity scout jobs launched by Crosstalk. A completed or failed job stays visible for two minutes with its final duration. A fallback shows the provider that handled it. Separate interactive Antigravity chats do not change it.
 
-Crosstalk sends the task and optional text to Antigravity over stdin. It runs `agy` in plan mode with `--sandbox` inside a temporary directory and instructs it to avoid tools. These precautions cannot guarantee isolation. Use only data you can share with that provider. Antigravity may keep its own history. The local Crosstalk status file contains the process ID, times, state and, for cascades, the selected provider. The viewer reads it at most once per second. The interactive header also checks the Gemini weekly allowance with `agy usage --json` every five minutes. The viewer never launches a model.
+For ordinary scouts, Crosstalk sends the task and optional text to Antigravity over stdin. It runs `agy` in plan mode with `--sandbox` inside a temporary directory and instructs it to avoid tools. These precautions cannot guarantee isolation. Use only data you can share with that provider. Antigravity may keep its own history. The local Crosstalk status file contains the process ID, times, state and, for cascades, the selected provider. The viewer reads it at most once per second. The interactive header also checks the Gemini weekly allowance with `agy usage --json` every five minutes. The viewer never launches a model.
+
+### Reading scout handoffs
+
+When a CLI runs `crosstalk scout`, the terminal shows the request and reply with their direction. A direct shell request is attributed to You. Use `--requester codex`, `--requester claude` or `--requester you` to override detection. The lead option controls fallback order separately. Use `--label "Check mobile layout"` for a short public task description.
+
+The viewer reads a separate, owner-only local cache of the last eight scout jobs. It shows up to six hours of history and clips long answers. Treat labels and answers as visible to anyone viewing the terminal. Set `CROSSTALK_SCOUT_HISTORY=0` for both the caller and viewer to disable recording and display. The web feed stays separate.
+
+### Acting secondary
+
+When the usual secondary reaches a confirmed limit and Antigravity has a current positive quota, the terminal labels Antigravity as secondary. The lead can delegate sandboxed checks directly.
+
+```sh
+crosstalk scout --workspace --label "Offline checks" "Run python3 -m unittest discover -s tests and report failures"
+```
+
+This explicit mode gives Antigravity tool access in the current directory with its sandbox and auto mode. Only use it in a workspace you can share. It never cascades. Ordinary text scouts keep their isolated plan mode. Standalone `agy` sessions outside Crosstalk are not tracked. The coordinated patch executor still uses Codex and Claude.
 
 ### Prioritize the third CLI
 

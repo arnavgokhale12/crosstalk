@@ -1,10 +1,24 @@
 from __future__ import annotations
 
-import argparse, json, os, shutil, stat, subprocess, sys, tempfile
+import argparse, json, math, os, re, shutil, stat, subprocess, sys, tempfile, time
 from datetime import datetime, timezone
 from pathlib import Path
 
 MAX_BYTES = 32 * 1024
+HISTORY_FILE = "scout-history.json"
+HISTORY_ENV = "CROSSTALK_SCOUT_HISTORY"
+HISTORY_MAX = 8
+HISTORY_CHARS = 1500
+HISTORY_TTL = 6 * 3600
+HISTORY_SKEW = 300
+HISTORY_READ_CAP = 256 * 1024
+_ANSI = re.compile(
+    r"\x1b\[[0-?]*[ -/]*[@-~]"  # CSI
+    r"|\x1b\][^\x07\x1b]*(?:\x07|\x1b\\)?"  # OSC
+    r"|\x1b[PX^_][^\x1b]*(?:\x1b\\)?"  # DCS/SOS/PM/APC
+    r"|\x1b[ -/]*[0-~]?"  # other escapes
+    r"|\x9b[0-?]*[ -/]*[@-~]"  # 8-bit CSI
+)
 
 
 def _now() -> str:
@@ -86,6 +100,171 @@ def _read_state(path: Path) -> dict:
 
 def status() -> dict:
     return _read_state(_cache() / "scout.json")
+
+
+def _history_enabled() -> bool:
+    return os.environ.get(HISTORY_ENV, "").strip() != "0"
+
+
+def _clean_text(raw: object) -> str:
+    if not isinstance(raw, str):
+        return ""
+    text = _ANSI.sub("", raw[: HISTORY_CHARS * 8]).replace("\r\n", "\n").replace("\r", "\n")
+    text = "".join(c for c in text if c.isprintable() or c in ("\n", "\t")).strip()
+    return text[:HISTORY_CHARS].rstrip()
+
+
+REQUESTERS = ("codex", "claude", "you")
+DEFAULT_LABEL = "scout assignment"
+FAILED_TEXT = "scout failed"
+LABEL_MAX = 60
+_LABEL_OK = re.compile(r"[A-Za-z0-9][A-Za-z0-9 _.,:;!?()'#+-]*")
+_ID_OK = re.compile(r"[0-9a-z]{1,32}")
+_RANK = {"req": 0, "ok": 1, "fail": 1}
+
+
+def _safe_label(raw: object) -> str | None:
+    """Short display title without path separators or control characters, else None."""
+    if not isinstance(raw, str):
+        return None
+    label = " ".join(raw.split())
+    if not label or len(label) > LABEL_MAX or not _LABEL_OK.fullmatch(label):
+        return None
+    return label
+
+
+def _requester(explicit: str | None = None) -> str:
+    """Explicit override, then nested Claude, then Codex, then the user. Never uses --lead."""
+    if explicit in REQUESTERS:
+        return explicit
+    if os.environ.get("CLAUDECODE", "").strip() == "1":
+        return "claude"
+    if os.environ.get("CODEX_THREAD_ID", "").strip() or os.environ.get("CODEX_SESSION_ID", "").strip():
+        return "codex"
+    return "you"
+
+
+def _norm_item(item: object) -> dict | None:
+    if not isinstance(item, dict):
+        return None
+    at, jid, typ, who = item.get("at"), item.get("id"), item.get("type"), item.get("who")
+    if type(at) not in (int, float) or not math.isfinite(at):
+        return None
+    if not isinstance(jid, str) or not _ID_OK.fullmatch(jid) or typ not in _RANK or who not in REQUESTERS:
+        return None
+    if typ == "req":
+        text = _safe_label(item.get("text")) or DEFAULT_LABEL
+    elif typ == "ok":
+        text = _clean_text(item.get("text"))
+        if not text:
+            return None
+    else:
+        text = FAILED_TEXT  # never store or show error details
+    return {"at": float(at), "id": jid, "type": typ, "who": who, "text": text}
+
+
+def _load_history(path: Path, now: float) -> list[dict]:
+    """Best-effort read of recent scout events; any problem yields an empty list."""
+    try:
+        flags = os.O_RDONLY | getattr(os, "O_NOFOLLOW", 0) | getattr(os, "O_NONBLOCK", 0)
+        fd = os.open(path, flags)
+    except OSError:
+        return []
+    try:
+        with os.fdopen(fd, "rb") as f:
+            st = os.fstat(f.fileno())
+            if not stat.S_ISREG(st.st_mode) or st.st_size > HISTORY_READ_CAP:
+                return []
+            raw = f.read(HISTORY_READ_CAP + 1)
+        if len(raw) > HISTORY_READ_CAP:
+            return []
+        data = json.loads(raw.decode("utf-8"))
+    except (OSError, ValueError, RecursionError):
+        return []
+    if not isinstance(data, dict):
+        return []
+    found = []
+    legacy = data.get("answers")
+    if isinstance(legacy, list):  # v1 records: successful answers to the user only
+        for i, item in enumerate(legacy[-HISTORY_MAX * 4 :]):
+            if isinstance(item, dict):
+                found.append(_norm_item({"at": item.get("at"), "id": f"l{i}", "type": "ok",
+                                         "who": "you", "text": item.get("text")}))
+    events = data.get("events")
+    if isinstance(events, list):
+        found.extend(_norm_item(item) for item in events[-HISTORY_MAX * 8 :])
+    return _bound([e for e in found if e], now)
+
+
+def _bound(items: list[dict], now: float) -> list[dict]:
+    """Chronological, within TTL, one request and one outcome per job, last HISTORY_MAX jobs."""
+    out, seen = [], set()
+    for e in sorted(items, key=lambda e: e["at"]):
+        key = (e["id"], e["type"] == "req")
+        if key in seen or not now - HISTORY_TTL <= e["at"] <= now + HISTORY_SKEW:
+            continue
+        seen.add(key)
+        out.append(e)
+    keep = set(list(dict.fromkeys(e["id"] for e in out))[-HISTORY_MAX:])
+    return [e for e in out if e["id"] in keep]
+
+
+def _record(jid: str, typ: str, who: str, text: str = "") -> None:
+    """Append one scout event (request, answer or generic failure); never raises."""
+    try:
+        if not _history_enabled():
+            return
+
+        def write(state_path):
+            path = state_path.with_name(HISTORY_FILE)
+            now = time.time()
+            items = _load_history(path, now)
+            if typ == "req":
+                # A new job means any earlier unanswered request was interrupted.
+                ended = {e["id"] for e in items if e["type"] != "req"}
+                items += [dict(e, at=now, type="fail") for e in items
+                          if e["type"] == "req" and e["id"] not in ended]
+            new = _norm_item({"at": now, "id": jid, "type": typ, "who": who, "text": text})
+            if new is None and typ == "ok":  # nothing displayable survived cleaning
+                new = _norm_item({"at": now, "id": jid, "type": "fail", "who": who})
+            if new:
+                items.append(new)
+            stored = [
+                {k: e[k] for k in ("at", "id", "type", "who")} | ({} if e["type"] == "fail" else {"text": e["text"]})
+                for e in _bound(items, now)
+            ]
+            _atomic_write(path, {"v": 2, "events": stored})
+
+        _with_lock(write)
+    except Exception:
+        pass
+
+
+def _record_answer(answer: object, who: str = "you", jid: str | None = None) -> None:
+    """Record a successful Antigravity answer to its requester; never raises."""
+    _record(jid or _job_id(), "ok", who, answer)
+
+
+def _job_id() -> str:
+    return os.urandom(8).hex()
+
+
+def result_events(now: float | None = None) -> list[dict]:
+    """Chronological feed events: outbound scout requests and Antigravity outcomes."""
+    try:
+        if not _history_enabled():
+            return []
+        if now is None:
+            now = time.time()
+        if type(now) not in (int, float) or not math.isfinite(now):
+            return []
+        out = []
+        for e in _load_history(_cache() / HISTORY_FILE, float(now)):
+            frm, to = (e["who"], "agy") if e["type"] == "req" else ("agy", e["who"])
+            out.append({"at": e["at"], "frm": frm, "to": to, "kind": "say", "text": e["text"]})
+        return out
+    except Exception:
+        return []
 
 
 def _read_safe_file(rel: str) -> str:
@@ -175,7 +354,23 @@ def _run_agy(prompt, timeout):
     answer = data.get("response")
     if not isinstance(answer, str) or not answer.strip():
         raise RuntimeError("empty Antigravity response")
-    return "".join(c for c in answer.strip() if c.isprintable() or c in ("\n", "\t"))
+    return "".join(c for c in _ANSI.sub("", answer).strip() if c.isprintable() or c in ("\n", "\t"))
+
+
+def _workspace_cmd(agy, timeout):
+    return [agy, "--sandbox", "--mode", "auto", "--print-timeout", f"{timeout}s", "-p"]
+
+
+def _workspace(task, timeout):
+    """Explicit workspace jobs can use local tools. Never reroute them to another provider."""
+    agy = shutil.which("agy")
+    if not agy:
+        raise RuntimeError("agy not found on PATH")
+    proc = subprocess.run(_workspace_cmd(agy, timeout) + [task], text=True,
+                          capture_output=True, timeout=timeout + 10)
+    if proc.returncode or not proc.stdout.strip():
+        raise RuntimeError("Antigravity workspace job failed")
+    return _ANSI.sub("", proc.stdout).strip()
 
 
 def _claim(path, started, cascade=False):
@@ -196,12 +391,20 @@ def _main(argv: list[str] | None = None) -> int:
     ap.add_argument("--timeout", type=int, default=120)
     ap.add_argument("--cascade", action="store_true", help="allow the secondary, then a primary with spare capacity if Antigravity is missing or depleted")
     ap.add_argument("--lead", choices=("codex", "claude"), help="primary for --cascade (default codex)")
+    ap.add_argument("--requester", choices=REQUESTERS, help="who asked (default: auto-detect)")
+    ap.add_argument("--label", help="short display title for the history (default: generic)")
+    ap.add_argument("--workspace", action="store_true",
+                    help="allow sandboxed Antigravity tools in the current folder (auto mode)")
     ap.add_argument("--status", action="store_true")
     args = ap.parse_args(argv)
+    if args.workspace and (args.file_path or args.cascade or args.status):
+        ap.error("--workspace is a standalone Antigravity job")
     if args.lead and not args.cascade:
         ap.error("--lead requires --cascade")
+    if args.label is not None and _safe_label(args.label) is None:
+        ap.error(f"--label must be 1-{LABEL_MAX} letters, digits, spaces or basic punctuation")
     if args.status:
-        if args.task or args.file_path or args.dry_run or args.cascade:
+        if args.task or args.file_path or args.dry_run or args.cascade or args.requester or args.label:
             print("status cannot be combined with run options", file=sys.stderr)
             return 2
         print(json.dumps(status()))
@@ -222,7 +425,7 @@ def _main(argv: list[str] | None = None) -> int:
     if args.dry_run:
         print(
             json.dumps(
-                {"cmd": _agy_cmd("agy", args.timeout), "timeout": args.timeout, "file": args.file_path}
+                {"cmd": (_workspace_cmd if args.workspace else _agy_cmd)("agy", args.timeout), "timeout": args.timeout, "file": args.file_path}
             )
         )
         return 0
@@ -232,25 +435,43 @@ def _main(argv: list[str] | None = None) -> int:
         return 1
     ok = False
     provider = "routing"
+    who, jid, sent = _requester(args.requester), _job_id(), False
+    answer = None
+
+    def send_agy():
+        nonlocal sent
+        if not sent:
+            sent = True
+            _record(jid, "req", who, args.label or DEFAULT_LABEL)
 
     def selected(name):
         nonlocal provider
         provider = name
         _with_lock(lambda p: _atomic_write(p, dict(pid=os.getpid(), started=started,
                         finished=None, state="running", provider=name)))
+        if name == "agy":
+            send_agy()
 
     try:
         if args.cascade:
             from . import cascade
-            print(cascade.run(prompt, args.timeout, args.lead or "codex", selected))
+            answer = cascade.run(prompt, args.timeout, args.lead or "codex", selected)
         else:
-            print(_run_agy(prompt, args.timeout))
+            send_agy()
+            answer = _workspace(args.task, args.timeout) if args.workspace else _run_agy(prompt, args.timeout)
+        print(answer)
         ok = True
         return 0
     except (OSError, subprocess.SubprocessError, ValueError, RuntimeError) as e:
         print(f"scout failed: {e}", file=sys.stderr)
         return 1
     finally:
+        if sent:
+            # Only an answer Antigravity itself produced goes back; a fallback answer means agy failed.
+            if ok and (not args.cascade or provider == "agy"):
+                _record(jid, "ok", who, answer)
+            else:
+                _record(jid, "fail", who)
         _with_lock(
             lambda p: _atomic_write(
                 p,

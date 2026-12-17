@@ -156,12 +156,13 @@ class Layout(NoAgy):
                 self.assertTrue(scr[0].startswith(AGENTS.replace('○ Antigravity', '● Antigravity')), (cols, scr[0]))
                 self.assertIn('Codex', scr[0][len(AGENTS):])           # Codex 5h meter still on row 1
                 self.assertIn('Claude', scr[1])
-                self.assertIn('Codex', scr[2])
-                self.assertIn('Claude', scr[3])
-                self.assertTrue(scr[4].startswith('scout · running'), scr[4])
-                self.assertIn('Antigravity wk', scr[4])
-                self.assertIn('86% left', scr[4])
-                self.assertTrue(set(scr[5]) <= {'─'}, scr[5])
+                self.assertIn('Antigravity 5h unavailable', scr[2])
+                self.assertIn('Codex', scr[3])
+                self.assertIn('Claude', scr[4])
+                self.assertTrue(scr[5].startswith('scout · running'), scr[5])
+                self.assertIn('Antigravity wk', scr[5])
+                self.assertIn('86% left', scr[5])
+                self.assertTrue(set(scr[6]) <= {'─'}, scr[6])
                 for ln in scr:
                     self.assertLessEqual(len(ln), cols)
 
@@ -170,20 +171,20 @@ class Layout(NoAgy):
             for cols in (80, 100, 136):
                 scr = self.compose(cols)
                 self.assertTrue(scr[0].startswith(AGENTS), scr[0])
-                self.assertIn('Antigravity wk', scr[4])
-                self.assertNotIn('scout', scr[4])
-                self.assertNotIn('Antigravity', scr[3])            # existing rows keep their meters only
+                self.assertIn('Antigravity wk', scr[5])
+                self.assertNotIn('scout', scr[5])
+                self.assertNotIn('Antigravity', scr[4])            # existing rows keep their meters only
             cached.assert_called()
 
     def test_scout_status_states(self):
         for st in ('running', 'done', 'failed'):
             scr = self.compose(100, agy=None, state=st)
-            self.assertTrue(scr[4].startswith(f'scout · {st}'))
+            self.assertTrue(scr[5].startswith(f'scout · {st}'))
             self.assertEqual('●' if st == 'running' else '○', scr[0][len(AGENTS) - len('Antigravity') - 2])
 
     def test_stale_reading_is_labelled(self):
         scr = self.compose(136, agy={'pct': 13.69, 'seen_at': NOW - 3600, 'resets_at': NOW + 86400})
-        self.assertIn('stale', scr[4])
+        self.assertIn('stale', scr[5])
 
     def test_header_also_lists_antigravity(self):
         self.assertTrue(vis(tui.header(data(), 80, True, False, NOW)[0]).startswith(AGENTS))
@@ -195,7 +196,7 @@ class Layout(NoAgy):
                 scr = self.compose(100)
             finally:
                 agy_usage._poller._entry = None
-        self.assertIn('86% left', scr[4])
+        self.assertIn('86% left', scr[5])
 
     def test_tiny_panes_fit(self):
         for cols in (1, 30, 80, 100, 136):

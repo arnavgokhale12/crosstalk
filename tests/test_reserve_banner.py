@@ -132,10 +132,11 @@ class ComposeBanner(unittest.TestCase):
 
     def test_banner_below_rule(self):
         scr = self.compose(dict(snap(w(98.5), w(10)), agy_wk=w(30)))
-        self.assertIn('Antigravity', scr[4])                # fifth quota row: Antigravity weekly
-        self.assertIn('%', scr[4])
-        self.assertTrue(set(scr[5]) <= {'─'})
-        self.assertIn('Save remaining usage until', scr[6])
+        self.assertIn('Antigravity 5h unavailable', scr[2])  # under Claude 5h, never estimated
+        self.assertIn('Antigravity', scr[5])                # sixth quota row: Antigravity weekly
+        self.assertIn('%', scr[5])
+        self.assertTrue(set(scr[6]) <= {'─'})
+        self.assertIn('Save remaining usage until', scr[7])
 
     def test_no_banner_keeps_layout(self):
         scr = self.compose(snap(w(10), w(10)))
@@ -158,7 +159,7 @@ class ComposeBanner(unittest.TestCase):
     def test_scroll_still_works_with_banner(self):
         scr = self.compose(snap(w(96), w(10)), 100, 20, scroll=5)
         self.assertTrue(any('scrolled back' in l for l in scr[:5]))
-        self.assertTrue(any('checkpoint' in l for l in scr[:7]))
+        self.assertTrue(any('checkpoint' in l for l in scr[:8]))
 
 
 if __name__ == '__main__':

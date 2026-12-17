@@ -20,8 +20,11 @@ Two ways to work: manually by following these rules, or automatically with the o
 - At session start or after a reset, either CLI checks HANDOFF.md and `crosstalk status` before taking work. If another agent owns it, let that agent finish the current step. Transfer at a checkpoint only after the returning agent acknowledges ownership. If the handback fails, the active lead remains responsible.
 - A reset time alone never confirms capacity. Review interrupted writes and resolve blockers before retrying. Do not replay finished steps.
 
+## Acting secondary
+When the secondary has a confirmed usage limit, the primary assigns eligible work directly to Antigravity. Use `crosstalk scout --workspace --label "Offline verification" "task"` for approved sandboxed checks in a shareable project. This makes the timer and both handoffs visible. Keep file ownership and release decisions with the lead. Skip jobs outside the provider's allowed scope. Return work at a task boundary after the original secondary is available again.
+
 ## Antigravity scout
-- For a standalone first pass on public or synthetic text, use `crosstalk scout --cascade --lead codex "task" --file relative/path` when all three providers are authorized. Substitute `--lead claude` when Claude is primary. Omit both options for Antigravity-only work. Examples include summarizing a public issue, grouping sanitized test failures, and comparing options in a supplied brief. Use local commands for exact lookups and arithmetic.
+- Use a short public `--label` for each assignment. Set `--requester` to the actual caller when running through a wrapper that hides the CLI environment. For a standalone first pass on public or synthetic text, use `crosstalk scout --cascade --lead codex "task" --file relative/path` when all three providers are authorized. Substitute `--lead claude` when Claude is primary. Omit both options for Antigravity-only work. Examples include summarizing a public issue, grouping sanitized test failures, and comparing options in a supplied brief. Use local commands for exact lookups and arithmetic.
 - Send only material authorized for Antigravity. Keep private logs, credentials and customer details out. Check important claims against the source. The scout has no ownership of edits or release decisions.
 - If a scout job fails, report that result. Do not retry it on a paid lead or executor without the user's direction. This is a standalone role. Delegated agents must still obey the recursion rule.
 

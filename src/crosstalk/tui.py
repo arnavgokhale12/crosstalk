@@ -1,4 +1,4 @@
-"""The terminal viewer. Keys: w work steps · h only Codex<->Claude · j/k scroll · g latest · q quit."""
+"""The terminal viewer. Keys: w work steps · h only agent handoffs · j/k scroll · g latest · q quit."""
 import os
 import re
 import select
@@ -34,9 +34,18 @@ DIM, RESET, INV = f'{CSI}2m', f'{CSI}0m', f'{CSI}7m'
 
 def fetch():
     try:
-        return feed.timeline(hours=HOURS, limit=400)
+        data = feed.timeline(hours=HOURS, limit=400)
     except Exception:
         return None
+    # Keep scout answers local to this terminal view, outside the shared web feed.
+    try:
+        results = scout.result_events(time.time())
+        if results:
+            events = sorted(data['events'] + results, key=lambda e: e['at'])
+            return dict(data, events=events[-400:])
+    except (OSError, ValueError, KeyError, TypeError):
+        pass
+    return data
 
 
 def clean(t):
@@ -76,11 +85,16 @@ def fit(s, width):
     return ''.join(out)
 
 
+def is_handoff(e):
+    return (e['kind'] == 'say' and e['frm'] != e['to']
+            and {e['frm'], e['to']} <= {'codex', 'claude', 'agy'})
+
+
 def build_lines(d, width, show_work, only_hand):
     lines, last_day = [], ''
     ev = d['events']
     if only_hand:
-        ev = [e for e in ev if e['kind'] == 'say' and {e['frm'], e['to']} == {'codex', 'claude'}]
+        ev = [e for e in ev if is_handoff(e)]
     elif not show_work:
         ev = [e for e in ev if e['kind'] != 'work']
     i = 0
@@ -105,7 +119,7 @@ def build_lines(d, width, show_work, only_hand):
                 lines.append(f'  {fg(s["frm"])}▸{RESET}{DIM} {txt[:body_w - 2]}{RESET}')
             i = j + 1
             continue
-        hand = {e['frm'], e['to']} == {'codex', 'claude'}
+        hand = is_handoff(e)
         if e['kind'] == 'limit':
             head = f'{CSI}1;38;2;248;113;113m■ {NAME[e["frm"]]} hit its usage limit{RESET}'
         else:
@@ -172,10 +186,73 @@ def dur(since, now):
     return f'{s // 60}m {s % 60:02d}s' if s >= 60 else f'{s}s'
 
 
-def _row(who, indent, label, since, doing, now, width, spin):
+# ---------- footer sheen: a soft light that slides across running timers only ----------
+
+FRAME = 1 / 9            # seconds between sheen frames while something runs (~9 fps)
+SHEEN_PERIOD = 3.0       # one sweep, then rest until the period ends (no strobing)
+SHEEN_SWEEP = 1.8        # seconds the light takes to cross a row
+SHEEN_RADIUS = 3.0       # half-width of the light, in columns
+SHEEN_LIFT = 0.4         # at most 40% of the way to white: gentle, never a flash
+SHEEN_STEPS = 4          # brightness levels; fewer escapes and smooth steps
+
+
+def reduced_motion():
+    return os.environ.get('CROSSTALK_REDUCED_MOTION', '').strip() == '1'
+
+
+def sheen(who, text, now):
+    """`text` in the agent's bold color, with a soft highlight at a position set only by `now`.
+    The visible characters are unchanged; only color escapes are added."""
+    base = RGB.get(who, (200, 200, 200))
+    out, cur = [fg(who, True)], 0
+    t = now % SHEEN_PERIOD
+    pos = t / SHEEN_SWEEP * (len(text) + 2 * SHEEN_RADIUS) - SHEEN_RADIUS if t < SHEEN_SWEEP else None
+    for i, ch in enumerate(text):
+        lvl = 0
+        if pos is not None:
+            near = max(0.0, 1 - abs(i - pos) / SHEEN_RADIUS)
+            lvl = round(near * near * SHEEN_STEPS)
+        if lvl != cur:
+            k = SHEEN_LIFT * lvl / SHEEN_STEPS
+            r, g, b = (round(c + (255 - c) * k) for c in base)
+            out.append(f'{CSI}1;38;2;{r};{g};{b}m')
+            cur = lvl
+        out.append(ch)
+    return ''.join(out)
+
+
+class Live(str):
+    """A footer row for work still running. Renders like a plain row; `at(now)` redraws it with
+    the sheen at another moment, so frames between full repaints touch only these rows."""
+
+    def __new__(cls, who, head, tail, width, now, extra=''):
+        s = super().__new__(cls, cls.paint(who, head, tail, width, now, extra))
+        s.who, s.head, s.tail, s.width, s.extra = who, head, tail, width, extra
+        return s
+
+    @staticmethod
+    def paint(who, head, tail, width, now, extra=''):
+        return fit(f'{sheen(who, head, now)}{RESET}{DIM}{tail}{RESET}', width) + extra
+
+    def at(self, now):
+        return self.paint(self.who, self.head, self.tail, self.width, now, self.extra)
+
+
+def shimmer(lines, view_state, now):
+    """The cached screen with only its running footer rows redrawn for `now`."""
+    out = list(lines)
+    for i, row, cols in view_state.get('live', ()):
+        if i < len(out):
+            out[i] = fit(row.at(now), cols)
+    return out
+
+
+def _row(who, indent, label, since, doing, now, width, spin, live=True):
     head = f'{indent}{spin} {label} {dur(since, now)}'
     room = width - len(head) - 3
     tail = f' · {doing}' if doing and room >= 8 else ''
+    if live and not reduced_motion():
+        return Live(who, head, tail, width, now)
     return fit(f'{fg(who, True)}{head}{RESET}{DIM}{tail}{RESET}', width)
 
 
@@ -199,7 +276,7 @@ def scout_row(record, now, width, spin):
         spin = '✓' if state == 'done' else '×'
         label += ' ' + state + ' in'
     return _row('script' if provider == 'routing' else provider, '', label,
-                start, '', finish, width, spin)
+                start, '', finish, width, spin, live=state == 'running')
 
 
 def footer(d, width, rows=30, now=None, scout_record=None):
@@ -239,7 +316,10 @@ def footer(d, width, rows=30, now=None, scout_record=None):
         if cap > 1:
             lines.append(fit(f'{DIM}  +{hidden} more running{RESET}', width))
         else:
-            lines[0] = fit(lines[0], max(0, width - 8 - len(str(hidden)))) + f'{DIM} +{hidden} more{RESET}'
+            room, more = max(0, width - 8 - len(str(hidden))), f'{DIM} +{hidden} more{RESET}'
+            first = lines[0]
+            lines[0] = (Live(first.who, first.head, first.tail, room, now, more) if isinstance(first, Live)
+                        else fit(first, room) + more)
     else:
         lines = [l for _, l in out]
     return ([''] + lines) if rows - len(lines) > 8 else lines
@@ -262,7 +342,7 @@ def header(d, width, show_work, only_hand, now=None, agy_state=None):
     now = time.time() if now is None else now
     tok = d.get('codex_context_tokens')
     note = f'{DIM}Codex context {round(tok / 1000)}k tokens/step{RESET}' if tok else ''
-    mode = 'Codex↔Claude only' if only_hand else ('all + work' if show_work else 'messages')
+    mode = 'agent handoffs' if only_hand else ('all + work' if show_work else 'messages')
     title = agents_line(d, now, agy_state) + f'   {note}'
     keys = (f'{DIM}[w] work  [h] handoffs  [j/k] scroll  [g] latest  [q] quit · {mode} · '
             f'{datetime.fromtimestamp(now):%-I:%M:%S %p}{RESET}')
@@ -493,13 +573,32 @@ def _title_row(title, d, now, agy_state, snap, cols):
         return title
 
 
-def agy_row(agy_state, snap, now, cols):
-    """Fifth header row: scout status left, Antigravity weekly meter right. The quota is
+def agy_5h_row(left, snap, now, cols):
+    """Third header row, under Claude 5h: Antigravity reports no 5h window, so it says so
+    ('unavailable') unless the caller supplies a real snap['agy'] reading. Never estimated."""
+    try:
+        e = (snap or {}).get('agy')
+        opts = usage.variants(NAME['agy'], e if isinstance(e, dict) else None, RGB['agy'], False, now)
+        return usage.place(left, opts, cols - 1, keep=usage.vlen(left))
+    except Exception:
+        return left
+
+
+def promoted(snap, lead, now, quota):
+    peer = 'claude' if lead == 'codex' else 'codex'
+    return (any(left <= 0 for left, _, _ in _windows(snap, peer, now))
+            and bool(_usable(quota, now)) and quota['pct'] < 100)
+
+
+def agy_row(agy_state, snap, now, cols, lead=None):
+    """Sixth header row: scout status left, Antigravity weekly meter right. The quota is
     snap['agy_wk'] when the caller supplies it, else the in-memory background reading (never runs agy)."""
     left = f'{DIM}scout · {agy_state}{RESET}' if agy_state else ''
     try:
         snap = snap or {}
         e = snap['agy_wk'] if 'agy_wk' in snap else agy_usage.cached(now)
+        if promoted(snap, lead or lead_agent(now), now, e):
+            left = f'{fg("agy", True)}Antigravity · secondary{RESET}' + (f' · {agy_state}' if agy_state else '')
         opts = usage.variants(NAME['agy'], e, RGB['agy'], True, now)
         return usage.place(left, opts, cols - 1, keep=usage.vlen(left))
     except Exception:
@@ -524,7 +623,7 @@ def compose(d, cols, rows, view_state, body, now=None, snap=None, lead=None):
         record = view_state.get('scout_record', {})
         sstate = record.get('state') if record.get('provider','agy') == 'agy' else None
         head = header(d, cols, sw, oh, now, sstate)
-        head[2:2] = ['', '', '']  # weekly quota rows (Codex, Claude, Antigravity), above the rule
+        head[2:2] = ['', '', '', '']  # Antigravity 5h, then weekly Codex, Claude, Antigravity; above the rule
         lines, grew = body.get(d, cols, sw, oh)
         scroll = view_state['scroll']
         if scroll and grew > 0:
@@ -538,9 +637,11 @@ def compose(d, cols, rows, view_state, body, now=None, snap=None, lead=None):
             except Exception:
                 snap = {}
         title = head[0]
-        head[:4] = usage.overlay(head[:4], cols, RGB, snap)
+        quota = usage.overlay([head[0], head[1], head[3], head[4]], cols, RGB, snap)
+        head[0], head[1], head[3], head[4] = quota
         head[0] = _title_row(title, d, now, sstate, snap, cols)
-        head[4] = agy_row(sstate, snap, now, cols)
+        head[2] = agy_5h_row(head[2], snap, now, cols)
+        head[5] = agy_row(sstate, snap, now, cols, lead)
         warn = banner_line(snap, now, lead)
         if warn:
             head.append(warn)                        # just below the rule, above the messages
@@ -557,6 +658,7 @@ def compose(d, cols, rows, view_state, body, now=None, snap=None, lead=None):
         view = lines[max(0, end - room):end] if room else []
         screen = head + view + [''] * (room - len(view)) + foot
     screen = screen[:rows] + [''] * (rows - len(screen))
+    view_state['live'] = [(i, s, cols) for i, s in enumerate(screen) if isinstance(s, Live)]
     return [fit(s, cols) for s in screen]
 
 
@@ -632,7 +734,7 @@ def main():
     vs = dict(show_work=True, only_hand=False, scroll=0)
     agy_usage.start()             # single background daemon: quota query only, every 5 minutes
     body, scr = Body(), Screen(out)
-    d, last_fetch, last_tick, dirty = None, 0.0, -1, True
+    d, last_fetch, last_tick, dirty, frame = None, 0.0, -1, True, []
     try:
         while True:
             now = time.time()
@@ -644,9 +746,12 @@ def main():
             cols, rows = shutil.get_terminal_size((100, 30))
             tick = int(now * 2)       # header clock and spinner; Screen only rewrites rows that changed
             if dirty or tick != last_tick or (cols, rows) != scr.size:
-                scr.draw(compose(d, cols, rows, vs, body, now), (cols, rows))
+                frame = compose(d, cols, rows, vs, body, now)   # cached until the next tick
+                scr.draw(frame, (cols, rows))
                 dirty, last_tick = False, tick
-            r, _, _ = select.select([sys.stdin], [], [], 0.5)
+            elif vs.get('live'):
+                scr.draw(shimmer(frame, vs, now), (cols, rows))  # sheen only: no fetch, no compose
+            r, _, _ = select.select([sys.stdin], [], [], FRAME if vs.get('live') else 0.5)
             if r:
                 for action in keys(os.read(fd, 64).decode(errors='ignore')):
                     if action == 'quit':
