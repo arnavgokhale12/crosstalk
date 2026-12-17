@@ -7,6 +7,12 @@ Two ways to work: manually by following these rules, or automatically with the o
 - Lead plans, delegates and reviews. Executor implements and verifies.
 - First update on substantial work states: lead, owner of the current task, and checkpoint.
 
+## Continue approved work
+- Treat the current user request and explicit approvals as the scope. At every checkpoint and return, take the next ready task in that scope without waiting for a "keep going" message. Roadmap ideas alone are not authorization.
+- Keep independent work moving while a task waits for a required decision, registration or review. Ask once for the specific missing action. Record the blocked task and skip its dependents. Never infer permission to send, publish, pay or register.
+- Prefer Antigravity on eligible text tasks, then the secondary CLI, then spare primary capacity. Use parallel capacity when work is independent. Recheck at task boundaries. Do not create work just to spend quota.
+- Stop when all approved tasks are complete, blocked or unsafe, or capacity is unavailable. Leave a checkpoint and a next action. Use the coordinated wake option for approved resumable work with a known reset.
+
 ## Usage limits
 - Consider both agents' 5-hour and weekly windows, reset times and data freshness when available. Unknown stays unknown; don't guess.
 - At 5% remaining warn the user, checkpoint, and transfer only to an agent with known headroom. Protect the lead’s last 2%. The secondary may work until depleted.
@@ -15,7 +21,7 @@ Two ways to work: manually by following these rules, or automatically with the o
 - A reset time alone never confirms capacity. Review interrupted writes and resolve blockers before retrying. Do not replay finished steps.
 
 ## Antigravity scout
-- For a standalone first pass on public or synthetic text, prefer `crosstalk scout "task" --file relative/path` when agy is available. Examples include summarizing a public issue, grouping sanitized test failures, and comparing options in a supplied brief. Use local commands for exact lookups and arithmetic.
+- For a standalone first pass on public or synthetic text, use `crosstalk scout --cascade --lead codex "task" --file relative/path` when all three providers are authorized. Substitute `--lead claude` when Claude is primary. Omit both options for Antigravity-only work. Examples include summarizing a public issue, grouping sanitized test failures, and comparing options in a supplied brief. Use local commands for exact lookups and arithmetic.
 - Send only material authorized for Antigravity. Keep private logs, credentials and customer details out. Check important claims against the source. The scout has no ownership of edits or release decisions.
 - If a scout job fails, report that result. Do not retry it on a paid lead or executor without the user's direction. This is a standalone role. Delegated agents must still obey the recursion rule.
 

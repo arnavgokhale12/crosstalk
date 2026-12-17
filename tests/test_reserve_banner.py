@@ -131,9 +131,11 @@ class ComposeBanner(unittest.TestCase):
         return [vis(l) for l in tui.compose(data(), cols, rows, vs, tui.Body(), NOW, s, lead='codex')]
 
     def test_banner_below_rule(self):
-        scr = self.compose(snap(w(98.5), w(10)))
-        self.assertTrue(set(scr[4]) <= {'─'})
-        self.assertIn('Save remaining usage until', scr[5])
+        scr = self.compose(dict(snap(w(98.5), w(10)), agy_wk=w(30)))
+        self.assertIn('Antigravity', scr[4])                # fifth quota row: Antigravity weekly
+        self.assertIn('%', scr[4])
+        self.assertTrue(set(scr[5]) <= {'─'})
+        self.assertIn('Save remaining usage until', scr[6])
 
     def test_no_banner_keeps_layout(self):
         scr = self.compose(snap(w(10), w(10)))

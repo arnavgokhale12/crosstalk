@@ -41,3 +41,9 @@ All nine runs passed, with complete usage data. See [results](docs/pilot.md). Si
 
 ## Antigravity scout · December 16
 Installed the standalone scout locally and verified the terminal status after one reload. A live scout read docs/pilot.md and identified the correct fastest mode and time. The offline suite passed 319 tests with temporary directory and child process cleanup warnings. Both flagged processes had exited on inspection. No fallback or automatic routing for this role. Next review the failure and cleanup paths before broader field trials.
+
+## Primary reserve checkpoint
+Codex reached 4% at 18:04 Central. Claude owns the Antigravity header and usage reader. Codex added opt-in scout cascade, docs, continuation rules and regression cases. Verification continued in the same session after the reset.
+
+## Scout priority and continuity
+The installed terminal shows Antigravity in the agent list and its weekly quota on a fifth row. A live cascade read the public pilot through Antigravity. The secondary and primary paths passed offline tests. All 333 tests passed including independent progress while blocked. Reloaded the viewer once. The continuation rule covers approved work. New independent jobs outside a coordinated run still need dispatch. Standalone scout remains Antigravity-only unless --cascade is specified.

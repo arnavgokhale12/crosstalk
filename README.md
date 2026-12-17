@@ -90,9 +90,23 @@ crosstalk scout "Group these non-sensitive errors by likely cause" --file sample
 crosstalk scout --status
 ```
 
-Supply a task and optionally one UTF-8 file of at most 32 KiB under the current directory. Hidden paths, symlinks and parent traversal are rejected. The default timeout is 120 seconds. Choose 1–600 seconds with `--timeout`. The terminal shows the most recent Crosstalk scout status on this machine. A single scout can run at a time. External interactive Antigravity conversations and quota bars are outside this integration.
+Supply a task and optionally one UTF-8 file of at most 32 KiB under the current directory. Hidden paths, symlinks and parent traversal are rejected. The default timeout is 120 seconds. Choose 1–600 seconds with `--timeout`. The terminal shows the most recent Crosstalk scout status on this machine. A single scout can run at a time. The dot reflects scout jobs launched by Crosstalk. Separate interactive Antigravity chats do not change it.
 
-Crosstalk sends the task and optional text to Antigravity over stdin. It runs `agy` in plan mode with `--sandbox` inside a temporary directory and instructs it to avoid tools. These precautions cannot guarantee isolation. Use only data you can share with that provider. Antigravity may keep its own history. The local Crosstalk status file contains the process ID, times and state only. The viewer reads it at most once per second. It never launches a model.
+Crosstalk sends the task and optional text to Antigravity over stdin. It runs `agy` in plan mode with `--sandbox` inside a temporary directory and instructs it to avoid tools. These precautions cannot guarantee isolation. Use only data you can share with that provider. Antigravity may keep its own history. The local Crosstalk status file contains the process ID, times and state only. The viewer reads it at most once per second. The interactive header also checks the Gemini weekly allowance with `agy usage --json` every five minutes. The viewer never launches a model.
+
+### Prioritize the third CLI
+
+Use `crosstalk scout --cascade --lead codex "Summarize this" --file example.txt` only for inputs you can share with all three providers. Set `--lead claude` to reverse the primary and secondary. The default primary for this command is Codex.
+
+1. Try Antigravity first. Skip it if missing or if its weekly quota reports zero with a future reset. Unknown usage still gives it the first attempt.
+2. When skipped, try the secondary while it has capacity. An unconfirmed failure stops the request.
+3. Use the primary only when both recent readings show at least 25% left. A new invocation checks availability again. A failed scout request is never replayed in the same invocation.
+
+The cascade handles supplied text only. It does not change routing for edits, share a terminal session, or wait to exhaust a quota before starting independent work.
+
+### Continue without another prompt
+
+A coordinated run dispatches ready steps until it finishes or needs help. When a step reports a blocker, independent steps can continue. Dependent work waits for an answer. Check `crosstalk status` and use `crosstalk resume --answer "…"` to resolve the blocker. Use `--wake` for an eligible capacity pause. The viewer cannot turn a roadmap into authorized work or restart an idle chat.
 
 ## Working with both agents
 

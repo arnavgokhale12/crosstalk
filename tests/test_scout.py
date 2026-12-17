@@ -96,3 +96,40 @@ class ScoutTest(unittest.TestCase):
         self.run.assert_not_called()
         with patch.object(scout, "_alive", return_value=False):
             self.assertEqual(scout.status()["state"], "failed")
+
+
+class CascadeTest(unittest.TestCase):
+    def test_priority_and_recovery(self):
+        from crosstalk import cascade
+        import time
+        now = time.time()
+        def window(left):
+            return dict(pct=100-left, seen_at=now, resets_at=now+600)
+        readings = dict(codex=window(80), codex_wk=window(78), claude=window(1), claude_wk=window(50))
+        with patch.dict(os.environ, {'CROSSTALK_RUN_DEPTH':''}), \
+             patch('crosstalk.agy_usage.read_quota',return_value=window(40)) as quota, \
+             patch('shutil.which',return_value='/fake/agy'), \
+             patch.object(cascade.coord,'binary',return_value='/fake/cli'), \
+             patch.object(cascade.usage,'snapshot',return_value=readings), \
+             patch.object(cascade.scout,'_run_agy',return_value='agy') as scout_call, \
+             patch.object(cascade,'_run_text',side_effect=lambda a,*args:a), \
+             contextlib.redirect_stderr(io.StringIO()):
+            def job(lead='codex'):
+                return cascade.run('test',30,lead)
+            self.assertEqual(job(),'agy')
+            quota.return_value=window(0)
+            self.assertEqual(job(),'claude')
+            self.assertEqual(job('claude'),'codex')
+            readings['claude']=window(0)
+            self.assertEqual(job(),'codex')
+            readings['codex_wk']=window(2)
+            with self.assertRaises(RuntimeError):
+                job()
+            del readings['codex_wk']
+            with self.assertRaises(RuntimeError):
+                job()
+            quota.return_value=window(70)
+            self.assertEqual(job(),'agy')
+            scout_call.side_effect=RuntimeError('denied')
+            with self.assertRaisesRegex(RuntimeError,'denied'):
+                job()

@@ -147,12 +147,13 @@ class ComposeTests(unittest.TestCase):
 
     def test_quota_rows_and_timers_together(self):
         w = {'pct': 40.0, 'resets_at': NOW + 3600}
-        snap = {'codex': w, 'claude': w, 'codex_wk': w, 'claude_wk': w}
+        snap = {'codex': w, 'claude': w, 'codex_wk': w, 'claude_wk': w, 'agy_wk': w}
         st = busy_status()
         st['codex']['last'] = st['claude']['last'] = NOW - 200
         scr = [vis(l) for l in tui.compose(dict(data(st), now=NOW - 1), 160, 30, self.vs, tui.Body(), NOW, snap)]
-        self.assertEqual(sum('%' in l for l in scr[:4]), 4)
-        self.assertTrue(set(scr[4]) <= {'─'})
+        self.assertEqual(sum('%' in l for l in scr[:5]), 5)
+        self.assertIn('Antigravity', scr[4])                # fifth quota row: Antigravity weekly
+        self.assertTrue(set(scr[5]) <= {'─'})
         self.assertIn('Codex turn 3m 34s', scr[-4])
         self.assertIn('Claude turn time unknown', scr[-1])
 

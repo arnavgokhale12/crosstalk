@@ -12,10 +12,11 @@ import unicodedata
 from datetime import datetime
 from pathlib import Path
 
-from . import feed, usage, scout
+from . import feed, usage, scout, agy_usage
 
-RGB = {'you': (150, 165, 175), 'codex': (96, 165, 250), 'claude': (232, 128, 88), 'script': (180, 150, 220)}
-NAME = {'you': 'You', 'codex': 'Codex', 'claude': 'Claude', 'script': 'Script', None: ''}
+RGB = {'you': (150, 165, 175), 'codex': (96, 165, 250), 'claude': (232, 128, 88), 'script': (180, 150, 220),
+       'agy': (52, 211, 153)}
+NAME = {'you': 'You', 'codex': 'Codex', 'claude': 'Claude', 'script': 'Script', 'agy': 'Antigravity', None: ''}
 HOURS = 12
 CSI = '\x1b['
 IDLE_AFTER = 90          # seconds without a new event before an agent counts as idle (matches feed)
@@ -218,18 +219,25 @@ def footer(d, width, rows=30, now=None):
     return ([''] + lines) if rows - len(lines) > 8 else lines
 
 
-def header(d, width, show_work, only_hand, now=None):
-    now = time.time() if now is None else now
+def agents_line(d, now, agy_state=None):
+    """'crosstalk  ● You  ● Codex  ● Claude  ○ Antigravity': all four, even when idle or absent."""
     parts = []
     for who in ('you', 'codex', 'claude'):
         s = d['status'].get(who, {})
         active = busy(s, now, d.get('now')) if who != 'you' else s.get('active')
         dot = f'{CSI}38;2;74;222;128m●' if active else (f'{CSI}38;2;248;113;113m●' if s.get('limited') else f'{DIM}○')
         parts.append(f'{dot}{RESET} {fg(who, True)}{NAME[who]}{RESET}')
+    dot = f'{CSI}38;2;74;222;128m●' if agy_state == 'running' else f'{DIM}○'
+    parts.append(f'{dot}{RESET} {fg("agy", True)}{NAME["agy"]}{RESET}')
+    return f'{CSI}1mcrosstalk{RESET}  ' + '  '.join(parts)
+
+
+def header(d, width, show_work, only_hand, now=None, agy_state=None):
+    now = time.time() if now is None else now
     tok = d.get('codex_context_tokens')
     note = f'{DIM}Codex context {round(tok / 1000)}k tokens/step{RESET}' if tok else ''
     mode = 'Codex↔Claude only' if only_hand else ('all + work' if show_work else 'messages')
-    title = f'{CSI}1mcrosstalk{RESET}  ' + '  '.join(parts) + f'   {note}'
+    title = agents_line(d, now, agy_state) + f'   {note}'
     keys = (f'{DIM}[w] work  [h] handoffs  [j/k] scroll  [g] latest  [q] quit · {mode} · '
             f'{datetime.fromtimestamp(now):%-I:%M:%S %p}{RESET}')
     return [title, keys, DIM + '─' * width + RESET]
@@ -449,6 +457,29 @@ def return_line(view_state, snap, now, cols):
         return None
 
 
+def _title_row(title, d, now, agy_state, snap, cols):
+    """Title with the Codex 5h meter. Agent names are never cut for it; only the note may be."""
+    try:
+        keep = usage.vlen(agents_line(d, now, agy_state))
+        return usage.place(title, usage.variants('Codex', (snap or {}).get('codex'), RGB['codex']),
+                           cols - 1, keep=keep)
+    except Exception:
+        return title
+
+
+def agy_row(agy_state, snap, now, cols):
+    """Fifth header row: scout status left, Antigravity weekly meter right. The quota is
+    snap['agy_wk'] when the caller supplies it, else the in-memory background reading (never runs agy)."""
+    left = f'{DIM}scout · {agy_state}{RESET}' if agy_state else ''
+    try:
+        snap = snap or {}
+        e = snap['agy_wk'] if 'agy_wk' in snap else agy_usage.cached(now)
+        opts = usage.variants(NAME['agy'], e, RGB['agy'], True, now)
+        return usage.place(left, opts, cols - 1, keep=usage.vlen(left))
+    except Exception:
+        return left
+
+
 def compose(d, cols, rows, view_state, body, now=None, snap=None, lead=None):
     """The full screen as exactly `rows` lines, each at most `cols` wide. Updates view_state['scroll']."""
     now = time.time() if now is None else now
@@ -457,14 +488,16 @@ def compose(d, cols, rows, view_state, body, now=None, snap=None, lead=None):
         screen = ['crosstalk', '', 'Could not read the session logs yet. Retrying…']
     else:
         sw, oh = view_state['show_work'], view_state['only_hand']
-        head = header(d, cols, sw, oh, now)
-        head[2:2] = ['', '']      # rows for the weekly quota bars, above the rule
         # Local, prompt-free scout state. Read at most once per second per viewer.
         if now >= view_state.get('scout_next', 0):
             view_state['scout_next'] = now + 1
-            view_state['scout_state'] = scout.status().get('state')
-        if view_state.get('scout_state'):
-            head[3] = f"{DIM}Antigravity · scout · {view_state['scout_state']}{RESET}"
+            try:
+                view_state['scout_state'] = scout.status().get('state')
+            except Exception:
+                view_state['scout_state'] = None
+        sstate = view_state.get('scout_state')
+        head = header(d, cols, sw, oh, now, sstate)
+        head[2:2] = ['', '', '']  # weekly quota rows (Codex, Claude, Antigravity), above the rule
         lines, grew = body.get(d, cols, sw, oh)
         scroll = view_state['scroll']
         if scroll and grew > 0:
@@ -477,7 +510,10 @@ def compose(d, cols, rows, view_state, body, now=None, snap=None, lead=None):
                 snap = usage.snapshot()
             except Exception:
                 snap = {}
+        title = head[0]
         head[:4] = usage.overlay(head[:4], cols, RGB, snap)
+        head[0] = _title_row(title, d, now, sstate, snap, cols)
+        head[4] = agy_row(sstate, snap, now, cols)
         warn = banner_line(snap, now, lead)
         if warn:
             head.append(warn)                        # just below the rule, above the messages
@@ -567,6 +603,7 @@ def main():
     out.write(f'{CSI}?1049h{CSI}?25l{CSI}?7l')     # alt screen, hide cursor, no autowrap
     out.flush()
     vs = dict(show_work=True, only_hand=False, scroll=0)
+    agy_usage.start()             # single background daemon: quota query only, every 5 minutes
     body, scr = Body(), Screen(out)
     d, last_fetch, last_tick, dirty = None, 0.0, -1, True
     try:
