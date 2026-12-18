@@ -7,7 +7,7 @@ header{position:sticky;top:0;z-index:3;background:#15232b;color:#fff;padding:10p
 header h1{font-size:17px;margin:0 auto 0 0}
 .who{display:flex;align-items:center;gap:7px;background:#ffffff14;border-radius:99px;padding:5px 12px;font-size:13.5px;font-weight:600}
 .dot{width:9px;height:9px;border-radius:50%;background:#7c8a91}.active .dot{background:#4ade80;box-shadow:0 0 0 4px #4ade8033;animation:p 1.4s infinite}
-.limited .dot{background:#f87171}@keyframes p{50%{box-shadow:0 0 0 7px #4ade8000}}
+.limited .dot{background:#f87171}#codex-ctx.heavy{color:#fbbf24}#codex-ctx.rotate{color:#f87171;font-weight:600}@keyframes p{50%{box-shadow:0 0 0 7px #4ade8000}}
 .controls{display:flex;gap:14px;padding:10px 3vw;font-size:13.5px;color:#4d5b62;flex-wrap:wrap;align-items:center;border-bottom:1px solid var(--line);background:#faf9f5}
 .controls label{display:flex;gap:6px;align-items:center;cursor:pointer}
 main{max-width:1000px;margin:0 auto;padding:14px 3vw 120px}
@@ -63,7 +63,7 @@ table.wt{width:100%;border-collapse:collapse;font-size:13px}.wt th,.wt td{text-a
 </style>
 <header><h1>crosstalk</h1>
 <span class=who id=w-you><span class=dot></span><span style="color:#cbd5da">You</span></span>
-<span class=who id=w-codex><span class=dot></span>Codex <small id=codex-note></small></span>
+<span class=who id=w-codex><span class=dot></span>Codex <small id=codex-note></small> <small id=codex-ctx></small></span>
 <span class=who id=w-claude><span class=dot></span>Claude <small id=claude-note></small></span>
 <nav style="display:flex;gap:8px"><a class=navbtn id=nav-log href="#log" aria-current=page>Log</a><a class=navbtn id=nav-windows href="#windows" title="Quota windows, goals, sessions and handoffs (shortcut: W)">Windows</a></nav></header>
 <div class=controls>
@@ -114,6 +114,10 @@ function render(d){
  feedEl.innerHTML=html||'<p class=empty>Nothing in this time window yet.</p>';
  feedEl.querySelectorAll('.bubble.long').forEach(b=>b.onclick=()=>b.classList.toggle('long'));
  if(follow)scrollTo(0,document.body.scrollHeight);}
+// Codex last-input context size: >=135k heavy, >=170k suggest checkpoint and rotate (mirrors tui.py)
+const CONTEXT_HEAVY=135000,CONTEXT_ROTATE=170000;
+function ctxBadge(tok){if(typeof tok!=='number'||!(tok>=CONTEXT_HEAVY))return {level:null,label:''};
+ return tok>=CONTEXT_ROTATE?{level:'rotate',label:'very large context: checkpoint and rotate'}:{level:'heavy',label:'large context'};}
 function status(d){for(const w of ['codex','claude']){const s=d.status[w],el=document.getElementById('w-'+w);
   el.classList.toggle('active',s.active);el.classList.toggle('limited',s.limited&&!s.active);
   el.title=s.last?'last activity '+tm(s.last):'no activity';}
@@ -121,6 +125,8 @@ function status(d){for(const w of ['codex','claude']){const s=d.status[w],el=doc
  const dur=s=>{const x=Math.round(d.now-s);return x>=60?`${Math.floor(x/60)}m ${String(x%60).padStart(2,'0')}s`:`${x}s`;};
  const tok=d.codex_context_tokens,cs=d.status.codex,ls=d.status.claude;
  document.getElementById('codex-note').textContent=cs.since?`· working ${dur(cs.since)}`:cs.limited?'· out of tokens':tok?`· context ${Math.round(tok/1000)}k tokens/step`:'';
+ const cb=ctxBadge(tok),ce=document.getElementById('codex-ctx');ce.textContent=cb.label?'▲ '+cb.label:'';ce.className=cb.level||'';
+ ce.title=cb.level?`Codex last input ${Math.round(tok/1000)}k tokens`:'';
  document.getElementById('claude-note').textContent=ls.since?`· working ${dur(ls.since)}`:'';
  document.getElementById('w-codex').title=cs.doing||'';document.getElementById('w-claude').title=ls.doing||'';
  document.getElementById('updated').textContent='Updated '+new Date().toLocaleTimeString([], {hour:'numeric',minute:'2-digit',second:'2-digit'});}

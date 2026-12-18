@@ -17,13 +17,19 @@ off); --wake-at HH:MM schedules the goal without starting any agent now (see doc
 
 Completion (see docs/verification.md): a write step completes only with `VERIFIED: pass ...` from its
 executor (lead, delegated or rework) and, with --check "argv", only after that user-selected command
-exits 0 in the project. Fail, unclear, missing, timeout or a missing command pause the run and keep the
-changes; resume re-runs only the check.
+exits 0 in the project. Fail, missing, timeout or a missing command pause the run and keep the
+changes; resume re-runs only the check. A clean `VERIFIED: unclear` reply (e.g. the agent's own test or git
+commands were denied) with a configured --check runs that check once on the current files instead of
+pausing: pass completes the step (the write is never replayed), anything else pauses as above.
 
 Agents are the real local CLIs, started with argv + stdin and normal permissions:
   claude -p --permission-mode plan|acceptEdits --output-format text      (prompt on stdin)
   codex exec --sandbox read-only|workspace-write -C <project> ... -       (prompt on stdin)
-No bypass flags, no trust/config changes, no network setup, no credential access.
+No bypass flags by default, no trust/config changes, no network setup, no credential access.
+Explicit opt-in, per invocation: CROSSTALK_CLAUDE_SKIP_PERMISSIONS=1 in the environment of this crosstalk
+command makes only Claude *executor* jobs (write steps) of this project's run use
+`claude -p --dangerously-skip-permissions` (instead of --permission-mode). Planner, research, review and
+transfer calls never get it; it is never saved in the checkpoint and is ignored inside a nested run.
 
 State is a small private checkpoint outside the repo (atomic writes, 0600):
   $CROSSTALK_STATE_DIR, else ${XDG_STATE_HOME:-~/.local/state}/crosstalk, then runs/<project-id>/
@@ -210,8 +216,21 @@ def provider_limit(code, out, err):
 VERIFY_HEAD_RE = re.compile(r'\s*(pass(?:ed)?|ok|fail(?:ed|ure|s)?|unclear|unknown|not run|skipped|partial)\b\W*(.*)$',
                             re.I | re.S)
 VERIFY_NEG_RE = re.compile(r"\b(?:fail\w*|errors?|not (?:run|pass\w*|verified|tested)|did ?n[o'’]t|could ?n[o'’]t|"
-                           r"unable|skipp\w*|unclear|unknown|partial\w*|broken|todo)\b", re.I)
+                           r"unable|skipp\w*|unclear|unknown|partial\w*|broken|todo|denied|not (?:permitted|allowed)|"
+                           r"permission (?:denied|required))\b", re.I)
 VERIFY_ZERO_RE = re.compile(r'\b(?:0|no|zero) (?:fail\w*|errors?)\b', re.I)
+
+
+def checkable_unclear(value):
+    """Independent validation may cover missing evidence, never a reported partial edit or failure."""
+    m = VERIFY_HEAD_RE.match((value or '').strip())
+    if not m:
+        return False
+    denied = re.search(r"\b(denied|not permitted|not allowed)\b", m.group(2), re.I)
+    if not denied and m.group(1).lower() not in ('unclear', 'unknown', 'not run', 'skipped'):
+        return False
+    return not re.search(r"\b(fail\w*|partial\w*|incomplete|interrupted|broken|errors?|unfinished)\b",
+                         VERIFY_ZERO_RE.sub('', m.group(2)), re.I)
 
 
 def verify_outcome(value):
@@ -229,6 +248,27 @@ def verify_outcome(value):
     if head in ('pass', 'passed', 'ok'):
         return 'unclear' if VERIFY_NEG_RE.search(VERIFY_ZERO_RE.sub('', m.group(2))) else 'pass'
     return 'unclear'
+
+
+SKIP_PERMISSIONS_ENV = 'CROSSTALK_CLAUDE_SKIP_PERMISSIONS'
+
+
+def claude_skip_permissions(env=None, project=None):
+    """The explicit per-invocation opt-in: exactly "1", and never inside a run started by crosstalk."""
+    env = os.environ if env is None else env
+    if env.get(DEPTH_ENV):
+        return False
+    if SKIP_PERMISSIONS_ENV in env or project is None:
+        return env.get(SKIP_PERMISSIONS_ENV) == '1'
+    from .permissions import skip_claude_permissions
+    return skip_claude_permissions(project)
+
+
+def child_env():
+    """Environment for agents and the user's check: nested-run marker set, the opt-in never passed on."""
+    env = dict(os.environ, **{DEPTH_ENV: '1'})
+    env.pop(SKIP_PERMISSIONS_ENV, None)
+    return env
 
 
 def parse_check(cmd, timeout=None):
@@ -268,7 +308,7 @@ def run_check(chk, project, on_start=None):
     finite timeout (its whole process group is killed). -> dict(status=pass|fail|timeout|missing|error,
     exit, secs)."""
     t0 = time.time()
-    env = dict(os.environ, **{DEPTH_ENV: '1'})
+    env = child_env()
     try:
         p = subprocess.Popen(chk['argv'], cwd=str(project), stdin=subprocess.DEVNULL, stdout=subprocess.DEVNULL,
                              stderr=subprocess.DEVNULL, env=env, shell=False, start_new_session=True)
@@ -766,11 +806,13 @@ def return_text(ret, lead, now=None):
 
 # ---------- agent adapters ----------
 
-def build_argv(agent, path, role, project, outfile=None, structured=False):
+def build_argv(agent, path, role, project, outfile=None, structured=False, skip_permissions=False):
+    """skip_permissions applies only to a Claude executor; it replaces --permission-mode (never both)."""
     write = role == 'executor'
     if agent == 'claude':
-        return [path, '-p', '--permission-mode', 'acceptEdits' if write else 'plan',
-                '--output-format', 'json' if structured else 'text']
+        mode = (['--dangerously-skip-permissions'] if skip_permissions and write
+                else ['--permission-mode', 'acceptEdits' if write else 'plan'])
+        return [path, '-p'] + mode + ['--output-format', 'json' if structured else 'text']
     argv = [path, 'exec', '--sandbox', 'workspace-write' if write else 'read-only',
             '-C', str(project), '--color', 'never'] + (['--json'] if structured else [])
     return argv + (['-o', outfile] if outfile else []) + ['-']
@@ -902,7 +944,7 @@ def prompt(role, st, step=None, extra=''):
     return '\n'.join(lines) + '\n'
 
 
-def call(agent, path, role, text, project, rdir, timeout=None, structured=False):
+def call(agent, path, role, text, project, rdir, timeout=None, structured=False, skip_permissions=False):
     """Run one agent turn. -> dict(ok, code, out, quota, timeout, session, structured).
     structured: provider JSON output; `session` is {'id': ...} only for a validated id, `structured` names
     any problem with the events ('' when clean). Malformed Claude JSON fails the call (no reply)."""
@@ -910,8 +952,9 @@ def call(agent, path, role, text, project, rdir, timeout=None, structured=False)
     if agent == 'codex':
         fd, outfile = tempfile.mkstemp(prefix='.codex-last.', suffix='.txt', dir=str(rdir))
         os.close(fd)
-    env = dict(os.environ, **{DEPTH_ENV: '1'})
-    argv = build_argv(agent, path, role, project, outfile, structured)
+    env = child_env()
+    argv = build_argv(agent, path, role, project, outfile, structured,
+                      skip_permissions=skip_permissions and agent == 'claude' and role == 'executor')
     try:
         p = subprocess.run(argv, input=text, capture_output=True, text=True, cwd=str(project),
                            env=env, timeout=TIMEOUT if timeout is None else timeout)
@@ -1483,7 +1526,7 @@ class Coordinator:
                  f'{" ".join(build_argv(lead, H[lead]["path"], "planner", self.project, structured=so))}')
         for size in ('small', 'substantial'):
             ex, r, _ = choose_executor(size, lead, H, direct)
-            argv = ' '.join(build_argv(ex, H[ex]['path'], 'executor', self.project, structured=so)) if ex else '-'
+            argv = ' '.join(build_argv(ex, H[ex]['path'], 'executor', self.project, structured=so, skip_permissions=claude_skip_permissions(project=self.project))) if ex else '-'
             self.out(f'• {size} steps -> {ex or "none"}: {r}; {argv}')
         self.out('• independent steps run in parallel (one call per CLI, one writer at a time)' if parallel
                  else '• serial: one agent call at a time')
@@ -1755,11 +1798,18 @@ class Coordinator:
         text = prompt(role, st, s, extra)
         path = H[agent]['path']
         structured = bool(st.get('structured'))
+        # trusted Claude write jobs only, and only with this invocation's explicit opt-in
+        skip = (agent == 'claude' and role == 'executor' and s.get('kind', 'write') == 'write'
+                and claude_skip_permissions(project=self.project))
+        if skip:
+            self.decide(st, f'{label}: claude runs with --dangerously-skip-permissions '
+                            '(trusted project or explicit invocation)')
         self.refresh(st)
 
         def work():
             try:
-                r = call(agent, path, role, text, self.project, self.rdir, structured=structured)
+                r = call(agent, path, role, text, self.project, self.rdir, structured=structured,
+                         skip_permissions=skip)
             except BaseException as e:      # never lose a result: the coordinator waits for it
                 r = dict(ok=False, code=-1, out='', err=clip(str(e), 300), quota=False, timeout=False)
             self.results.put((job, r))
@@ -1807,6 +1857,7 @@ class Coordinator:
         v = dict(s.get('verification') or {}, check=ev)
         v['level'] = 'independent' if r['status'] == 'pass' else 'agent-reported'
         s['verification'] = v
+        s.pop('auto_check', None)              # one automatic check per agent reply, never a loop
         if r['status'] == 'pass':
             self.complete_write(st, s, s['owner'])
             return self.decide(st, f'{label}: your check passed ({ev["secs"]:g}s); ' + verification_text(v))
@@ -1861,7 +1912,13 @@ class Coordinator:
                 outcome = verify_outcome(verified)
                 s.update(summary=clip(summary), verified=clip(verified, 200), force=None,
                          verification=dict(reported=outcome, level='agent-reported', check=None))
-                if outcome != 'pass':
+                if outcome == 'unclear' and st.get('check') and checkable_unclear(verified):
+                    # the agent could not confirm (e.g. its validation commands were denied): the user's
+                    # check decides, once, on the current files; the write itself is never replayed
+                    s.update(state='check', retry=retry_state, resume_note=False, auto_check='unclear')
+                    self.decide(st, f'{label}: {agent} reported VERIFIED unclear ({clip(verified, 80)}); '
+                                    'running your check once on the current files (write not repeated)')
+                elif outcome != 'pass':
                     s.update(state='unverified' if changed else retry_state, retry=retry_state)
                     said = f'VERIFIED: {clip(verified, 80)}' if verified else 'no VERIFIED line'
                     self.stop(f'{label}: verification {outcome} ({agent} reported {said}); not marked complete'

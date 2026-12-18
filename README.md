@@ -80,6 +80,13 @@ python -m crosstalk.usage statusline
 
 The hook caches quota metadata locally. Headless jobs can consume usage without refreshing it. Set `CROSSTALK_LEAD=claude` in the viewer environment if Claude usually leads your manual sessions.
 
+The opt-in Mac helper `scripts/refresh_claude.py --cwd <trusted project> [--force]` refreshes a missing or stale five-hour reading. It opens a new, disposable Claude session with no tools or MCP servers and sends no prompt. It types `/usage`, presses Enter once, then Escape and exits. It does not wait for output to go quiet, because the intro animation can run indefinitely. Instead, it keeps an in-memory model of the visible terminal. The idle prompt must stay on screen for 2 seconds while other rows may keep animating. A prompt that is erased, overwritten, scrolled away or cleared stops counting at once, and one not redrawn within 1 second restarts the wait. The input row must then show exactly `/usage`, drawn after typing, before Enter, and the usage screen must settle briefly before Escape. Any trust, permission, login or onboarding text stops the helper before the next key, including right before Enter and Escape. An unrecognized screen times out without input. The helper never accepts trust, so `--cwd` must already be trusted. It reports success only if the cache was written after launch. A cooldown and a lock limit it to one attempt every 15 minutes. Terminal text is never saved. Nothing runs it automatically.
+
+- Prerequisites: macOS, a logged-in `claude` on `PATH` (or pass `--claude <absolute path>`), the status line hook above, and a `--cwd` folder you already trusted in an interactive Claude session.
+- Without `--force` it skips (exit 0) when the five-hour reading is fresh or there was no recent Claude activity. It also skips during the cooldown or while another refresh holds the lock, even with `--force`. Output is one line: `ok: five-hour refreshed`, `skip: <reason>` or `fail: <reason>`.
+- Failures exit 1 and send no further keys: `startup-timeout`, `no-command-echo`, `no-usage-screen`, `blocked-screen`, `exited-early`, `cache-not-refreshed` or a missing executable. Bad `--cwd` exits 2. State and the lock live next to the usage cache (`refresh-claude.json`, `refresh-claude.lock`) and record only times, the result and its own session IDs.
+- Success means the five-hour cache entry is valid and was written after launch. Check that before relying on it. A manual `--force` run in a trusted project printed `ok: five-hour refreshed` on December 17 and left no child process.
+
 ## How it works
 
 Both tools already keep local logs. `crosstalk` only reads them:
@@ -206,6 +213,8 @@ Other useful goals include summarizing project notes, checking a local price his
 - **Other errors, `BLOCKED:` after file changes, unusable plans, unclear verdicts and missing ACKs**: the run pauses with a reason and a next step.
 
 The coordinator supplies prompts over standard input in the project directory. Codex uses its workspace sandbox. Claude uses plan mode for reading and accepts file edits during execution. Check the permissions of your local tools before unattended work.
+
+For trusted local write jobs, setting `CROSSTALK_CLAUDE_SKIP_PERMISSIONS=1` on a run or resume replaces Claude’s edit mode with `--dangerously-skip-permissions`. This allows commands without confirmation, including commands outside the checkout. For persistent opt-in, list exact absolute project roots, one per line, in a user-owned `~/.config/crosstalk/trusted-executors` file with mode 0600. Child directories do not inherit trust. Remove a line to revoke it for future calls, or set the variable to 0 to disable it. Planning and review remain read-only. Keep untrusted projects off this list.
 
 ```
 claude -p --permission-mode plan|acceptEdits --output-format text

@@ -360,10 +360,34 @@ def agents_line(d, now, agy_state=None):
     return f'{CSI}1mcrosstalk{RESET}  ' + '  '.join(parts)
 
 
+CONTEXT_HEAVY, CONTEXT_ROTATE = 135_000, 170_000   # Codex last-input tokens (mirrored in index.html)
+
+
+def context_badge(tok):
+    """Codex last-input size -> (level, label). level is None, 'heavy' (>= 135k) or 'rotate' (>= 170k).
+    Only describes the measured input size; makes no claim about cost or about any session reset."""
+    if not isinstance(tok, (int, float)) or isinstance(tok, bool) or tok < CONTEXT_HEAVY:
+        return None, ''
+    if tok >= CONTEXT_ROTATE:
+        return 'rotate', 'very large context: checkpoint and rotate'
+    return 'heavy', 'large context'
+
+
+def context_note(tok):
+    """Header note: 'Codex last input 142k' plus a compact colored badge when heavy."""
+    if not tok:
+        return ''
+    note = f'{DIM}Codex last input {round(tok / 1000)}k{RESET}'
+    level, label = context_badge(tok)
+    if level:
+        color = '248;113;113' if level == 'rotate' else '251;191;36'
+        note += f' {CSI}38;2;{color}m▲ {label}{RESET}'
+    return note
+
+
 def header(d, width, show_work, only_hand, now=None, agy_state=None):
     now = time.time() if now is None else now
-    tok = d.get('codex_context_tokens')
-    note = f'{DIM}Codex last input {round(tok / 1000)}k{RESET}' if tok else ''
+    note = context_note(d.get('codex_context_tokens'))
     mode = 'agent handoffs' if only_hand else ('all + work' if show_work else 'messages')
     title = agents_line(d, now, agy_state) + (f'   {note}' if note else '')
     keys = (f'{DIM}[w] work  [h] handoffs  [u] windows  [j/k] scroll  [g] latest  [q] quit · {mode} · '
