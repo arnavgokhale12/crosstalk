@@ -2,8 +2,8 @@
 
 The host is fixed to 127.0.0.1, proxies and redirects are never followed, and the model must be a local
 copy (Ollama can list models that forward to a remote host). There is no fallback to any provider: every
-problem is a named error. Nothing is written except an empty lock file. No input or server text appears
-in errors, and the answer is an untrusted draft that Crosstalk never interprets.
+problem is a named error. The only things written are an empty lock file and the activity record in qwen.py
+(times, caller and reason code, never text). No input or server text appears in errors, and the answer is an untrusted draft that Crosstalk never interprets.
 """
 from __future__ import annotations
 
@@ -18,7 +18,7 @@ import sys
 import threading
 import time
 
-from . import scout
+from . import qwen, scout
 
 HOST = '127.0.0.1'
 PORT = 11434
@@ -204,6 +204,16 @@ def _locked(fn):
         os.close(fd)
 
 
+def run(caller, who, prompt, timeout, check=lambda reply: None):
+    """Every local inference goes through here, so the viewers see each one (qwen.py). `check` may reject
+    the reply with a LocalError; the call then counts as failed."""
+    def call():
+        reply = _locked(lambda: ask(prompt, timeout))
+        check(reply)
+        return reply
+    return qwen.track(caller, who, timeout, call)
+
+
 def _fail(e, as_json):
     if as_json:
         print(json.dumps(dict(ok=False, reason=e.reason, error=str(e), model=MODEL)))
@@ -250,7 +260,7 @@ def main(task, file_path, timeout, as_json=False, dry_run=False):
         if os.environ.get('CROSSTALK_RUN_DEPTH'):
             raise LocalError('nested', 'a delegated agent cannot start a local scout')
         started = time.monotonic()
-        r = _locked(lambda: ask(scout._prompt(task, text), timeout))
+        r = run('scout', scout._requester(), scout._prompt(task, text), timeout)
     except LocalError as e:
         return USAGE if _fail(e, as_json) and e.reason in ('bad-input', 'bad-port') else e.code
     if as_json:

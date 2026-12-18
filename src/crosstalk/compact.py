@@ -7,6 +7,7 @@ What gets a compact line
   * an agent's reply to you or to a script (a completed turn), and
   * a `[crosstalk run]` envelope (the prompt `crosstalk run` sends an agent, including restarts after an
     interrupted attempt) or any other script prompt, which is never shown raw by default.
+  * a call to the local Qwen model (caller, duration and outcome), and
   * narration an agent writes mid-turn (`phase: progress`), even when addressed to the other agent.
 What never does
   * your own messages, agent-to-agent messages that are not mid-turn narration (handoffs, their final
@@ -19,7 +20,8 @@ verified success; a reply with no report lines is just "replied".
 import re
 
 AGENTS = ('codex', 'claude', 'agy')
-NAME = {'you': 'You', 'codex': 'Codex', 'claude': 'Claude', 'script': 'Script', 'agy': 'Antigravity'}
+NAME = {'you': 'You', 'codex': 'Codex', 'claude': 'Claude', 'script': 'Script', 'agy': 'Antigravity',
+        'qwen': 'Qwen (local)'}
 ENVELOPE = '[crosstalk run]'
 SNIP = 110
 
@@ -96,6 +98,9 @@ def summary(e):
     if e.get('kind') != 'say':
         return None
     text, frm, to = e.get('text') or '', e.get('frm'), e.get('to')
+    if frm == 'qwen':                            # already one line: caller and outcome, never any text
+        state = e.get('state') if e.get('state') in ('running', 'ok') else 'fail'
+        return dict(state=state, icon={'running': '◐', 'ok': '✓', 'fail': '✗'}[state], who=frm, line=_flat(text, 160))
     if text.lstrip().startswith(ENVELOPE):
         role, what, restart = envelope(text)
         state = 'restart' if restart else 'envelope'

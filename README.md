@@ -67,6 +67,7 @@ The terminal, browser and `dump` start in compact mode. Each completed agent tur
 - A reply without `VERIFIED:`, `VERDICT:` or `BLOCKED:` reads `replied, no verification reported`. Compact lines never say a turn succeeded. `VERIFIED: pass` is labelled agent-reported. A pass that mentions failures, skips or an unclear result shows as not verified. Checks run by `crosstalk run` appear in `crosstalk status`.
 - Prompts from `crosstalk run` and other scripts collapse to one `→` line, which names the role and step. A prompt resuming an interrupted step, carrying a review note or answering a `BLOCKED:` question is marked `↻ restarted`. The raw recovery text, including handoff evidence and rules, is hidden until you expand the line.
 - Narration within a turn (Codex `commentary`, Claude text before a tool call) appears as a `· update` line, even when addressed to the other agent.
+- Calls to the [local Qwen model](docs/local-scout.md#in-the-viewer) are one violet line each: who asked, how long it took and the outcome. The prompt and answer are never shown.
 - These stay in full: what you typed, handoffs between agents and their final replies, Antigravity scout results, replies accepting a lead transfer (`ACK:`) and usage-limit notices.
 - For the original text, press `c` in the terminal for all lines, click a line in the browser to expand it (it stays open across refreshes), clear **Compact telemetry** to expand everything, or run `crosstalk dump --full`. The logs are never changed.
 

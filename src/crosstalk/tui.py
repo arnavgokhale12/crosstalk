@@ -13,11 +13,12 @@ import unicodedata
 from datetime import datetime, timezone
 from pathlib import Path
 
-from . import compact as compact_mod, feed, usage, scout, agy_usage, web
+from . import compact as compact_mod, feed, qwen, usage, scout, agy_usage, web
 
 RGB = {'you': (150, 165, 175), 'codex': (96, 165, 250), 'claude': (232, 128, 88), 'script': (180, 150, 220),
-       'agy': (52, 211, 153)}
-NAME = {'you': 'You', 'codex': 'Codex', 'claude': 'Claude', 'script': 'Script', 'agy': 'Antigravity', None: ''}
+       'agy': (52, 211, 153), 'qwen': (168, 110, 255)}
+NAME = {'you': 'You', 'codex': 'Codex', 'claude': 'Claude', 'script': 'Script', 'agy': 'Antigravity',
+        'qwen': qwen.NAME, None: ''}
 HOURS = 12
 CSI = '\x1b['
 IDLE_AFTER = 90          # seconds without a new event before an agent counts as idle (matches feed)
@@ -128,7 +129,10 @@ def build_lines(d, width, show_work, only_hand, compact=False):
         if c:
             if not prev_compact:
                 lines.append('')
-            lines.append(f'{DIM}{stamp:>8}{RESET} {fg(c["who"], True)}{c["icon"]}{RESET} {clean(c["line"])}')
+            text = clean(c['line'])
+            if c['who'] == 'qwen':
+                text = text.replace(qwen.NAME, f'{fg("qwen", True)}{qwen.NAME}{RESET}', 1)
+            lines.append(f'{DIM}{stamp:>8}{RESET} {fg(c["who"], True)}{c["icon"]}{RESET} {text}')
             prev_compact = True
             i += 1
             continue
@@ -153,7 +157,8 @@ def build_lines(d, width, show_work, only_hand, compact=False):
 
 def content_key(d):
     """Small fingerprint of the events; the body is rewrapped only when it changes."""
-    return hash(tuple((e['at'], e['frm'], e['to'], e['kind'], len(e['text'])) for e in d['events']))
+    return hash(tuple((e['at'], e['frm'], e['to'], e['kind'], e['text'] if e['frm'] == 'qwen' else len(e['text']))
+                      for e in d['events']))
 
 
 class Body:
@@ -314,6 +319,19 @@ def scout_row(record, now, width, spin):
                 start, '', finish, width, spin, live=state == 'running')
 
 
+def qwen_rows(st, now, at, width, spin):
+    """[(priority, row)] for the local model: a live timer per running call, else the last result for two
+    minutes, so a call shorter than one refresh is still seen."""
+    if busy(st, now, at):
+        return [(0 if k == 0 else 3, _row('qwen', '', NAME['qwen'], t.get('since'), t.get('doing'), now, width, spin))
+                for k, t in enumerate(tasks_of(st))]
+    r = (st or {}).get('recent')
+    if not r or not -5 <= now - r['finished'] <= qwen.RECENT:
+        return []
+    return [(4, fit(f'{fg("qwen", True)}{"✓" if r["ok"] else "×"} {NAME["qwen"]} {r["text"]}{RESET}'
+                    f'{DIM} · {r["doing"]}{RESET}', width))]
+
+
 def footer(d, width, rows=30, now=None, scout_record=None):
     """Live timers pinned to the bottom. Codex turns, with the Claude tasks Codex delegated nested
     under them; Claude's own turns stay separate (they are other sessions). Nothing when idle."""
@@ -338,8 +356,9 @@ def footer(d, width, rows=30, now=None, scout_record=None):
                                                  c.get('doing'), now, width, spin)))
     for k, t in enumerate(own):
         out.append((1 if k == 0 else 3, _row('claude', '', 'Claude turn', t.get('since'), t.get('doing'), now, width, spin)))
+    out += qwen_rows(st.get('qwen'), now, at, width, spin)
     scout_line = scout_row(scout_record or {}, now, width, spin)
-    if scout_line:
+    if scout_line and not ('qwen' in st and scout_record.get('provider') == 'local'):   # shown as Qwen above
         out.append((0 if scout_record['state'] == 'running' else 4, scout_line))
     if not out:
         return []
@@ -360,8 +379,24 @@ def footer(d, width, rows=30, now=None, scout_record=None):
     return ([''] + lines) if rows - len(lines) > 8 else lines
 
 
-def agents_line(d, now, agy_state=None):
-    """'crosstalk  ● You  ● Codex  ● Claude  ○ Antigravity': all four, even when idle or absent."""
+def agents_line(d, now, agy_state=None, width=None, note=''):
+    """'crosstalk  ● You  ● Codex  ● Claude  ○ Antigravity  ○ Qwen (local)': all five, even when idle or
+    absent. With `width`, the Qwen label, then the note, then Antigravity shorten to keep all of them visible."""
+    names = ((NAME['agy'], NAME['qwen']), (NAME['agy'], 'Qwen'), ('Agy', 'Qwen'))
+    rows = [_agents(d, now, agy_state, *n) for n in names]
+    if width is None:
+        return rows[0]
+    if note:
+        notes = [f'   {n}' for n in (note, note.replace('Codex last input', 'Codex input'))]
+        for size in (usage.vlen, lambda n: usage.vlen(n.split('▲')[0].rstrip())):   # whole note, then without its badge
+            for row in rows:
+                for n in notes:
+                    if usage.vlen(row) + size(n) <= width:
+                        return row + n
+    return next((r for r in rows if usage.vlen(r) <= width), rows[-1])
+
+
+def _agents(d, now, agy_state, agy, local):
     parts = []
     for who in ('you', 'codex', 'claude'):
         s = d['status'].get(who, {})
@@ -369,7 +404,9 @@ def agents_line(d, now, agy_state=None):
         dot = f'{CSI}38;2;74;222;128m●' if active else (f'{CSI}38;2;248;113;113m●' if s.get('limited') else f'{DIM}○')
         parts.append(f'{dot}{RESET} {fg(who, True)}{NAME[who]}{RESET}')
     dot = f'{CSI}38;2;74;222;128m●' if agy_state == 'running' else f'{DIM}○'
-    parts.append(f'{dot}{RESET} {fg("agy", True)}{NAME["agy"]}{RESET}')
+    parts.append(f'{dot}{RESET} {fg("agy", True)}{agy}{RESET}')
+    dot = f'{CSI}38;2;74;222;128m●' if busy(d['status'].get('qwen'), now, d.get('now')) else f'{DIM}○'
+    parts.append(f'{dot}{RESET} {fg("qwen", True)}{local}{RESET}')
     return f'{CSI}1mcrosstalk{RESET}  ' + '  '.join(parts)
 
 
@@ -403,7 +440,7 @@ def header(d, width, show_work, only_hand, now=None, agy_state=None, compact=Fal
     note = context_note(d.get('codex_context_tokens'))
     mode = 'agent handoffs' if only_hand else ('all + work' if show_work else 'messages')
     mode += ' · compact' if compact else ''
-    title = agents_line(d, now, agy_state) + (f'   {note}' if note else '')
+    title = agents_line(d, now, agy_state, width, note)
     keys = (f'{DIM}[w] work [h] handoffs [c] {"full" if compact else "compact"} [u] windows [j/k] scroll [g] latest [q] quit · {mode} · '
             f'{datetime.fromtimestamp(now):%-I:%M:%S %p}{RESET}')
     return [title, keys, DIM + '─' * width + RESET]
@@ -752,7 +789,7 @@ def windows_body(text, cols):
 
 
 def windows_screen(d, cols, rows, view_state, now, record):
-    title = agents_line(d, now) if d else f'{CSI}1mcrosstalk{RESET}'
+    title = agents_line(d, now, None, cols) if d else f'{CSI}1mcrosstalk{RESET}'
     keys = f'{INV} Quota windows {RESET}{DIM}  [j/k] scroll  [g] top  [u/Esc] close  [q] quit{RESET}'
     head = [title, keys, DIM + '─' * cols + RESET]
     foot = footer(d, cols, rows, now, record) if d else []
@@ -913,7 +950,7 @@ def main():
     agy_usage.start()             # single background daemon: quota query only, every 5 minutes
     recorder = web.QuotaRecorder()   # passive quota history: at most one local write every 2 minutes, off-thread
     body, scr = Body(), Screen(out)
-    d, last_fetch, last_tick, dirty, frame = None, 0.0, -1, True, []
+    d, last_fetch, last_local, last_tick, dirty, frame = None, 0.0, 0.0, -1, True, []
     try:
         while True:
             now = time.time()
@@ -922,6 +959,9 @@ def main():
                 last_fetch = time.time()
                 if nd is not None:
                     d, dirty = nd, True
+            if now - last_local >= 1:    # one small file: local calls are often shorter than a fetch
+                last_local = now
+                qwen.refresh(d, now)
             recorder.maybe(now)       # non-blocking; returns at once unless a recording is due
             cols, rows = shutil.get_terminal_size((100, 30))
             tick = int(now * 2)       # header clock and spinner; Screen only rewrites rows that changed

@@ -4,7 +4,7 @@ Read-only. Nothing here writes to the logs or talks to either agent.
 
 Each event is a dict:
     at    unix time
-    frm   'you' | 'codex' | 'claude' | 'script'
+    frm   'you' | 'codex' | 'claude' | 'script' | 'qwen' (local model calls, see qwen.py)
     to    'you' | 'codex' | 'claude' | None
     kind  'say' (a message) | 'work' (a command, file edit, search) | 'limit'
     text  the message or a one-line summary of the step
@@ -18,6 +18,8 @@ import threading
 import time
 from datetime import datetime
 from pathlib import Path
+
+from . import qwen
 
 HOME = Path.home()
 CODEX_HOME = Path(os.environ.get('CODEX_HOME', HOME / '.codex'))
@@ -456,6 +458,9 @@ def _timeline(hours=36, limit=None, now=None):
         top = mine_tasks[0] if mine_tasks else {}
         status[who] = dict(last=last, active=active, limited=limited and not active,
                            since=top.get('since'), doing=top.get('doing'), tasks=mine_tasks)
+    local = qwen.calls(now)
+    status['qwen'] = qwen.status(local, now)
+    events = sorted(events + [e for e in qwen.events(local) if e['at'] >= cutoff], key=lambda e: e['at'])
     if limit:
         events = events[-limit:]
     return dict(now=now, events=events, status=status, codex_context_tokens=codex_tokens)

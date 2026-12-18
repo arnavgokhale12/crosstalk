@@ -139,19 +139,22 @@ def print_routes():
 
 # ---------- attempts ----------
 
-def _attempt(where, prompt, source, timeout):
+def _check(reply, source):
+    if reply['truncated']:
+        raise local.LocalError('cut-off', 'the answer was cut off')
+    if '</think>' in reply['answer']:
+        raise local.LocalError('reasoning', 'the answer contains reasoning')
+    if _ungrounded(reply['answer'], source):
+        raise local.LocalError('new-number', 'the answer has a number the text does not')
+
+
+def _attempt(where, who, prompt, source, timeout):
     """One local request -> answer, or None with the reason counted. Never retries, never raises."""
     if 0 < routes()['cooldown_until'] - time.time() <= COOLDOWN:
         note(where, 'skipped', 'cooldown')
         return None, 'cooldown'
     try:
-        reply = local._locked(lambda: local.ask(prompt, timeout))
-        if reply['truncated']:
-            raise local.LocalError('cut-off', 'the answer was cut off')
-        if '</think>' in reply['answer']:
-            raise local.LocalError('reasoning', 'the answer contains reasoning')
-        if _ungrounded(reply['answer'], source):
-            raise local.LocalError('new-number', 'the answer has a number the text does not')
+        reply = local.run(where, who, prompt, timeout, lambda r: _check(r, source))
     except local.LocalError as e:
         note(where, 'failed', e.reason, cooldown=e.reason in _SLOW)
         return None, e.reason
@@ -162,7 +165,7 @@ def _attempt(where, prompt, source, timeout):
     return reply['answer'], None
 
 
-def first(task, text, name, prompt, timeout, selected=lambda agent: None):
+def first(task, text, name, prompt, timeout, selected=lambda agent: None, who='you'):
     """The local step of `scout --cascade`. None means: carry on with the normal provider order."""
     if not enabled() or os.environ.get(DEPTH_ENV):
         return None
@@ -171,7 +174,7 @@ def first(task, text, name, prompt, timeout, selected=lambda agent: None):
         note('cascade', 'skipped', why)
         return None
     selected('local')
-    answer, why = _attempt('cascade', prompt, f'{task}\n{text or ""}', min(ATTEMPT, timeout / 2))
+    answer, why = _attempt('cascade', who, prompt, f'{task}\n{text or ""}', min(ATTEMPT, timeout / 2))
     if answer is None:
         selected('routing')             # a later failure must not be shown as the local model's
         print(f'local model not used ({why}); continuing with the normal cascade', file=sys.stderr)
@@ -192,5 +195,5 @@ def digest(output):
         note('queue', 'skipped', why)
         return None
     task = 'Summarize this job report in at most two plain sentences. State only what the report says.'
-    answer, _why = _attempt('queue', scout._prompt(task, output), output, ATTEMPT)
+    answer, _why = _attempt('queue', 'script', scout._prompt(task, output), output, ATTEMPT)
     return ' '.join(answer.split())[:400] if answer else None

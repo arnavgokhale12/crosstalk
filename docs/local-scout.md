@@ -17,7 +17,7 @@ The answer goes to stdout. A note on stderr says it is an unverified draft. Chec
 
 - The client connects to `127.0.0.1` only. `CROSSTALK_LOCAL_PORT` changes the port (default 11434). The host can't be changed, and `OLLAMA_HOST` and proxy settings are ignored.
 - Before sending any input, it confirms that the model is installed with local weights. It refuses a model entry that forwards to a remote host.
-- Crosstalk saves neither the input nor the answer. The viewer doesn't show local scouts. Errors never quote your text or the server's.
+- Crosstalk saves neither the input nor the answer. The viewer shows that a call ran, not what it was about ([details](#in-the-viewer)). Errors never quote your text or the server's.
 
 Three things it can't protect against:
 
@@ -50,6 +50,18 @@ Input that doesn't fit is an error, not silently shortened. An answer that reach
 | 3 | Unavailable | `not-running`, `not-ollama`, `model-missing`, `model-not-local`, `busy`, `nested` |
 
 With `--json`, stdout is one object: `ok`, `model`, then `answer`, `truncated`, `input_tokens`, `output_tokens`, `digest` and `seconds`, or `reason` and `error`. Token counts are `null` if Ollama doesn't report them. `remote-reply` means the input did leave this machine. `nested` means a worker inside `crosstalk run` tried to start one.
+
+## In the viewer
+
+The terminal, `crosstalk web` and `crosstalk dump` show every call to the model as **Qwen (local)**, in violet. That covers `--local`, automatic routing and queue summaries, because all three use the same function.
+
+- **While it runs:** an active dot, a timer and the same changing word and moving light as Claude and Codex. `CROSSTALK_REDUCED_MOTION=1` in the terminal, or the browser's reduced-motion setting, turns the word and light off.
+- **After it ends:** the result stays next to the timers for two minutes, so you can still see a call that took less than a second.
+- **In the log:** one line per call with who asked, how long it took, and the reason code and fallback if it failed. For example, `Qwen (local) failed after 8.0s (timeout) · automatic scout for Claude · continued with the normal cascade`.
+
+There is no quota row, because a local model has no quota.
+
+Crosstalk keeps the last 60 calls in `~/.cache/crosstalk/local-activity.json`, readable only by you. Each record has the times, process ID, kind of call, requester and reason code. It never holds the task, file name, prompt or answer. If a process is killed, its call shows as `interrupted, end time unknown`. `--check`, `--dry-run` and rejected input never reach the model, so they aren't listed.
 
 ## Before you install
 

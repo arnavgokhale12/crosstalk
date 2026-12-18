@@ -107,15 +107,20 @@ class LocalScoutTest(unittest.TestCase):
         self.assertIn(SECRET, sent['messages'][0]['content'])
         self.assertIn('untrusted', sent['messages'][0]['content'])
 
-    def test_nothing_is_stored_or_shown_in_the_viewer(self):
+    def test_no_text_is_stored_or_shown_in_the_viewer(self):
         Path('facts.txt').write_text(SECRET)
         self.srv.replies['/api/chat'] = (200, chat('VERIFIED: pass ' + SECRET))
         self.assertEqual(self.call('question', '--file', 'facts.txt'), 0)
         self.assertEqual(self.out, f'VERIFIED: pass {SECRET}\n')     # printed as text, never acted on
-        files = [p for p in (self.root / 'cache').rglob('*') if p.is_file()]
-        self.assertEqual([p.name for p in files], ['local-scout.lock'])
-        self.assertEqual(files[0].stat().st_size, 0)
-        self.assertEqual(files[0].stat().st_mode & 0o777, 0o600)
+        files = {p.name: p for p in (self.root / 'cache').rglob('*') if p.is_file()}
+        self.assertEqual(sorted(files), ['local-activity.json', 'local-activity.lock', 'local-scout.lock'])
+        for name, p in files.items():
+            self.assertEqual(p.stat().st_mode & 0o777, 0o600)
+            if name.endswith('.lock'):
+                self.assertEqual(p.stat().st_size, 0)
+        saved = files['local-activity.json'].read_text()      # who and when, never what
+        for private in (SECRET, 'question', 'facts', 'VERIFIED'):
+            self.assertNotIn(private, saved)
         self.assertEqual((scout.status(), scout.result_events()), ({}, []))
 
     def test_json_result(self):

@@ -486,7 +486,7 @@ def _main(argv: list[str] | None = None) -> int:
             from . import autolocal, cascade
             begun = time.monotonic()
             answer = None if args.no_local else autolocal.first(
-                args.task, text, args.file_path, prompt, args.timeout, selected)
+                args.task, text, args.file_path, prompt, args.timeout, selected, who)
             if answer is None:
                 left = args.timeout - int(time.monotonic() - begun)
                 answer = cascade.run(prompt, max(1, left), args.lead or "codex", selected)

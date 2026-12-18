@@ -1,7 +1,7 @@
 <!doctype html><html lang=en><meta charset=utf-8><meta name=viewport content="width=device-width,initial-scale=1">
 <title>crosstalk · live</title>
 <style>
-:root{--you:#5b6770;--codex:#2563c9;--claude:#c15f3c;--bg:#f4f3ee;--ink:#15232b;--line:#e1ded4}
+:root{--you:#5b6770;--codex:#2563c9;--claude:#c15f3c;--qwen:#6d28d9;--bg:#f4f3ee;--ink:#15232b;--line:#e1ded4}
 *{box-sizing:border-box}[hidden]{display:none!important}body{margin:0;font:15px/1.5 -apple-system,system-ui,sans-serif;background:var(--bg);color:var(--ink)}
 header{position:sticky;top:0;z-index:3;background:#15232b;color:#fff;padding:10px 3vw;display:flex;gap:14px;align-items:center;flex-wrap:wrap}
 header h1{font-size:17px;margin:0 auto 0 0}
@@ -31,6 +31,11 @@ main{max-width:1000px;margin:0 auto;padding:14px 3vw 120px}
 .orig{background:#fff;border:1px solid var(--line);border-left:5px solid var(--c);border-radius:10px;padding:8px 12px;margin:4px 0 8px;white-space:pre-wrap;overflow-wrap:anywhere;font-size:14px}
 .limit .bubble{background:#fff1f1;border-left-color:#dc2626;color:#7f1d1d}
 .c-you{color:var(--you)}.c-script{color:#8b6fc0}.c-codex{color:var(--codex)}.c-claude{color:var(--claude)}
+.from-qwen{--c:var(--qwen)}.c-qwen{color:var(--qwen)}#w-qwen .nm{color:#c4b5fd}.from-qwen .sline{color:var(--qwen)}
+/* a soft light across running work only, like the terminal timers */
+.live{--t:var(--qwen);--g:#b79df5;background:linear-gradient(100deg,var(--t) 42%,var(--g) 50%,var(--t) 58%) 100% 0/260% 100%;-webkit-background-clip:text;background-clip:text;-webkit-text-fill-color:transparent;animation:gleam 3s linear infinite}
+.who .live{--g:#fff}#codex-note{--t:#93c5fd}#claude-note{--t:#f0a283}#qwen-note{--t:#b79df5}
+@keyframes gleam{60%,to{background-position:0 0}}
 #jump{position:fixed;right:22px;bottom:22px;background:#15232b;color:#fff;border:0;border-radius:99px;padding:10px 16px;font-weight:700;cursor:pointer;display:none}
 .empty{color:#7a868c;text-align:center;margin:60px 0}
 @media(max-width:640px){.msg,.work,.state{grid-template-columns:1fr}.route{text-align:left;padding:0}}
@@ -64,12 +69,13 @@ main{max-width:1000px;margin:0 auto;padding:14px 3vw 120px}
 .hand{background:#fdf6ee;border-left:4px solid #c15f3c;border-radius:8px;padding:6px 10px}
 table.wt{width:100%;border-collapse:collapse;font-size:13px}.wt th,.wt td{text-align:left;padding:5px 8px;border-bottom:1px solid var(--line)}
 @media(max-width:640px){.agents{grid-template-columns:1fr}.lane,.axis{grid-template-columns:64px 1fr}.focus{font-size:16px}}
-@media(prefers-reduced-motion:reduce){.active .dot{animation:none}}
+@media(prefers-reduced-motion:reduce){.active .dot{animation:none}.live{animation:none;background:none;-webkit-text-fill-color:currentColor}}
 </style>
 <header><h1>crosstalk</h1>
 <span class=who id=w-you><span class=dot></span><span style="color:#cbd5da">You</span></span>
 <span class=who id=w-codex><span class=dot></span>Codex <small id=codex-note></small> <small id=codex-ctx></small></span>
 <span class=who id=w-claude><span class=dot></span>Claude <small id=claude-note></small></span>
+<span class=who id=w-qwen><span class=dot></span><span class=nm>Qwen (local)</span> <small id=qwen-note></small></span>
 <nav style="display:flex;gap:8px"><a class=navbtn id=nav-log href="#log" aria-current=page>Log</a><a class=navbtn id=nav-windows href="#windows" title="Quota windows, goals, sessions and handoffs (shortcut: W)">Windows</a></nav></header>
 <div class=controls>
  <label><input type=checkbox id=show-work checked> Show work steps (commands, files, searches)</label>
@@ -86,7 +92,7 @@ table.wt{width:100%;border-collapse:collapse;font-size:13px}.wt th,.wt td{text-a
 <section id=windows hidden aria-label="Quota windows"></section>
 <button id=jump>↓ Latest</button>
 <script>
-const NAME={you:'You',codex:'Codex',claude:'Claude',script:'Script'};
+const NAME={you:'You',codex:'Codex',claude:'Claude',script:'Script',qwen:'Qwen (local)'};
 const feedEl=document.getElementById('feed'),jump=document.getElementById('jump');
 let follow=true,lastSig='';const opened=new Set();
 addEventListener('scroll',()=>{if(feedEl.hidden)return;follow=innerHeight+scrollY>=document.body.scrollHeight-80;jump.style.display=follow?'none':'block';});
@@ -102,7 +108,7 @@ function render(d){
  let ev=d.events.filter(e=>e.at>=cut);
  if(only)ev=ev.filter(e=>e.kind==='say'&&((e.frm==='codex'&&e.to==='claude')||(e.frm==='claude'&&e.to==='codex')));
  else if(!work)ev=ev.filter(e=>e.kind!=='work');
- const sig=ev.length+':'+(ev.length?ev[ev.length-1].at:0)+work+only+comp;
+ const sig=ev.length+':'+(ev.length?ev[ev.length-1].at:0)+work+only+comp+ev.filter(e=>e.frm==='qwen').map(e=>e.at+e.text).join();
  if(sig===lastSig)return;lastSig=sig;
  let html='',lastDay='',runs=0;
  for(let i=0;i<ev.length;i++){const e=ev[i],dd=day(e.at);
@@ -114,7 +120,7 @@ function render(d){
    if(n>5)html+=`<div class="work from-${e.frm}"><span class=route>${NAME[e.frm]} working</span><span class=w>… ${n-5} earlier steps</span></div>`;
    for(const s of shown)html+=`<div class="work from-${s.frm}"><span class=route>${n<=5||s===shown[0]?NAME[s.frm]+' · '+tm(s.at):''}</span><span class=w title="${esc(s.text)}">${esc(s.text)}</span></div>`;
    i=j;continue;}
-  if(comp&&e.c){const k=i;html+=`<div class="state from-${e.c.who} st-${e.c.state}" data-i=${k}><div class=route><span class=t>${tm(e.at)}</span></div><div><button class=sline aria-expanded=false title="Show the original text"><span class=ic>${esc(e.c.icon)}</span> ${esc(e.c.line)}</button><div class=orig hidden>${esc(e.text)}</div></div></div>`;continue;}
+  if(comp&&e.c){const k=i;html+=`<div class="state from-${e.c.who} st-${e.c.state}" data-i=${k}><div class=route><span class=t>${tm(e.at)}</span></div><div><button class=sline aria-expanded=false title="Show the original text"><span class=ic>${esc(e.c.icon)}</span> <span${e.c.state==='running'?' class=live':''}>${esc(e.c.line)}</span></button><div class=orig hidden>${esc(e.text)}</div></div></div>`;continue;}
   const hand=(e.frm==='codex'&&e.to==='claude')||(e.frm==='claude'&&e.to==='codex');
   const route=e.kind==='limit'?`${NAME[e.frm]} hit its limit`:`<span class=c-${e.frm}>${NAME[e.frm]}</span> → <span class=c-${e.to}>${NAME[e.to]||''}</span>`;
   const long=e.text.length>700||e.text.split('\n').length>12;
@@ -129,19 +135,31 @@ function render(d){
 const CONTEXT_HEAVY=135000,CONTEXT_ROTATE=170000;
 function ctxBadge(tok){if(typeof tok!=='number'||!(tok>=CONTEXT_HEAVY))return {level:null,label:''};
  return tok>=CONTEXT_ROTATE?{level:'rotate',label:'very large context: checkpoint and rotate'}:{level:'heavy',label:'large context'};}
-function status(d){for(const w of ['codex','claude']){const s=d.status[w],el=document.getElementById('w-'+w);
+// Same words and timing as activity_verb() in tui.py
+const VERBS='tinkering noodling percolating puzzling whittling brewing spelunking untangling pondering sleuthing conjuring tidying wrangling mulling simmering sketching rummaging calibrating finessing scheming polishing weaving fiddling distilling juggling'.split(' ');
+function verb(who,now){let n=0;for(const c of who)n+=c.charCodeAt(0);return VERBS[(n*11+Math.floor(now/15)*7)%VERBS.length];}
+const still=matchMedia('(prefers-reduced-motion:reduce)');
+const dur=x=>{x=Math.max(0,Math.round(x));return x>=3600?`${Math.floor(x/3600)}h ${String(Math.floor(x%3600/60)).padStart(2,'0')}m`:x>=60?`${Math.floor(x/60)}m ${String(x%60).padStart(2,'0')}s`:`${x}s`;};
+let last=null,gotAt=0;
+// Runs every second between fetches so timers move; stops when the feed is offline.
+function notes(){if(!last)return;const d=last,now=d.now+(performance.now()-gotAt)/1000;
+ for(const w of ['codex','claude','qwen']){const s=d.status[w]||{},n=document.getElementById(w+'-note'),r=s.recent,tok=d.codex_context_tokens;
+  n.className=s.since?'live':'';
+  n.textContent=s.since?(still.matches?`· working ${dur(now-s.since)}`:`· ${dur(now-s.since)} ${verb(w,now)}…`)
+   :r&&now-r.finished<=120?`· ${r.ok?'✓':'✗'} ${r.text}`
+   :w==='codex'?(s.limited?'· out of tokens':tok?`· context ${Math.round(tok/1000)}k tokens/step`:''):'';}}
+setInterval(notes,1000);
+function status(d){last=d;gotAt=performance.now();for(const w of ['codex','claude','qwen']){const s=d.status[w]||{},el=document.getElementById('w-'+w);
   el.classList.toggle('active',s.active);el.classList.toggle('limited',s.limited&&!s.active);
   el.title=s.last?'last activity '+tm(s.last):'no activity';}
  document.getElementById('w-you').classList.toggle('active',d.status.you.active);
- const dur=s=>{const x=Math.round(d.now-s);return x>=60?`${Math.floor(x/60)}m ${String(x%60).padStart(2,'0')}s`:`${x}s`;};
- const tok=d.codex_context_tokens,cs=d.status.codex,ls=d.status.claude;
- document.getElementById('codex-note').textContent=cs.since?`· working ${dur(cs.since)}`:cs.limited?'· out of tokens':tok?`· context ${Math.round(tok/1000)}k tokens/step`:'';
+ const tok=d.codex_context_tokens,cs=d.status.codex,ls=d.status.claude,qs=d.status.qwen||{};notes();
  const cb=ctxBadge(tok),ce=document.getElementById('codex-ctx');ce.textContent=cb.label?'▲ '+cb.label:'';ce.className=cb.level||'';
  ce.title=cb.level?`Codex last input ${Math.round(tok/1000)}k tokens`:'';
- document.getElementById('claude-note').textContent=ls.since?`· working ${dur(ls.since)}`:'';
  document.getElementById('w-codex').title=cs.doing||'';document.getElementById('w-claude').title=ls.doing||'';
+ document.getElementById('w-qwen').title=qs.doing||(qs.recent?qs.recent.doing:'Local model calls made by Crosstalk');
  document.getElementById('updated').textContent='Updated '+new Date().toLocaleTimeString([], {hour:'numeric',minute:'2-digit',second:'2-digit'});}
-async function tick(){try{const d=await (await fetch('/feed',{cache:'no-store'})).json();status(d);if(!feedEl.hidden)render(d);}catch(e){document.getElementById('updated').textContent='Feed offline: is crosstalk web still running?';}}
+async function tick(){try{const d=await (await fetch('/feed',{cache:'no-store'})).json();status(d);if(!feedEl.hidden)render(d);}catch(e){last=null;document.getElementById('updated').textContent='Feed offline: is crosstalk web still running?';}}
 tick();setInterval(tick,4000);
 // ---------- Windows view: built with DOM nodes and textContent only (no HTML from data) ----------
 const WNAME={codex:'Codex',claude:'Claude',agy:'Antigravity'},WAGENTS=['codex','claude','agy'];
