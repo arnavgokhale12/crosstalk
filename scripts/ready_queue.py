@@ -76,6 +76,10 @@ try:
     from crosstalk import orchestrate, permissions, wake  # noqa: E402
 except Exception:  # pragma: no cover - edit jobs then refuse to run
     orchestrate = permissions = wake = None
+try:
+    from crosstalk import autolocal  # noqa: E402
+except Exception:  # pragma: no cover - jobs then finish without a local summary
+    autolocal = None
 
 VERSION = 1
 ID_RE = re.compile(r'^[A-Za-z0-9][A-Za-z0-9_.-]{0,63}$')
@@ -661,6 +665,7 @@ def _tick(q, data, snapshot, runner, binary, timeout, min_left, now, dry_run, co
     job.update(status=status, finished_at=time.time(), report=str(report),
                note=r['error'] or (f'exit {r["code"]}' if status == 'failed' else ''))
     q.save(data)
+    add_digest(q, data, job, r['out'])
     res.update(ran=job['id'], status=status, report=str(report))
     return res
 
@@ -682,12 +687,27 @@ def _run_edit(q, data, job, action, res, timeout, dry_run, coord_runner):
     write_private(report, render_report(job, r, status, started, argv=argv, note=note))
     job.update(status=status, finished_at=time.time(), report=str(report), note=note, **extra)
     q.save(data)
+    add_digest(q, data, job, r['out'])
     res.update(ran=job['id'], status=status, report=str(report), action=action, note=note)
     if status == 'paused':
         res['next_eligible_at'] = extra.get('not_before')
         res['next_eligible'] = (f'{job["id"]} may resume at {hhmm(extra["not_before"])}'
                                 if extra.get('not_before') else f'{job["id"]} resumes when Claude quota is known and above the gate')
     return res
+
+
+def add_digest(q, data, job, output):
+    """After the result is saved: an optional local summary for `status`. It can't change the result."""
+    job.pop('digest', None)
+    if job['status'] != 'done' or autolocal is None:
+        return
+    try:
+        text = autolocal.digest(output)
+    except Exception:
+        return
+    if text:
+        job['digest'] = text
+        q.save(data)
 
 
 # ---------- drain ----------
@@ -951,6 +971,8 @@ def print_status(q, out=print, now=None):
     now = now or time.time()
     for j in data['jobs']:
         out(f'{j["id"]:<20} {job_type(j):<8} {j["status"]:<9} {job_action(j, data, now)}')
+        if j['status'] == 'done' and j.get('digest'):
+            out(f'{"":<20} local summary, unverified: {j["digest"]}')
     lt = data.get('last_tick')
     if lt:
         out(f'last tick {hhmm(lt["at"])}: ' + (f'ran {lt["ran"]} -> {lt["status"]}' if lt.get('ran')

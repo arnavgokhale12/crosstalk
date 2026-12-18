@@ -295,7 +295,7 @@ def scout_row(record, now, width, spin):
     """One scout timer. Completed jobs stay visible for two minutes with a frozen duration."""
     state = record.get('state')
     provider = record.get('provider', 'agy')
-    if provider not in ('agy', 'codex', 'claude', 'routing') or state not in ('running', 'done', 'failed'):
+    if provider not in ('agy', 'codex', 'claude', 'routing', 'local') or state not in ('running', 'done', 'failed'):
         return None
     try:
         def stamp(key):
@@ -306,11 +306,11 @@ def scout_row(record, now, width, spin):
         return None
     if not 0 < start <= finish <= now or now - finish > 120:
         return None
-    label = 'Scout routing' if provider == 'routing' else NAME[provider] + ' scout'
+    label = {'routing': 'Scout routing', 'local': 'Local scout'}.get(provider) or NAME[provider] + ' scout'
     if state != 'running':
         spin = '✓' if state == 'done' else '×'
         label += ' ' + state + ' in'
-    return _row('script' if provider == 'routing' else provider, '', label,
+    return _row('script' if provider in ('routing', 'local') else provider, '', label,
                 start, '', finish, width, spin, live=state == 'running')
 
 

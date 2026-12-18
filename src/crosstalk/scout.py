@@ -51,7 +51,7 @@ def _sanitize(raw: object) -> dict:
     if "finished" not in raw or pid > 2147483647:
         return {}
     data = {k: raw[k] for k in ("pid", "started", "finished", "state")}
-    if raw.get("provider") in ("codex", "claude", "routing", "agy"):
+    if raw.get("provider") in ("codex", "claude", "routing", "agy", "local"):
         data["provider"] = raw["provider"]
     return data
 
@@ -402,7 +402,16 @@ def _main(argv: list[str] | None = None) -> int:
                     help="use only a local Ollama model on 127.0.0.1, never another provider (docs/local-scout.md)")
     ap.add_argument("--check", action="store_true", help="with --local: report readiness without sending a prompt")
     ap.add_argument("--json", action="store_true", help="with --local: print one JSON object")
+    ap.add_argument("--no-local", action="store_true", help="with --cascade: skip automatic local routing for this task")
+    ap.add_argument("--routes", action="store_true", help="show automatic local routing counts; runs nothing")
     args = ap.parse_args(argv)
+    if args.routes:
+        if len(sys.argv[1:] if argv is None else argv) != 1:
+            ap.error("--routes takes no other options")
+        from . import autolocal
+        return autolocal.print_routes()
+    if args.no_local and not args.cascade:
+        ap.error("--no-local requires --cascade")
     if (args.check or args.json) and not args.local:
         ap.error("--check and --json require --local")
     if args.local:
@@ -437,8 +446,10 @@ def _main(argv: list[str] | None = None) -> int:
         return 1
     prompt = _prompt(args.task, text)
     if args.cascade and args.dry_run:
+        from . import autolocal
         lead = args.lead or "codex"
-        print(json.dumps({"priority": ["agy", "claude" if lead=="codex" else "codex", lead], "primary_min_left": usage.DELEGATE_BELOW}))
+        local_first = not args.no_local and autolocal.enabled() and autolocal.suitable(args.task, text, args.file_path)[0]
+        print(json.dumps({"priority": (["local"] if local_first else []) + ["agy", "claude" if lead=="codex" else "codex", lead], "primary_min_left": usage.DELEGATE_BELOW}))
         return 0
     if args.dry_run:
         print(
@@ -472,8 +483,13 @@ def _main(argv: list[str] | None = None) -> int:
 
     try:
         if args.cascade:
-            from . import cascade
-            answer = cascade.run(prompt, args.timeout, args.lead or "codex", selected)
+            from . import autolocal, cascade
+            begun = time.monotonic()
+            answer = None if args.no_local else autolocal.first(
+                args.task, text, args.file_path, prompt, args.timeout, selected)
+            if answer is None:
+                left = args.timeout - int(time.monotonic() - begun)
+                answer = cascade.run(prompt, max(1, left), args.lead or "codex", selected)
         else:
             send_agy()
             answer = _workspace(args.task, args.timeout) if args.workspace else _run_agy(prompt, args.timeout)

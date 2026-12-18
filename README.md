@@ -173,6 +173,8 @@ Use `crosstalk scout --cascade --lead codex "Summarize this" --file example.txt`
 2. When skipped, try the secondary while it has capacity. An unconfirmed failure stops the request.
 3. Use the primary only when both recent readings show at least 40% left. A new invocation checks availability again. A failed scout request is never replayed in the same invocation.
 
+With [automatic local routing](docs/local-scout.md#automatic-routing-opt-in) turned on, short summaries, classification and extraction try the local model before step 1. It is off by default. `--no-local` skips it for one task, and `crosstalk scout --routes` shows the counts.
+
 The cascade handles supplied text only. It does not change routing for edits, share a terminal session, or wait to exhaust a quota before starting independent work.
 
 ### Continue without another prompt

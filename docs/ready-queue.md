@@ -61,6 +61,10 @@ Edit jobs:
 - Every non-dry tick saves `last_tick` in the queue state: what ran or why it idled, blocked jobs, and `next_eligible_at`. That time is the known Claude reset (weekly when the weekly window is used up, else the 5-hour one), or the earliest `not_before` of a paused job. When no time is known, it says `unknown` with the action to take. It never guesses.
 - `status` prints one actionable line per job (for example `` not ready: `ready b` to allow it ``, `blocked: a coordinated run holds this project (pid 4242); waiting for it`, or `` ...; inspect, then `requeue fix` ``).
 
+## Local summaries
+
+With [automatic local routing](local-scout.md#automatic-routing-opt-in) on, a job that finishes as `done` gets a short summary from the local model, shown by `status` as `local summary, unverified`. It is made after the result is saved and can't change it. If the local model is unavailable or slow, the job simply has no summary. This adds at most 30 seconds to a tick and never calls a provider.
+
 ## Limits
 
 - A tick holds the queue lock while its job runs (up to `--timeout`, default 1800 s), so ticks are serial and `add`, `ready`, `pause` and `requeue` are refused until it ends.

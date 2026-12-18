@@ -1,6 +1,6 @@
 # Local model plan: optional Qwen3 4B through Ollama
 
-Status: updated December 18, 2026. The opt-in `crosstalk scout --local` client is built ([usage](local-scout.md)) and the model is installed on the reference Mac, both ahead of phases 1–3 at the owner's request. The thinking-off benchmark ran once and **did not pass** (next section). The local scout stays opt-in, with no automatic routing and no savings claim.
+Status: updated December 18, 2026. The opt-in `crosstalk scout --local` client is built ([usage](local-scout.md)) and the model is installed on the reference Mac, both ahead of phases 1–3 at the owner's request. The thinking-off benchmark ran once and **did not pass** (next section). The local scout stays opt-in, with no savings claim. [Automatic routing](local-scout.md#automatic-routing-opt-in) for a narrower set of tasks was added the same day at the owner's request. It is off by default and does not change the benchmark result.
 
 **Corrections, December 18**, from Ollama's published source and tag list. Where the text below differs, these apply:
 
@@ -66,7 +66,7 @@ Two consequences for this plan.
 | | Quota, wake, lead-transfer or routing decisions |
 | | The viewer. Compact telemetry stays deterministic, so its outcome labels never depend on a model |
 | | `ready_queue` research. It needs reliable tool use across many files |
-| | Automatic routing. Local scouts remain opt-in until something like M6 boundary tests exist for a fourth provider |
+| | Automatic routing beyond the two [opt-in paths](local-scout.md#automatic-routing-opt-in) approved on December 18, 2026 |
 
 The model's output is untrusted text. Crosstalk shows it and never runs it as a command. No answer from it can authorize a send, publish, payment or registration.
 
@@ -147,4 +147,4 @@ There are no measured savings today. The pilot found no token saving from pairin
 | 4 | Opt-in `crosstalk scout --local`, with offline tests for the path rules, loopback check, timeout, refusal handling and "never parsed as a report" | Local only, user-started | Yes: publish |
 | 5 | Review after two weeks of use against the savings formula. Keep it only if net paid savings are positive | Local only | No |
 
-There is no automatic routing step in this plan. Adding a fourth provider to `crosstalk run` or the cascade order is a separate decision for after M6.
+This plan had no automatic routing step. Arnav approved one on December 18, 2026, limited to short text in `scout --cascade` and summaries of finished queue jobs. It is off by default. See [automatic routing](local-scout.md#automatic-routing-opt-in). `crosstalk run` still never uses the local model.

@@ -62,6 +62,39 @@ Check the hardware and disk gates in the [local model plan](local-model-plan.md#
 
 The [benchmark result](local-model-plan.md#benchmark-result-december-18-2026) comes from one 16 GB M1 Pro. Speed and memory use will differ on other machines.
 
-## Not connected to anything else
+## Automatic routing (opt-in)
 
-`crosstalk run`, `--cascade`, the ready queue and the viewer never use the local model. Its answer can't verify a step, approve anything or change routing, even if it contains a line such as `VERIFIED: pass`.
+The model did not pass its benchmark, so this is off by default and is a choice each user makes. Grouping and verification, the two tasks that missed their keys, are never routed automatically.
+
+When this is on, two existing paths try the local model without `--local`:
+
+| Path | What goes to the local model | If the local model can't answer |
+|---|---|---|
+| `crosstalk scout --cascade` | a short summary, classification or extraction of supplied text | the normal cascade runs once, with the time that is left |
+| `scripts/ready_queue.py` | the output of a job that finished as `done`, for a two-sentence summary in `status` | no summary. The text never goes to a provider |
+
+Turn it on for your user account. The file must be readable only by you:
+
+```sh
+mkdir -p ~/.config/crosstalk && (umask 077; echo on > ~/.config/crosstalk/local-auto)
+crosstalk scout --cascade --lead claude "Summarize this in two sentences" --file notes.txt
+crosstalk scout --routes        # enabled or not, counts, cooldown. Runs nothing
+```
+
+Turn it off by deleting that file, or set `CROSSTALK_LOCAL_AUTO=0` for one command (`1` turns it on). `--cascade --no-local` skips it for one task. Plain `crosstalk scout` and `--workspace` still use only Antigravity.
+
+**What counts as suitable.** Fixed rules decide. No model is asked.
+
+- The task starts with summarize, classify, categorize, label or extract.
+- The text comes from a `.txt`, `.md`, `.log`, `.csv` or extensionless file, or follows a colon or line break in the task. It is at least 40 characters and at most 8 KiB. The instruction is at most 400 characters.
+- The task has no words that suggest judgement, arithmetic, code, web access or an action, such as decide, verify, total, fix, latest or send. This check is deliberately strict, so some simple tasks still go to the cascade.
+
+**Limits.** Each task gets one local attempt of at most 30 seconds and never more than half of `--timeout`. A timeout or server fault pauses local attempts for 10 minutes. An answer is dropped if it was cut off, contains reasoning text, or has a number of two or more digits that the text doesn't. Those checks don't prove an answer is right, so treat it as a draft. In a live check on synthetic text, one extraction left out a date and still passed.
+
+**Privacy.** A cascade can still reach Antigravity, Codex or Claude, so only give it text you can share with all three. For private text use `--local`. Queue summaries are skipped when a report looks like it holds a credential. That check is a simple pattern match. Summaries are saved in the private queue file.
+
+**Counts.** `--routes` reports totals such as `cascade.local`, `cascade.skipped.kind` and `queue.failed.timeout`. They contain no task or answer text. `cascade.local` counts tasks answered without calling a provider. Most of those would have used Antigravity, so it isn't a measure of saved Codex or Claude quota.
+
+## What it never does
+
+`crosstalk run` never uses the local model. A local answer can't verify a step, approve anything or change a job's result or routing, even if it contains a line such as `VERIFIED: pass`.

@@ -36,6 +36,7 @@ class Base(unittest.TestCase):
         self.work = self.tmp / 'work'
         self.work.mkdir()
         env = {k: v for k, v in os.environ.items() if k not in (rq.WORKER_ENV, rq.DEPTH_ENV)}
+        env['CROSSTALK_LOCAL_AUTO'] = '0'       # never reach a real local model from these tests
         p = mock.patch.dict(os.environ, env, clear=True)
         p.start()
         self.addCleanup(p.stop)
