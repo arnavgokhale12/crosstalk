@@ -1,6 +1,14 @@
 # Local model plan: optional Qwen3 4B through Ollama
 
-Status: plan only, December 17, 2026. Nothing has been installed, downloaded or benchmarked. Crosstalk has no local-model code path today. Every number below is either read from this repository or marked as something to measure.
+Status: updated December 18, 2026. The opt-in `crosstalk scout --local` client is built and tested against a mock server ([usage](local-scout.md)). It was built ahead of phases 1–3, at the owner's request. No benchmark has been run, so its quality, speed and memory use are unknown. The gates below still apply before an install or any savings claim.
+
+**Corrections, December 18**, from Ollama's published source and tag list. Where the text below differs, these apply:
+
+- **Model**: use `qwen3:4b-instruct`. The plain `qwen3:4b` tag currently has the same digest as `qwen3:4b-thinking-2507`, so the "thinking off" arm is not available there. Run the thinking arm on `qwen3:4b` only if it is still wanted. That is a second download of about 2.5 GB, and the client would need a change, since its model is fixed.
+- **Input size**: the local limit is 16 KiB, not 32 KiB. 32 KiB of English is roughly 8k tokens, which would fill the 8192-token window and leave no room for an answer. Measure the latency threshold at 16 KiB.
+- **Local-only**: a loopback listener is not proof. Ollama can list models that forward to a remote host. The client refuses those, and [OLLAMA_NO_CLOUD=1](local-scout.md#before-you-install) turns the feature off.
+
+The original plan of December 17 follows. Every number below is either read from this repository or marked as something to measure.
 
 ## Decision in one paragraph
 

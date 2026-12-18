@@ -398,7 +398,23 @@ def _main(argv: list[str] | None = None) -> int:
     ap.add_argument("--workspace", action="store_true",
                     help="allow sandboxed Antigravity tools in the current folder (auto mode)")
     ap.add_argument("--status", action="store_true")
+    ap.add_argument("--local", action="store_true",
+                    help="use only a local Ollama model on 127.0.0.1, never another provider (docs/local-scout.md)")
+    ap.add_argument("--check", action="store_true", help="with --local: report readiness without sending a prompt")
+    ap.add_argument("--json", action="store_true", help="with --local: print one JSON object")
     args = ap.parse_args(argv)
+    if (args.check or args.json) and not args.local:
+        ap.error("--check and --json require --local")
+    if args.local:
+        if args.workspace or args.cascade or args.lead or args.status or args.requester or args.label is not None:
+            ap.error("--local cannot be combined with provider, history or status options")
+        if args.check and (args.task or args.file_path is not None or args.dry_run):
+            ap.error("--check takes no task, file or dry run")
+        if not 0 < args.timeout <= 600:
+            ap.error("--timeout must be between 1 and 600 seconds")
+        from . import local
+        return local.check(args.json) if args.check else local.main(
+            args.task, args.file_path, args.timeout, args.json, args.dry_run)
     if args.workspace and (args.file_path or args.cascade or args.status):
         ap.error("--workspace is a standalone Antigravity job")
     if args.lead and not args.cascade:
