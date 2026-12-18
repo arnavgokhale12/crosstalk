@@ -24,11 +24,16 @@ main{max-width:1000px;margin:0 auto;padding:14px 3vw 120px}
 .work{display:grid;grid-template-columns:118px 1fr;gap:12px;margin:2px 0;font:12.5px/1.45 ui-monospace,SFMono-Regular,Menlo,monospace;color:#55636a}
 .work .route{padding:0;font:600 11.5px -apple-system,system-ui;color:var(--c)}
 .work .w{white-space:nowrap;overflow:hidden;text-overflow:ellipsis}
+.state{display:grid;grid-template-columns:118px 1fr;gap:12px;margin:3px 0}.state .route{padding-top:3px}
+.sline{all:unset;cursor:pointer;display:block;font-size:13.5px;color:#33434b;white-space:nowrap;overflow:hidden;text-overflow:ellipsis;max-width:100%;border-left:3px solid var(--c);padding:2px 9px}
+.sline:hover,.sline:focus-visible{background:#fff;outline:1px solid var(--line)}.sline .ic{font-weight:700;color:var(--c)}
+.st-fail .sline,.st-review-fail .sline{color:#7f1d1d}.st-blocked .sline,.st-unclear .sline{color:#8a5a00}
+.orig{background:#fff;border:1px solid var(--line);border-left:5px solid var(--c);border-radius:10px;padding:8px 12px;margin:4px 0 8px;white-space:pre-wrap;overflow-wrap:anywhere;font-size:14px}
 .limit .bubble{background:#fff1f1;border-left-color:#dc2626;color:#7f1d1d}
 .c-you{color:var(--you)}.c-script{color:#8b6fc0}.c-codex{color:var(--codex)}.c-claude{color:var(--claude)}
 #jump{position:fixed;right:22px;bottom:22px;background:#15232b;color:#fff;border:0;border-radius:99px;padding:10px 16px;font-weight:700;cursor:pointer;display:none}
 .empty{color:#7a868c;text-align:center;margin:60px 0}
-@media(max-width:640px){.msg,.work{grid-template-columns:1fr}.route{text-align:left;padding:0}}
+@media(max-width:640px){.msg,.work,.state{grid-template-columns:1fr}.route{text-align:left;padding:0}}
 .navbtn{color:#fff;text-decoration:none;font-size:13.5px;font-weight:700;border:1px solid #ffffff40;border-radius:99px;padding:5px 13px}
 .navbtn:hover,.navbtn:focus-visible{background:#ffffff1f;outline:none}.navbtn[aria-current=page]{background:#fff;color:#15232b}
 #windows{max-width:1000px;margin:0 auto;padding:18px 3vw 80px}
@@ -69,6 +74,7 @@ table.wt{width:100%;border-collapse:collapse;font-size:13px}.wt th,.wt td{text-a
 <div class=controls>
  <label><input type=checkbox id=show-work checked> Show work steps (commands, files, searches)</label>
  <label><input type=checkbox id=only-handoffs> Only messages between Codex and Claude</label>
+ <label title="Completed agent turns and crosstalk run prompts as one line; click a line for the original text"><input type=checkbox id=compact checked> Compact telemetry</label>
  <label>Show last <select id=hours><option value=3>3 hours</option><option value=12 selected>12 hours</option><option value=36>36 hours</option></select></label>
  <span id=updated></span>
  <details><summary style="cursor:pointer">Help</summary>
@@ -82,20 +88,21 @@ table.wt{width:100%;border-collapse:collapse;font-size:13px}.wt th,.wt td{text-a
 <script>
 const NAME={you:'You',codex:'Codex',claude:'Claude',script:'Script'};
 const feedEl=document.getElementById('feed'),jump=document.getElementById('jump');
-let follow=true,lastSig='';
+let follow=true,lastSig='';const opened=new Set();
 addEventListener('scroll',()=>{if(feedEl.hidden)return;follow=innerHeight+scrollY>=document.body.scrollHeight-80;jump.style.display=follow?'none':'block';});
 jump.onclick=()=>scrollTo(0,document.body.scrollHeight);
-['show-work','only-handoffs','hours'].forEach(id=>document.getElementById(id).addEventListener('change',()=>{lastSig='';tick();}));
+['show-work','only-handoffs','hours','compact'].forEach(id=>document.getElementById(id).addEventListener('change',()=>{lastSig='';tick();}));
 const esc=s=>s.replace(/[&<>]/g,c=>({'&':'&amp;','<':'&lt;','>':'&gt;'}[c]));
 const tm=t=>new Date(t*1000).toLocaleTimeString([], {hour:'numeric',minute:'2-digit'});
 const day=t=>new Date(t*1000).toLocaleDateString([], {weekday:'long',month:'short',day:'numeric'});
 function render(d){
  const work=document.getElementById('show-work').checked,only=document.getElementById('only-handoffs').checked,
+  comp=document.getElementById('compact').checked,
   cut=d.now-(+document.getElementById('hours').value)*3600;
  let ev=d.events.filter(e=>e.at>=cut);
  if(only)ev=ev.filter(e=>e.kind==='say'&&((e.frm==='codex'&&e.to==='claude')||(e.frm==='claude'&&e.to==='codex')));
  else if(!work)ev=ev.filter(e=>e.kind!=='work');
- const sig=ev.length+':'+(ev.length?ev[ev.length-1].at:0)+work+only;
+ const sig=ev.length+':'+(ev.length?ev[ev.length-1].at:0)+work+only+comp;
  if(sig===lastSig)return;lastSig=sig;
  let html='',lastDay='',runs=0;
  for(let i=0;i<ev.length;i++){const e=ev[i],dd=day(e.at);
@@ -107,12 +114,16 @@ function render(d){
    if(n>5)html+=`<div class="work from-${e.frm}"><span class=route>${NAME[e.frm]} working</span><span class=w>… ${n-5} earlier steps</span></div>`;
    for(const s of shown)html+=`<div class="work from-${s.frm}"><span class=route>${n<=5||s===shown[0]?NAME[s.frm]+' · '+tm(s.at):''}</span><span class=w title="${esc(s.text)}">${esc(s.text)}</span></div>`;
    i=j;continue;}
+  if(comp&&e.c){const k=i;html+=`<div class="state from-${e.c.who} st-${e.c.state}" data-i=${k}><div class=route><span class=t>${tm(e.at)}</span></div><div><button class=sline aria-expanded=false title="Show the original text"><span class=ic>${esc(e.c.icon)}</span> ${esc(e.c.line)}</button><div class=orig hidden>${esc(e.text)}</div></div></div>`;continue;}
   const hand=(e.frm==='codex'&&e.to==='claude')||(e.frm==='claude'&&e.to==='codex');
   const route=e.kind==='limit'?`${NAME[e.frm]} hit its limit`:`<span class=c-${e.frm}>${NAME[e.frm]}</span> → <span class=c-${e.to}>${NAME[e.to]||''}</span>`;
   const long=e.text.length>700||e.text.split('\n').length>12;
   html+=`<div class="msg from-${e.frm} ${hand?'handoff':''} ${e.kind==='limit'?'limit':''}"><div class=route>${route}<span class=t>${tm(e.at)}</span></div><div class="bubble ${long?'long':''}">${esc(e.text).replace(/\*\*(.+?)\*\*/g,'<b>$1</b>').replace(/`([^`]+)`/g,'<code>$1</code>')}</div></div>`;}
  feedEl.innerHTML=html||'<p class=empty>Nothing in this time window yet.</p>';
  feedEl.querySelectorAll('.bubble.long').forEach(b=>b.onclick=()=>b.classList.toggle('long'));
+ feedEl.querySelectorAll('.state').forEach(r=>{const b=r.querySelector('.sline'),o=r.querySelector('.orig'),ek=ev[+r.dataset.i],k=ek.at+':'+ek.frm+':'+ek.text.length;
+  if(opened.has(k)){o.hidden=false;b.setAttribute('aria-expanded','true');}
+  b.onclick=()=>{o.hidden=!o.hidden;b.setAttribute('aria-expanded',String(!o.hidden));o.hidden?opened.delete(k):opened.add(k);};});
  if(follow)scrollTo(0,document.body.scrollHeight);}
 // Codex last-input context size: >=135k heavy, >=170k suggest checkpoint and rotate (mirrors tui.py)
 const CONTEXT_HEAVY=135000,CONTEXT_ROTATE=170000;

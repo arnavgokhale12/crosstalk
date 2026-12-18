@@ -8,6 +8,7 @@ Each event is a dict:
     to    'you' | 'codex' | 'claude' | None
     kind  'say' (a message) | 'work' (a command, file edit, search) | 'limit'
     text  the message or a one-line summary of the step
+    phase (agent messages, when the log says) 'final' = the turn's answer, 'progress' = narration mid-turn
 """
 import glob
 import json
@@ -29,6 +30,7 @@ LINK_WINDOW = 180        # seconds between a Codex `claude -p` call and the Clau
 STALE_AFTER = int(os.environ.get('CROSSTALK_STALE_AFTER', 900))
 STEP_LEN = 80            # `doing` is a short label, not the full command
 CLAUDE_END = ('end_turn', 'stop_sequence', 'max_tokens', 'refusal')
+CODEX_PHASE = {'final_answer': 'final', 'commentary': 'progress'}
 _cache = {}   # unused; tests/bench_local.py still reads it
 
 
@@ -123,11 +125,17 @@ def _parse_codex(lines, state):
             if _noise(text):
                 continue
             if p.get('role') == 'user':
-                frm = 'claude' if text.startswith(FROM_CLAUDE) else 'you'
+                # `crosstalk run` envelopes are coordinator prompts, never something you typed
+                frm = ('claude' if text.startswith(FROM_CLAUDE) else
+                       'script' if text.startswith('[crosstalk run]') else 'you')
                 state.setdefault('peer', frm)
                 out.append(dict(at=at, frm=frm, to='codex', kind='say', text=_clip(text)))
             elif p.get('role') == 'assistant':
-                out.append(dict(at=at, frm='codex', to=state.get('peer', 'you'), kind='say', text=_clip(_unjson(text))))
+                e = dict(at=at, frm='codex', to=state.get('peer', 'you'), kind='say', text=_clip(_unjson(text)))
+                phase = CODEX_PHASE.get(p.get('phase'))
+                if phase:
+                    e['phase'] = phase
+                out.append(e)
         elif t == 'response_item' and p.get('type') in ('custom_tool_call', 'function_call'):
             raw = p.get('input') or p.get('arguments') or ''
             if isinstance(raw, dict):
@@ -174,7 +182,7 @@ def _codex_turn_start(state, p, at):
 def _codex_turn_note(state, e):
     """Attach a message or step to the open turn it happened in (the newest one)."""
     turns = state['turns']
-    if e['frm'] in ('you', 'claude') and e['kind'] == 'say':
+    if e['frm'] in ('you', 'claude', 'script') and e['kind'] == 'say':
         cur = max(turns.values(), key=lambda x: x['since'], default=None)
         if cur is not None and not cur['typed']:
             cur['typed'] = True
@@ -321,8 +329,12 @@ def _parse_claude(lines, st):
                 if not isinstance(x, dict):
                     continue
                 if x.get('type') == 'text' and x.get('text', '').strip():
-                    out.append(dict(at=at, frm='claude', to='script' if st['headless'] else 'you', kind='say',
-                                    text=_clip(x['text']), sid=st['sid']))
+                    e = dict(at=at, frm='claude', to='script' if st['headless'] else 'you', kind='say',
+                             text=_clip(x['text']), sid=st['sid'])
+                    sr = m.get('stop_reason')
+                    if sr in CLAUDE_END or sr == 'tool_use':
+                        e['phase'] = 'final' if sr in CLAUDE_END else 'progress'
+                    out.append(e)
                 elif x.get('type') == 'tool_use':
                     inp = x.get('input') or {}
                     desc = (inp.get('description') or inp.get('file_path') or inp.get('query')

@@ -35,7 +35,7 @@ Python 3.9+, no dependencies. macOS and Linux.
 ```sh
 crosstalk               # live view in this terminal (great in an iTerm2 split next to Codex)
 crosstalk web           # Codex and Claude in a browser tab, served on 127.0.0.1 only
-crosstalk dump          # print the last few events and exit
+crosstalk dump          # print the last few events and exit (--full for original text)
 crosstalk --hours 3     # only the last 3 hours
 crosstalk --demo        # try it with a made-up conversation, no logs needed
 ```
@@ -48,7 +48,25 @@ Press `h` to filter the terminal to handoffs between agents.
 
 ![crosstalk in the browser](docs/web.png)
 
-Keys in the terminal view: `w` show or hide work steps (commands, edits, searches), `h` only agent handoffs, including Antigravity, `j`/`k` or arrows to scroll, `g` jump to latest, `q` quit.
+Keys in the terminal view: `w` show or hide work steps (commands, edits, searches), `h` only agent handoffs, including Antigravity, `c` compact lines or full text, `j`/`k` or arrows to scroll, `g` jump to latest, `q` quit.
+
+### Compact telemetry (default)
+
+The terminal, browser and `dump` start in compact mode. Each completed agent turn becomes one line with the time, the agent and the outcome. The outcome comes only from report lines the agent wrote:
+
+```text
+10:32 PM • Claude turn ended · reported pass (agent-reported, not independently checked) — fixed parser
+10:34 PM • Codex turn ended · replied, no verification reported — Looks fine to me.
+10:35 PM ⏸ Codex turn ended · blocked: needs a credential
+10:36 PM ↻ Crosstalk restarted executor prompt → Claude · Add regression tests
+10:37 PM · Claude update — Next I'm writing the tests.
+```
+
+- A reply without `VERIFIED:`, `VERDICT:` or `BLOCKED:` reads `replied, no verification reported`. Compact lines never say a turn succeeded. `VERIFIED: pass` is labelled agent-reported. A pass that mentions failures, skips or an unclear result shows as not verified. Checks run by `crosstalk run` appear in `crosstalk status`.
+- Prompts from `crosstalk run` and other scripts collapse to one `→` line, which names the role and step. A prompt resuming an interrupted step, carrying a review note or answering a `BLOCKED:` question is marked `↻ restarted`. The raw recovery text, including handoff evidence and rules, is hidden until you expand the line.
+- Narration within a turn (Codex `commentary`, Claude text before a tool call) appears as a `· update` line, even when addressed to the other agent.
+- These stay in full: what you typed, handoffs between agents and their final replies, Antigravity scout results, replies accepting a lead transfer (`ACK:`) and usage-limit notices.
+- For the original text, press `c` in the terminal for all lines, click a line in the browser to expand it (it stays open across refreshes), clear **Compact telemetry** to expand everything, or run `crosstalk dump --full`. The logs are never changed.
 
 ## What it shows
 
@@ -61,6 +79,7 @@ Keys in the terminal view: `w` show or hide work steps (commands, edits, searche
 | **Codex ↔ Antigravity**, **Claude ↔ Antigravity** | a scout assignment and the response to its requester in the terminal |
 | **Claude → Codex** (typed) | a message sent into Codex that starts with `[from Claude]`, e.g. from a script that lets Claude ask Codex a question (change the marker with `CROSSTALK_FROM_CLAUDE`) |
 | **Script → Claude** | a headless Claude session no Codex call explains (a cron job, another script) |
+| **Script → Codex** | a `[crosstalk run]` prompt passed to Codex, never shown as typed by you |
 | ▸ steps | each tool call, one line: commands, file edits, searches |
 | ■ limit | Codex reported a usage limit |
 

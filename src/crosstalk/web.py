@@ -12,7 +12,7 @@ import webbrowser
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 from importlib.resources import files
 
-from . import feed
+from . import compact, feed
 
 RECORD_EVERY = 120       # seconds between passive quota recordings (local file reads only)
 LOCAL_HOSTS = ('127.0.0.1', 'localhost', '[::1]')
@@ -183,7 +183,9 @@ def make_handler(page, hours):
             path = self.path.split('#')[0]
             if path.startswith('/feed'):
                 m = re.search(r'limit=(\d+)', path)
-                body, ctype = json.dumps(feed.timeline(hours=hours, limit=int(m.group(1)) if m else 1500)).encode(), 'application/json'
+                d = feed.timeline(hours=hours, limit=int(m.group(1)) if m else 1500)
+                d = dict(d, events=compact.annotate(d['events']))   # adds `c`; original text unchanged
+                body, ctype = json.dumps(d).encode(), 'application/json'
             elif path.split('?')[0] == '/windows':
                 body, ctype = json.dumps(windows_payload(), allow_nan=False).encode(), 'application/json'
             elif path.split('?')[0] in ('/', '/index.html'):

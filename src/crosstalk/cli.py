@@ -37,6 +37,7 @@ def main(argv=None):
     ap.add_argument('--hours', type=float, default=12, help='how far back to show (default 12)')
     ap.add_argument('--port', type=int, default=8765, help='port for `crosstalk web` (default 8765)')
     ap.add_argument('--no-open', action='store_true', help="don't open a browser for `crosstalk web`")
+    ap.add_argument('--full', action='store_true', help='`dump`: print original text instead of compact lines')
     ap.add_argument('--demo', action='store_true', help='show a made-up sample conversation (no logs read)')
     ap.add_argument('--version', action='version', version=f'crosstalk {__version__}')
     a = ap.parse_args(argv)
@@ -47,10 +48,15 @@ def main(argv=None):
         from . import web
         web.serve(port=a.port, hours=a.hours, open_browser=not a.no_open)
     elif a.mode == 'dump':
+        from . import compact
         d = feed.timeline(hours=a.hours, limit=60)
         for e in d['events']:
             who = f"{e['frm']} -> {e['to']}" if e['to'] else e['frm']
-            print(f"{e['kind']:5} {who:16} {e['text'][:140]!r}")
+            c = None if a.full else compact.summary(e)
+            if c:
+                print(f"{'state':5} {who:16} {c['icon']} {c['line'][:160]}")
+            else:
+                print(f"{e['kind']:5} {who:16} {e['text'][:140]!r}")
     else:
         if not sys.stdin.isatty():
             sys.exit('crosstalk: run this in an interactive terminal (or use `crosstalk web` / `crosstalk dump`).')

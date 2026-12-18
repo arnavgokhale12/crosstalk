@@ -1,5 +1,5 @@
-"""The terminal viewer. Keys: w work steps · h only agent handoffs · u quota windows report (u/Esc closes)
-· j/k scroll · g latest · q quit."""
+"""The terminal viewer. Keys: w work steps · h only agent handoffs · c compact/full text · u quota windows
+report (u/Esc closes) · j/k scroll · g latest · q quit."""
 import os
 import re
 import select
@@ -13,7 +13,7 @@ import unicodedata
 from datetime import datetime, timezone
 from pathlib import Path
 
-from . import feed, usage, scout, agy_usage, web
+from . import compact as compact_mod, feed, usage, scout, agy_usage, web
 
 RGB = {'you': (150, 165, 175), 'codex': (96, 165, 250), 'claude': (232, 128, 88), 'script': (180, 150, 220),
        'agy': (52, 211, 153)}
@@ -22,6 +22,7 @@ HOURS = 12
 CSI = '\x1b['
 IDLE_AFTER = 90          # seconds without a new event before an agent counts as idle (matches feed)
 FETCH_EVERY = 3
+COMPACT_DEFAULT = True   # compact telemetry on start; `c` toggles the full original text
 ANSI = re.compile(r'\x1b\[[0-9;?]*[A-Za-z]')
 
 
@@ -91,8 +92,10 @@ def is_handoff(e):
             and {e['frm'], e['to']} <= {'codex', 'claude', 'agy'})
 
 
-def build_lines(d, width, show_work, only_hand):
-    lines, last_day = [], ''
+def build_lines(d, width, show_work, only_hand, compact=False):
+    """compact: completed agent turns and `[crosstalk run]` envelopes become one state-change line
+    (see compact.py); your messages and handoffs stay in full. Press c for the original text."""
+    lines, last_day, prev_compact = [], '', False
     ev = d['events']
     if only_hand:
         ev = [e for e in ev if is_handoff(e)]
@@ -119,7 +122,17 @@ def build_lines(d, width, show_work, only_hand):
                 txt = clean(s['text']).replace('\n', ' ')
                 lines.append(f'  {fg(s["frm"])}▸{RESET}{DIM} {txt[:body_w - 2]}{RESET}')
             i = j + 1
+            prev_compact = False
             continue
+        c = compact_mod.summary(e) if compact else None
+        if c:
+            if not prev_compact:
+                lines.append('')
+            lines.append(f'{DIM}{stamp:>8}{RESET} {fg(c["who"], True)}{c["icon"]}{RESET} {clean(c["line"])}')
+            prev_compact = True
+            i += 1
+            continue
+        prev_compact = False
         hand = is_handoff(e)
         if e['kind'] == 'limit':
             head = f'{CSI}1;38;2;248;113;113m■ {NAME[e["frm"]]} hit its usage limit{RESET}'
@@ -149,11 +162,11 @@ class Body:
     def __init__(self):
         self.key, self.lines = None, []
 
-    def get(self, d, width, show_work, only_hand):
-        key = (content_key(d), width, show_work, only_hand)
+    def get(self, d, width, show_work, only_hand, compact=False):
+        key = (content_key(d), width, show_work, only_hand, compact)
         grew = 0
         if key != self.key:
-            new = build_lines(d, width, show_work, only_hand)
+            new = build_lines(d, width, show_work, only_hand, compact)
             if self.key and self.key[1:] == key[1:]:
                 grew = len(new) - len(self.lines)
             self.key, self.lines = key, new
@@ -385,12 +398,13 @@ def context_note(tok):
     return note
 
 
-def header(d, width, show_work, only_hand, now=None, agy_state=None):
+def header(d, width, show_work, only_hand, now=None, agy_state=None, compact=False):
     now = time.time() if now is None else now
     note = context_note(d.get('codex_context_tokens'))
     mode = 'agent handoffs' if only_hand else ('all + work' if show_work else 'messages')
+    mode += ' · compact' if compact else ''
     title = agents_line(d, now, agy_state) + (f'   {note}' if note else '')
-    keys = (f'{DIM}[w] work  [h] handoffs  [u] windows  [j/k] scroll  [g] latest  [q] quit · {mode} · '
+    keys = (f'{DIM}[w] work [h] handoffs [c] {"full" if compact else "compact"} [u] windows [j/k] scroll [g] latest [q] quit · {mode} · '
             f'{datetime.fromtimestamp(now):%-I:%M:%S %p}{RESET}')
     return [title, keys, DIM + '─' * width + RESET]
 
@@ -764,7 +778,7 @@ def compose(d, cols, rows, view_state, body, now=None, snap=None, lead=None):
     elif d is None:
         screen = ['crosstalk', '', 'Could not read the session logs yet. Retrying…']
     else:
-        sw, oh = view_state['show_work'], view_state['only_hand']
+        sw, oh, cp = view_state['show_work'], view_state['only_hand'], view_state.get('compact', False)
         # Local, prompt-free scout state. Read at most once per second per viewer.
         if now >= view_state.get('scout_next', 0):
             view_state['scout_next'] = now + 1
@@ -779,9 +793,9 @@ def compose(d, cols, rows, view_state, body, now=None, snap=None, lead=None):
                 snap = usage.snapshot()
             except Exception:
                 snap = {}
-        head = header(d, cols, sw, oh, now, sstate)
+        head = header(d, cols, sw, oh, now, sstate, cp)
         head[2:2] = quota_rows(snap, now, cols)     # Codex, Claude, Antigravity 5h | wk above the rule
-        lines, grew = body.get(d, cols, sw, oh)
+        lines, grew = body.get(d, cols, sw, oh, cp)
         scroll = view_state['scroll']
         if scroll and grew > 0:
             scroll += grew        # keep the scrolled-back view still while new lines arrive
@@ -831,7 +845,7 @@ class Screen:
         return len(buf)
 
 
-KEYS = {'q': 'quit', '\x03': 'quit', 'w': 'work', 'h': 'hand', 'k': 'up', 'j': 'down', 'g': 'latest',
+KEYS = {'q': 'quit', '\x03': 'quit', 'w': 'work', 'h': 'hand', 'c': 'compact', 'k': 'up', 'j': 'down', 'g': 'latest',
         'u': 'windows', '\x1b': 'close',
         '\x1b[A': 'up', '\x1b[B': 'down', '\x1b[5~': 'pgup', '\x1b[6~': 'pgdn'}
 
@@ -874,6 +888,8 @@ def apply_key(action, vs, page):
         vs['show_work'] = not vs['show_work']
     elif action == 'hand':
         vs['only_hand'] = not vs['only_hand']
+    elif action == 'compact':
+        vs['compact'] = not vs.get('compact', False)
     elif action == 'up':
         vs['scroll'] += 3
     elif action == 'down':
@@ -893,7 +909,7 @@ def main():
     out = sys.stdout
     out.write(f'{CSI}?1049h{CSI}?25l{CSI}?7l')     # alt screen, hide cursor, no autowrap
     out.flush()
-    vs = dict(show_work=True, only_hand=False, scroll=0)
+    vs = dict(show_work=True, only_hand=False, scroll=0, compact=COMPACT_DEFAULT)
     agy_usage.start()             # single background daemon: quota query only, every 5 minutes
     recorder = web.QuotaRecorder()   # passive quota history: at most one local write every 2 minutes, off-thread
     body, scr = Body(), Screen(out)
