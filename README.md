@@ -270,7 +270,7 @@ codex exec --sandbox read-only|workspace-write -C <project> --color never -o <tm
 
 ### Ready queue (opt-in)
 
-`scripts/ready_queue.py` runs one explicit job per `tick`, or every ready job in turn with `drain`. It supports read-only research jobs and trusted local edit jobs (`--type edit`). Edit jobs always go through `crosstalk run` with your independent `--check`, respect project locks and checkpoints, never replay uncertain work, and record the next eligible time. `drain` says whether it stopped because the queue is empty, blocked or out of quota. See [docs/ready-queue.md](docs/ready-queue.md).
+`scripts/ready_queue.py` runs one explicit job per `tick`, or every ready job in turn with `drain`. It supports read-only research jobs, trusted local edit jobs (`--type edit`) and watching a worker you already started yourself (`--type direct`), so its completion is reported and approved follow-up jobs start. Edit jobs always go through `crosstalk run` with your independent `--check`, respect project locks and checkpoints, never replay uncertain work, and record the next eligible time. `drain` says whether it stopped because the queue is empty, waiting for a direct worker, blocked or out of quota. See [docs/ready-queue.md](docs/ready-queue.md).
 
 ### Limits
 

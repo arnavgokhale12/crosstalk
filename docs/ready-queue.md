@@ -33,8 +33,25 @@ Edit jobs:
 - **No uncertain replays.** A crash, timeout or launch error makes a job `uncertain`. So does a checkpoint left interrupted, unverified, BLOCKED or not paused for capacity, as well as a finished run without a passing independent check. The queue never resumes those. Inspect the project and `crosstalk status`, then `requeue ID`. A requeued edit job starts a new run and never adopts the old checkpoint.
 - **Capacity pauses.** When the coordinator pauses cleanly for capacity (passing `wake.check_checkpoint`), the job becomes `paused`, with `not_before` set to the known reset when the checkpoint records one. A later tick runs `crosstalk resume --project <cwd> --check <argv>` only if the checkpoint is still the job's own (same `created_at`) and still safe. If someone finished that run outside the queue, the next tick verifies the checkpoint instead of rerunning anything.
 
-- **One writer.** Jobs run one at a time. An `uncertain` edit job also blocks other edit jobs in its project until you `requeue` it or `pause` it after review. The queue can't see an interactive session editing the same project, so don't approve edit jobs while one is.
+- **One writer.** Jobs run one at a time. An `uncertain` edit job also blocks other edit jobs in its project until you `requeue` it or `pause` it after review. The queue can't see an interactive session editing the same project unless you add it as a direct job, so don't approve edit jobs while one is.
 - **Timeouts stop everything.** The worker runs in its own process group. On timeout the whole group is interrupted and then killed, so an agent can't keep editing after its job is marked `uncertain`.
+
+## Direct workers
+
+A direct job records a worker you already started outside the queue, so its end is reported and the jobs you approved after it can start.
+
+```sh
+python3 $Q add --id port --type direct --goal "Port the parser" --cwd ~/code/app \
+        --pid 4242 --result ~/runs/port/result
+python3 $Q add --id port-review --goal "Review the parser port" --cwd ~/code/app --dep port --ready
+```
+
+- **Only watched.** The queue never starts, signals, resumes or replays the worker, and `requeue` refuses it. The process id and start time are saved, so a reused id isn't mistaken for the worker. A process that can't be inspected stays `watching`.
+- **Result.** Have the worker write the file before it exits. The first word of the first nonblank line decides: `DONE` is `done`, `BLOCKED` or `FAILED` is `failed`. A missing, unchanged, linked, oversized or other file is `uncertain`. Nothing else in the file is used. Its text is never run, read for jobs or flags, or copied into an alert. `DONE` is the worker's own claim, so queue a review after it.
+- **Alerts.** The new status is saved before the alert, so a crash can't lose it. A failed alert is tried again on later drains, three times at most, and `status` shows when one wasn't delivered. If a drain dies between sending the alert and saving that, the alert can repeat. Return `False` from `notify` when sending failed. A `drain` without a `notify` callback, such as the command line one, leaves the alert for one that has it.
+- **Next job.** The alert names each job that depends on the worker: either it goes to Claude, or what blocks it. Jobs still need `--ready`, and quota rules still apply. Claude is the only agent the queue starts.
+- **Acknowledged handoff.** A follow-up job is `offered` before launch. A research job must reply with the exact line `ACK: <job id>`, otherwise it ends `uncertain`. For an edit job the coordinator's own checkpoint is the acknowledgment. `status` shows the state.
+- **Same project.** Edit jobs for the same directory wait while the worker runs, and after an `uncertain` end until you inspect it and `pause` the direct job.
 
 ## Drain
 
@@ -43,6 +60,7 @@ Edit jobs:
 | State | Meaning | What to do |
 |---|---|---|
 | `empty` | no approved jobs left; unapproved ones are listed | add or approve work |
+| `waiting` | a direct worker is still running; it is named | nothing |
 | `blocked` | a job failed, is uncertain, or can't start (trust, lock, checkpoint, deps) | fix the named cause |
 | `quota` | a known Claude limit or reserve; the reset time is shown when known | nothing, drain again after the reset |
 | `quota_unknown` | usage is stale or missing | refresh usage |
@@ -69,4 +87,4 @@ With [automatic local routing](local-scout.md#automatic-routing-opt-in) on, a jo
 
 - A tick holds the queue lock while its job runs (up to `--timeout`, default 1800 s), so ticks are serial and `add`, `ready`, `pause` and `requeue` are refused until it ends.
 - Edit jobs always use Claude as the direct lead. Coordinator behavior inside the run (capacity, fallback, pauses) is the coordinator's. See the README section "Coordinated runs".
-- No live edit job has been run through the queue yet.
+- A direct worker that ends while another job runs is reported when that job finishes.

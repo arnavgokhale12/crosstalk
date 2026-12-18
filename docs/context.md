@@ -29,7 +29,7 @@ Every coordinated call is already a fresh process, so the prompt is the only con
 | dependency reports | counted, next claim |
 | plan so far (lead roles only) | counted, last claim |
 
-The existing field limits still apply, such as 2,000 characters for the goal and 1,500 for instructions.
+The goal and step instructions are never shortened. A goal over 16,000 characters or an answer over 1,000 is refused before anything starts, and a plan with step instructions over 6,000 characters pauses the run. Reports and summaries keep their own limits.
 
 - **Within budget:** the prompt is exactly what it was before the budget existed.
 - **Over budget:** within each part, short items stay whole and long ones share the remaining space. A shortened item ends in `…`. An item that would be cut below 200 characters is left out. The prompt ends with a note giving both counts, the note itself fits in the budget, and the run log records the trim. Section order doesn't change.

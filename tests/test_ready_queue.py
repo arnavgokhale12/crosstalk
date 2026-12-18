@@ -794,14 +794,16 @@ class TestDrain(EditBase):
             self.drain()
 
     def test_timeout_stops_the_whole_process_group(self):
-        mark = self.tmp / 'late'
-        child = f'import time, pathlib; time.sleep(2); pathlib.Path({str(mark)!r}).write_text("x")'
+        mark = self.tmp / 'pid'
+        child = f'import os, time, pathlib; pathlib.Path({str(mark)!r}).write_text(str(os.getpid())); time.sleep(600)'
         code = f'import subprocess, sys; print("up", flush=True); subprocess.run([sys.executable, "-c", {child!r}])'
-        r = rq._run([sys.executable, '-c', code], self.tmp, 0.7, dict(os.environ))
+        r = rq._run([sys.executable, '-c', code], self.tmp, 5, dict(os.environ))
         self.assertTrue(r['timeout'])
         self.assertIn('up', r['out'])
-        time.sleep(2)
-        self.assertFalse(mark.exists(), 'a grandchild kept writing after the timeout')
+        pid, deadline = int(mark.read_text()), time.monotonic() + 30
+        while rq.probe(pid)[0] != 'gone' and time.monotonic() < deadline:
+            time.sleep(0.05)
+        self.assertEqual(rq.probe(pid)[0], 'gone', 'a grandchild outlived the timeout')
 
 
 class TestDrainEndToEnd(TestEditEndToEnd):

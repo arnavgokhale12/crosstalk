@@ -79,6 +79,10 @@ MAX_TRANSFERS = 2               # lead changes per run (no ping-pong)
 MAX_FALLBACKS = 1               # quota fallbacks per step
 MAX_REWORKS = 1                 # executor retries after a failed review
 SUMMARY_LEN = 400
+# What the user or the plan asks for is never shortened: it fits, or it is refused before anything starts.
+GOAL_MAX = 16000
+ANSWER_MAX = 1000
+INSTRUCTIONS_MAX = 6000         # per plan step
 DECISIONS_KEPT = 40
 CALLS_KEPT = 64                 # per-call size records kept in the checkpoint (never prompt text)
 DEPTH_ENV = 'CROSSTALK_RUN_DEPTH'
@@ -144,6 +148,15 @@ def other(agent):
 def clip(text, n=SUMMARY_LEN):
     s = ' '.join(str(text or '').split())
     return s if len(s) <= n else s[:n - 1] + '…'
+
+
+def whole(text, limit, what):
+    """The text unchanged, or Refused when it is over the limit. For input that must never be cut."""
+    n = len(str(text or ''))
+    if n > limit:
+        raise Refused(f'the {what} is {n} characters; the limit is {limit}. Nothing was started or cut. Shorten it, '
+                      'or put the full text in a file inside the project and name that file')
+    return text
 
 
 def tag(text, name):
@@ -929,7 +942,8 @@ ROLE_TEXT = {
                 '"small" = a quick, low-risk change; "substantial" = real implementation work. '
                 '"read" = read-only research that changes no files; "write" = changes files. '
                 '"deps" lists the earlier step ids whose results this step needs ([] = independent); '
-                'independent steps may run at the same time.'),
+                'independent steps may run at the same time. '
+                'Keep each "instructions" under ' + str(INSTRUCTIONS_MAX) + ' characters.'),
     'researcher': ('read-only. Do not modify files. Research exactly the current step and answer it. '
                    'End with lines `SUMMARY: <your answer>` and `NEXT: ...`.'),
     'executor': ('you implement exactly the current step, then verify it (run the relevant tests). '
@@ -998,7 +1012,7 @@ def prompt_meta(role, st, step=None, extra=''):
     Fixed, never trimmed and not counted: role, rules, goal, current step, instructions, check line.
     Counted against HANDOFF_MAX, claimed in this order: user note, BLOCKED answer, extra (review notes or
     handoff evidence), dependency reports, plan. The section order in the prompt does not depend on it."""
-    head = [f'[crosstalk run] ROLE: {role}', f'Project: {st["project"]}', f'Goal: {clip(st["goal"], 2000)}',
+    head = [f'[crosstalk run] ROLE: {role}', f'Project: {st["project"]}', f'Goal: {st["goal"]}',
             f'Your role: {ROLE_TEXT[role].format(n=MAX_STEPS)}', RULES]
     current, check = [], []
     part = dict(note=[f'User note: {st["note"]}'] if st.get('note') else [], answer=[],
@@ -1107,7 +1121,7 @@ def call(agent, path, role, text, project, rdir, timeout=None, structured=False,
 def new_step(i, title, size='substantial', instructions='', kind='write', deps=None):
     return dict(id=i, title=clip(title, 120), size='small' if size == 'small' else 'substantial',
                 kind=kind, deps=list(deps if deps is not None else ([i - 1] if i > 1 else [])),
-                instructions=clip(instructions or title, 1500), state='pending', owner=None, summary='',
+                instructions=str(instructions or title).strip(), state='pending', owner=None, summary='',
                 verified='', result='', attempts=0, fallbacks=0, reworks=0, wait='', force=None,
                 verification=None)
 
@@ -1148,6 +1162,8 @@ def parse_plan(text):
             for n, s in enumerate(steps, 1):
                 if not isinstance(s, dict) or not str(s.get('title', '')).strip():
                     raise ValueError(f'step {n} has no title')
+                if len(str(s.get('instructions') or '').strip()) > INSTRUCTIONS_MAX:
+                    raise ValueError(f'step {n}: instructions are too long; the limit is {INSTRUCTIONS_MAX} characters')
                 kind = str(s.get('kind', 'write')).lower()
                 if kind not in ('read', 'write'):
                     raise ValueError(f'step {n}: kind must be read or write')
@@ -1437,6 +1453,7 @@ class Coordinator:
         """wake: arm a bounded local wake after a capacity pause (the CLI turns it on by default for
         coordinated runs; --no-wake turns it off). The Python API keeps wake=False unless asked."""
         guard()
+        whole(goal, GOAL_MAX, 'goal')
         self.check = parse_check(check, check_timeout) if check is not None else None
         self.no_return = bool(no_return)
         self.no_wake = bool(no_wake)
@@ -1573,6 +1590,7 @@ class Coordinator:
 
     def resume(self, dry=False, cont=False, answer=None, check=None, check_timeout=None):
         guard()
+        whole(answer, ANSWER_MAX, 'answer')
         chk = parse_check(check, check_timeout) if check is not None else None
         st = load_state(self.project)
         if not st:
@@ -1737,7 +1755,7 @@ class Coordinator:
         """Make a loaded checkpoint safe to schedule: nothing is left 'running'."""
         blocked = [s for s in st['steps'] if s['state'] == 'blocked']
         if answer and not blocked:
-            st['note'] = clip(answer, 1000)
+            st['note'] = answer.strip()
         for s in st['steps']:
             label = self.label(st, s)
             if s['state'] in ('running', 'interrupted') and s['kind'] == 'write':
@@ -1762,7 +1780,7 @@ class Coordinator:
                                    '--continue-interrupted to let the executor finish')
                     s.update(state=s.get('retry') or 'pending', resume_note=True)
             elif s['state'] == 'blocked' and answer:
-                s.update(state='pending', answer=clip(answer, 1000), blocked='')
+                s.update(state='pending', answer=answer.strip(), blocked='')
 
     @staticmethod
     def label(st, s):

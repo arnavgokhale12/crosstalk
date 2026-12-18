@@ -20,8 +20,8 @@ FIELDS = {'step', 'kind', 'agent', 'role', 'at', 'prompt_chars', 'handoff_chars'
 
 
 def old_prompt(role, st, step=None, extra=''):
-    """The prompt builder as it was before the budget: the reference for prompts that fit."""
-    lines = [f'[crosstalk run] ROLE: {role}', f'Project: {st["project"]}', f'Goal: {o.clip(st["goal"], 2000)}',
+    """The prompt builder as it was before the budget, with the goal whole: the reference for prompts that fit."""
+    lines = [f'[crosstalk run] ROLE: {role}', f'Project: {st["project"]}', f'Goal: {st["goal"]}',
              f'Your role: {o.ROLE_TEXT[role].format(n=o.MAX_STEPS)}', o.RULES]
     if not step and st['steps']:
         lines.append('Plan so far:')

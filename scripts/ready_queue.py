@@ -1,7 +1,7 @@
 #!/usr/bin/env python3
 """ready_queue: an opt-in, private queue of explicit local jobs, one per `tick`.
 
-Two explicit job types (chosen with `add --type`; a job without a type is `research`):
+Three explicit job types (chosen with `add --type`; a job without a type is `research`):
 
 research  Read-only research through
               claude -p <prompt> --permission-mode plan --tools Read,Grep,Glob
@@ -23,6 +23,11 @@ edit      A local edit job in a trusted project. Always runs through the coordin
           The queue never passes --dangerously-skip-permissions and strips
           CROSSTALK_CLAUDE_SKIP_PERMISSIONS from the runner's environment: permission bypass happens only
           inside the coordinator, for Claude write steps of a project in the trust file.
+direct    A worker that is ALREADY running outside the queue (--pid, --result FILE). The queue only watches
+          it: it never starts, signals, resumes or replays it. When the process ends, the first word of
+          the result file decides: DONE -> `done`, BLOCKED or FAILED -> `failed`, anything else (missing,
+          unchanged, symlinked, over 1 MiB) -> `uncertain`. Nothing else in that file is used: no text is
+          run, parsed for jobs or copied into a notification.
 
 The only files written by the queue are the private queue state, lock, empty MCP config and reports,
 all under a 0700 directory outside every job's cwd and outside this repo. Edit jobs change their own
@@ -41,9 +46,16 @@ Rules:
 - Never silently idle: every tick saves `last_tick` (reason, blocked jobs, next eligible time when it
   is known) in the queue state; `status` prints it with one action per job. An unknown time is shown
   as unknown, never guessed.
+- Direct workers are checked at the start of every tick and drain turn, before jobs are selected and
+  before the quota gate. The new status is saved first, with an undelivered notice; the notice is then
+  sent by the next drain that has a `notify` callback (at most NOTICE_TRIES attempts, normally once).
+- A job that depends on a direct worker is a handoff. It is `offered` before launch and `acknowledged`
+  only by the exact line `ACK: <job id>` in a research reply, or by the coordinator's own checkpoint for
+  an edit job. A research reply without the ACK is `uncertain`.
 - No recursion: refuses inside a worker or a coordinated run; the worker env marks both.
 - `drain` runs ready jobs one after another, so a finished job starts the next one at once. It ends in a
-  named state: `empty`, `blocked`, `quota` (known limit), `quota_unknown` or `busy`.
+  named state: `empty`, `waiting` (a direct worker still runs), `blocked`,
+  `quota` (known limit), `quota_unknown` or `busy`.
 - A research job stopped by a confirmed Claude limit becomes `quota_wait` and is retried once after the
   reset. Edit jobs never take that path.
 - No timers: run `tick` or `drain` yourself, or from your own scheduler.
@@ -60,6 +72,7 @@ import re
 import shlex
 import shutil
 import signal
+import stat
 import subprocess
 import sys
 import tempfile
@@ -92,14 +105,17 @@ DEPTH_ENV = 'CROSSTALK_RUN_DEPTH'
 TOOLS = ('Read', 'Grep', 'Glob')
 FORBIDDEN = ('--dangerously-skip-permissions', '--allow-dangerously-skip-permissions', 'bypassPermissions',
              'acceptEdits', '--add-dir', 'Bash', 'Edit', 'Write')
-STATUSES = ('pending', 'running', 'paused', 'quota_wait', 'done', 'failed', 'uncertain')
-TYPES = ('research', 'edit')
+STATUSES = ('pending', 'running', 'watching', 'paused', 'quota_wait', 'done', 'failed', 'uncertain')
+TYPES = ('research', 'edit', 'direct')
 SKIP_ENV = 'CROSSTALK_CLAUDE_SKIP_PERMISSIONS'
 RETRY_BUFFER = 120                      # seconds after a known reset before the one research retry
 RECHECK = 900                           # seconds before a capacity pause with no known reset is looked at again
 DRAIN_MAX = 12                          # jobs per drain
 LIMIT_TEXT = "You've hit your 5-hour limit"
 CHECK_MAX = 1000                        # characters in an edit job's check command
+RESULT_MAX = 1024 * 1024                # bytes in a direct worker's result file
+RESULT_WORD = re.compile(r'(DONE|BLOCKED|FAILED)(?![\w-])')
+NOTICE_TRIES = 3                        # delivery attempts for one completion notice
 
 
 class Refused(Exception):
@@ -235,6 +251,154 @@ def read_snapshot():
         return None
 
 
+# ---------- direct workers: watched, never started or signalled ----------
+
+def probe(pid):
+    """('alive', start time) | ('gone', None) | ('unknown', None). The start time tells a reused pid apart.
+    Read in UTC, so a time zone change never looks like a new process."""
+    try:
+        r = subprocess.run(['ps', '-o', 'stat=', '-o', 'lstart=', '-p', str(int(pid))], capture_output=True,
+                           text=True, timeout=10, env=dict(os.environ, LC_ALL='C', TZ='UTC'))
+    except (OSError, subprocess.SubprocessError, ValueError):
+        return 'unknown', None
+    flags, _, start = r.stdout.strip().partition(' ')
+    if r.returncode == 0 and start.strip():
+        return ('gone', None) if flags.startswith('Z') else ('alive', ' '.join(start.split()))
+    try:
+        os.kill(int(pid), 0)                    # signal 0 only asks whether the process exists
+    except ProcessLookupError:
+        return 'gone', None
+    except (OSError, OverflowError):
+        pass
+    return 'unknown', None
+
+
+def file_mark(st):
+    return [st.st_ino, st.st_size, st.st_mtime_ns]
+
+
+def check_result_path(path):
+    """(absolute path, mark of a file already there or None) for `add --result`."""
+    p = Path(path or '').expanduser()
+    if not path or not p.is_absolute():
+        raise Refused('direct jobs need --result with an absolute path')
+    try:
+        folder = p.parent.stat()
+    except OSError:
+        raise Refused(f'the result folder {p.parent} does not exist')
+    if not p.parent.is_dir() or folder.st_uid != os.getuid():
+        raise Refused(f'the result folder {p.parent} must be a folder you own')
+    try:
+        st = p.lstat()
+    except FileNotFoundError:
+        return p, None
+    if not stat.S_ISREG(st.st_mode):
+        raise Refused(f'{p} must be a regular file, not a link, folder or device')
+    return p, file_mark(st)
+
+
+def read_result(job):
+    """(status, note) from a finished direct worker's result file. Only the first word is used."""
+    try:
+        fd = os.open(job['result'], os.O_RDONLY | os.O_NOFOLLOW | os.O_NONBLOCK)
+    except FileNotFoundError:
+        return 'uncertain', 'worker ended without a result file'
+    except OSError:
+        return 'uncertain', 'worker ended; its result file is a link or unreadable'
+    with os.fdopen(fd, 'rb') as fh:
+        st = os.fstat(fh.fileno())
+        if not stat.S_ISREG(st.st_mode) or st.st_uid != os.getuid():
+            return 'uncertain', 'worker ended; its result is not a regular file you own'
+        if file_mark(st) == job.get('result_before'):
+            return 'uncertain', 'worker ended; the result file is older than the job and unchanged'
+        if st.st_size > RESULT_MAX:
+            return 'uncertain', f'worker ended; its result is over {RESULT_MAX} bytes'
+        try:
+            text = fh.read(RESULT_MAX).decode('utf-8', 'replace')
+        except OSError:
+            return 'uncertain', 'worker ended; its result file is unreadable'
+    first = next((ln.strip() for ln in text.splitlines() if ln.strip()), '')
+    word = RESULT_WORD.match(first)
+    if not word:
+        return 'uncertain', 'worker ended; its result does not start with DONE, BLOCKED or FAILED'
+    if word.group(1) == 'DONE':
+        return 'done', 'worker ended and reported DONE'
+    return 'failed', f'worker ended and reported {word.group(1)}'
+
+
+def check_direct(data):
+    """Settle direct workers that ended. Changes `data` only; the caller saves before anything is said.
+    Returns the settled ids. A process that can't be inspected stays `watching`."""
+    settled = []
+    for j in data['jobs']:
+        if j['status'] != 'watching':
+            continue
+        state, start = probe(j['pid'])
+        if state == 'unknown' or (state == 'alive' and start == j['pid_start']):
+            continue
+        status, note = read_result(j)
+        j.update(status=status, note=note, finished_at=time.time(), notice='pending', notice_tries=0)
+        settled.append(j['id'])
+    return settled
+
+
+def watchers(data, cwd=None):
+    return [j for j in data['jobs'] if j['status'] == 'watching' and (cwd is None or j['cwd'] == cwd)]
+
+
+def direct_deps(job, data):
+    """Finished direct workers this job takes over from."""
+    return [d for d in data['jobs'] if d['id'] in job.get('deps', []) and job_type(d) == 'direct']
+
+
+def route(data, jid, snap, now, min_left):
+    """Where each job that depends on `jid` goes now: one line each, naming the agent or the action needed.
+    Claude is the only agent the queue can start."""
+    ready, blocked = candidates(data)
+    ready, why_not, out = {j['id'] for j in ready}, dict(blocked), []
+    for j in data['jobs']:
+        if jid not in j.get('deps', []) or j['status'] != 'pending':
+            continue
+        why = why_not.get(j['id'])
+        if not j.get('ready'):
+            why = f'not approved; `ready {j["id"]}` to allow it'
+        elif j['id'] in ready:
+            if job_type(j) == 'edit':
+                why = preflight_edit(j, now, data)[1]
+            if not why:
+                floor = max(min_left, MIN_LEFT) if job_type(j) == 'edit' else min_left
+                state, reason, _at = quota_state(snap, now, floor)
+                if state == 'quota_unknown':
+                    out.append(f'{j["id"]} goes to claude once its usage is known ({reason})')
+                    continue
+                why = None if state == 'ok' else f'Claude has no capacity, {reason}'
+        out.append(f'{j["id"]} blocked: {why}' if why else f'{j["id"]} goes to claude')
+    return out
+
+
+def deliver(q, data, say, snap, now, min_left):
+    """Send saved completion notices. Called with the lock held, so two drains can't send the same one. Each
+    attempt is saved first: a crash or a failed alert is retried, at most NOTICE_TRIES times in all."""
+    for j in data['jobs']:
+        if j.get('notice') != 'pending':
+            continue
+        if j.get('notice_tries', 0) >= NOTICE_TRIES:
+            j['notice'] = 'undelivered'
+            q.save(data)
+            continue
+        j['notice_tries'] = j.get('notice_tries', 0) + 1
+        q.save(data)
+        nxt = route(data, j['id'], snap, now, min_left)
+        text = f'{j["id"]} {j["status"]}' + (f': {j["note"]}' if j['status'] != 'done' else '')
+        try:
+            sent = say(text + '. ' + ('; '.join(nxt) if nxt else 'No follow-up job is queued')) is not False
+        except Exception:
+            sent = False
+        if sent:
+            j['notice'] = 'sent'
+            q.save(data)
+
+
 # ---------- selection ----------
 
 def job_type(job):
@@ -273,12 +437,25 @@ def select(data):
 
 # ---------- research worker ----------
 
-def prompt_for(job):
+def ack_line(job):
+    return f'ACK: {job["id"]}'
+
+
+def acknowledged(job, text):
+    return any(ln.strip() == ack_line(job) for ln in (text or '').splitlines())
+
+
+def prompt_for(job, handoff=()):
+    took = ''.join(f'Handoff: direct worker {d["id"]} ended and reported DONE. That is its own claim, not a '
+                   f'verified fact. Its goal was: {d["goal"]}\n' for d in handoff)
+    if took:
+        took += (f'If you take over this job, start your final reply with the exact line `{ack_line(job)}` on its '
+                 'own line. Without it the handoff does not count. If you cannot, reply `BLOCKED: <reason>`.\n')
     return ('You are a read-only local research worker started by ready_queue.\n'
             'Rules: use only Read, Grep and Glob inside the current directory. Do not modify, create or '
             'delete files, run commands, use the network, or start or delegate to other agents. '
             'Reply with a concise findings report citing file paths.\n\n'
-            f'Job id: {job["id"]}\nGoal: {job["goal"]}\n')
+            f'Job id: {job["id"]}\nGoal: {job["goal"]}\n{took}')
 
 
 def claude_bin():
@@ -289,8 +466,8 @@ def claude_bin():
     return found
 
 
-def build_argv(binary, job, mcp_path):
-    argv = [binary, '-p', prompt_for(job),
+def build_argv(binary, job, mcp_path, handoff=()):
+    argv = [binary, '-p', prompt_for(job, handoff),
             '--permission-mode', 'plan',
             '--tools', ','.join(TOOLS),
             '--allowedTools', *TOOLS,
@@ -468,6 +645,12 @@ def preflight_edit(job, now, data=None):
         return None, ('project is not listed exactly in ~/.config/crosstalk/trusted-executors '
                       '(owner-only); edit jobs run only in trusted projects')
     for other in (data or {}).get('jobs', []):
+        if other['status'] == 'watching' and other['cwd'] == job['cwd']:
+            return None, f'direct worker {other["id"]} (pid {other["pid"]}) is still working in this project'
+        if (other['status'] == 'uncertain' and job_type(other) == 'direct' and other.get('ready')
+                and other['cwd'] == job['cwd']):
+            return None, (f'direct worker {other["id"]} may have left partial edits in this project; inspect them, '
+                          f'then `pause {other["id"]}`')
         if (other['id'] != job['id'] and other['status'] == 'uncertain' and other.get('ready')
                 and job_type(other) == 'edit' and other['cwd'] == job['cwd']):
             return None, (f'{other["id"]} left uncertain edits in this project; inspect them, then '
@@ -586,10 +769,11 @@ def _tick(q, data, snapshot, runner, binary, timeout, min_left, now, dry_run, co
         if j['status'] == 'running':          # crash or kill mid-flight: never replay blindly
             j.update(status='uncertain', note='found running at next tick; result unknown')
             recovered.append(j['id'])
-    if recovered:
+    settled = check_direct(data)
+    if recovered or (settled and not dry_run):
         q.save(data)
     ready, blocked = candidates(data)
-    res = {'ran': None, 'recovered': recovered, 'blocked': blocked, 'failed': []}
+    res = {'ran': None, 'recovered': recovered, 'settled': settled, 'blocked': blocked, 'failed': []}
     chosen, action, waits = None, None, []
     for job in ready:
         cwd = Path(job['cwd'])
@@ -646,12 +830,14 @@ def _tick(q, data, snapshot, runner, binary, timeout, min_left, now, dry_run, co
     binary = binary or claude_bin()
     if not q.mcp.exists():
         write_private(q.mcp, '{"mcpServers": {}}\n')
-    argv = build_argv(binary, job, q.mcp)
+    handoff = direct_deps(job, data)
+    argv = build_argv(binary, job, q.mcp, handoff)
     if dry_run:
         res.update(reason='dry run', would_run=job['id'], argv=argv)
         return res
     started = time.time()
     job.update(status='running', started_at=started, attempts=job.get('attempts', 0) + 1)
+    offer(job, handoff)
     q.save(data)                                # committed before launch: no replay after a crash
     r = runner(argv, Path(job['cwd']), timeout)
     if r['timeout'] or r['error']:
@@ -660,14 +846,24 @@ def _tick(q, data, snapshot, runner, binary, timeout, min_left, now, dry_run, co
         status = 'done'
     else:
         status = 'failed'
+    note = r['error'] or (f'exit {r["code"]}' if status == 'failed' else '')
+    if handoff and acknowledged(job, r['out']):
+        job['handoff'].update(state='acknowledged', at=time.time())
+    elif handoff and status == 'done':
+        status, note = 'uncertain', f'the reply has no `{ack_line(job)}` line, so the handoff was not accepted'
     report = q.reports / f'{job["id"]}-{int(started)}.md'
     write_private(report, render_report(job, r, status, started))
-    job.update(status=status, finished_at=time.time(), report=str(report),
-               note=r['error'] or (f'exit {r["code"]}' if status == 'failed' else ''))
+    job.update(status=status, finished_at=time.time(), report=str(report), note=note)
     q.save(data)
     add_digest(q, data, job, r['out'])
     res.update(ran=job['id'], status=status, report=str(report))
     return res
+
+
+def offer(job, handoff):
+    job.pop('handoff', None)
+    if handoff:
+        job['handoff'] = {'from': [d['id'] for d in handoff], 'to': 'claude', 'state': 'offered', 'at': time.time()}
 
 
 def _run_edit(q, data, job, action, res, timeout, dry_run, coord_runner):
@@ -679,10 +875,14 @@ def _run_edit(q, data, job, action, res, timeout, dry_run, coord_runner):
     started = time.time()
     job.update(status='running', started_at=started if not resume else job.get('started_at', started),
                attempts=job.get('attempts', 0) + 1, not_before=None)
+    if not resume:
+        offer(job, direct_deps(job, data))
     q.save(data)                                # committed before launch: no replay after a crash
     verify_coord_argv(argv, job, resume)        # last check of the exact argv about to run
     r = coord_runner(argv, q.dir, timeout)      # cwd: the private dir; the project comes from --project
     status, note, extra = classify_edit(job, r, started if not resume else (job.get('started_at') or started))
+    if job.get('handoff') and extra.get('run_created_at'):      # the coordinator's checkpoint is the evidence
+        job['handoff'].update(state='acknowledged', at=time.time())
     report = q.reports / f'{job["id"]}-{int(started)}.md'
     write_private(report, render_report(job, r, status, started, argv=argv, note=note))
     job.update(status=status, finished_at=time.time(), report=str(report), note=note, **extra)
@@ -714,9 +914,11 @@ def add_digest(q, data, job, output):
 
 def recover(q, snap, now):
     """Called with the queue lock held, so no tick is alive. Returns (data, notes).
-    running -> uncertain (never replayed). Read-only research stopped by a confirmed Claude limit ->
+    Direct workers that ended are settled. running -> uncertain (never replayed).
+    Read-only research stopped by a confirmed Claude limit ->
     quota_wait, retried once after the reset. Edit jobs are never retried here."""
-    data, notes, dirty = q.load(), [], False
+    data, notes = q.load(), []
+    dirty = bool(check_direct(data))
     for j in data['jobs']:
         if j['status'] == 'running':
             j.update(status='uncertain', note='found running with no live tick; result unknown')
@@ -782,13 +984,16 @@ def quota_state(snap, now, min_left):
 
 def idle_state(data, blocked, now):
     """(state, detail, next time) when no job can be dispatched: quota only when every unfinished job is
-    waiting for a reset; blocked when something needs a person; otherwise empty."""
+    waiting for a reset; waiting while a direct worker runs; blocked when something needs a person;
+    otherwise empty."""
     waits = {j['id']: j.get('retry_after') or j.get('not_before') or j.get('recheck_at') for j in data['jobs']
              if j.get('ready') and (j['status'] == 'quota_wait' or (
                  j['status'] == 'paused' and (j.get('not_before') or j.get('recheck_at') or 0) > now))}
     by_id = {j['id']: j for j in data['jobs']}
-    held, grew = set(waits), True
-    while grew:                                  # jobs whose unmet deps all wait for quota wait too
+    live = watchers(data)
+    held, grew = set(waits) | {w['id'] for w in live}, True
+    held |= {jid for jid, _why in blocked if job_type(by_id[jid]) == 'edit' and watchers(data, by_id[jid]['cwd'])}
+    while grew:                                  # jobs whose unmet deps all wait are waiting too
         grew = False
         for jid, _why in blocked:
             unmet = [d for d in by_id[jid].get('deps', []) if by_id.get(d, {}).get('status') != 'done']
@@ -799,8 +1004,11 @@ def idle_state(data, blocked, now):
              if j.get('ready') and j['status'] in ('failed', 'uncertain')]
     stuck += [f'{jid}: {why}' for jid, why in blocked if jid not in held]
     at = min(waits.values()) if waits else None
+    watching = ', '.join(f'{w["id"]} (pid {w["pid"]})' for w in live)
     if stuck:
-        return 'blocked', '; '.join(stuck), at
+        return 'blocked', '; '.join(stuck) + (f'; still running: {watching}' if live else ''), at
+    if live:
+        return 'waiting', f'direct worker still running: {watching}', at
     if waits:
         return 'quota', f'{", ".join(sorted(waits))} waiting for capacity until {hhmm(at)}', at
     off = [j['id'] for j in data['jobs'] if j['status'] == 'pending' and not j.get('ready')]
@@ -835,6 +1043,8 @@ def drain(q, snapshot=read_snapshot, refresh=None, notify=None, min_left=MIN_LEF
         try:
             with q.lock():
                 data, notes = recover(q, snap, t)
+                if notify:                       # without a callback the notice stays saved for one that has it
+                    deliver(q, data, notify, snap, t, min_left)
         except Refused as e:
             if 'locked' not in str(e):
                 raise
@@ -881,7 +1091,7 @@ def render_report(job, r, status, started, argv=None, note=''):
 
 # ---------- edits ----------
 
-def add_job(q, jid, goal, cwd, deps=(), ready=False, type='research', check=None):
+def add_job(q, jid, goal, cwd, deps=(), ready=False, type='research', check=None, pid=None, result=None):
     if not ID_RE.match(jid or ''):
         raise Refused('id must match [A-Za-z0-9][A-Za-z0-9_.-]{0,63}')
     if type not in TYPES:
@@ -900,6 +1110,16 @@ def add_job(q, jid, goal, cwd, deps=(), ready=False, type='research', check=None
                           'edit jobs run only in trusted projects')
     elif check:
         raise Refused('--check applies only to --type edit')
+    if type == 'direct':
+        if pid is None or int(pid) <= 1:
+            raise Refused('direct jobs need --pid of a worker that is already running')
+        result, before = check_result_path(result)
+        state, start = probe(pid)
+        if state != 'alive':
+            raise Refused(f'pid {pid} is {"not running" if state == "gone" else "not inspectable"}; '
+                          'a direct job records a worker that is already running')
+    elif pid is not None or result is not None:
+        raise Refused('--pid and --result apply only to --type direct')
     with q.lock():
         data = q.load()
         if any(j['id'] == jid for j in data['jobs']):
@@ -911,6 +1131,9 @@ def add_job(q, jid, goal, cwd, deps=(), ready=False, type='research', check=None
                'deps': deps, 'status': 'pending', 'added_at': time.time()}
         if type == 'edit':
             job['check'] = check
+        if type == 'direct':                    # `ready` only means its outcome still needs attention
+            job.update(status='watching', ready=True, pid=int(pid), pid_start=start, result=str(result),
+                       result_before=before)
         data['jobs'].append(job)
         q.save(data)
 
@@ -920,6 +1143,9 @@ def set_field(q, jid, **kw):
         data = q.load()
         j = find(data, jid)
         if 'status' in kw:
+            if job_type(j) == 'direct':
+                raise Refused(f'{jid} is a direct worker; the queue never starts or replays it. Start a new worker '
+                              'yourself and add it under a new id')
             if j['status'] not in ('failed', 'uncertain'):
                 raise Refused(f'{jid} is {j["status"]}; only failed or uncertain jobs can be requeued')
             j.pop('note', None)
@@ -943,6 +1169,14 @@ def job_action(job, data, now=None):
     """One actionable line per job for `status`."""
     now = now or time.time()
     st, jid = job['status'], job['id']
+    if job_type(job) == 'direct':
+        told = {'pending': ' · alert not sent yet', 'undelivered': ' · alert could not be delivered'}.get(
+            job.get('notice'), '')
+        if st == 'watching':
+            return f'worker running (pid {job["pid"]}); its result goes to {job["result"]}'
+        if st == 'done':
+            return f'done -> {job["result"]}{told}'
+        return f'{job.get("note")}; inspect {job["result"]} and the project, then `pause {jid}`{told}'
     if st == 'done':
         return 'done' + (f' -> {job["report"]}' if job.get('report') else '')
     if st == 'running':
@@ -971,6 +1205,9 @@ def print_status(q, out=print, now=None):
     now = now or time.time()
     for j in data['jobs']:
         out(f'{j["id"]:<20} {job_type(j):<8} {j["status"]:<9} {job_action(j, data, now)}')
+        h = j.get('handoff')
+        if h:
+            out(f'{"":<20} handoff from {", ".join(h["from"])} to {h["to"]}: {h["state"]}')
         if j['status'] == 'done' and j.get('digest'):
             out(f'{"":<20} local summary, unverified: {j["digest"]}')
     lt = data.get('last_tick')
@@ -994,12 +1231,16 @@ def main(argv=None):
     ap.add_argument('--dir', help='private state dir (default: see module docstring)')
     sub = ap.add_subparsers(dest='cmd', required=True)
     sub.add_parser('init', help='create an empty private queue (opt-in)')
-    a = sub.add_parser('add', help='add an explicit research job, or a trusted edit job (--type edit)')
+    a = sub.add_parser('add', help='add a research job, a trusted edit job, or a direct worker to watch')
     a.add_argument('--id', required=True)
     a.add_argument('--goal', required=True)
     a.add_argument('--cwd', required=True)
     a.add_argument('--type', choices=TYPES, default='research',
-                   help='research (read-only, default) or edit (trusted project, coordinated runner)')
+                   help='research (read-only, default), edit (trusted project, coordinated runner) or direct '
+                        '(a worker that is already running; only watched)')
+    a.add_argument('--pid', type=int, help='direct jobs: process id of the running worker')
+    a.add_argument('--result', help='direct jobs: absolute path of the file the worker writes; its first word must '
+                                    'be DONE, BLOCKED or FAILED')
     a.add_argument('--check', help='edit jobs: your independent check argv, e.g. "python3 -m pytest -q"')
     a.add_argument('--dep', action='append', default=[])
     a.add_argument('--ready', action='store_true')
@@ -1020,7 +1261,8 @@ def main(argv=None):
         if args.cmd == 'init':
             print(('created ' if init(q) else 'exists ') + str(q.path))
         elif args.cmd == 'add':
-            add_job(q, args.id, args.goal, args.cwd, args.dep, args.ready, type=args.type, check=args.check)
+            add_job(q, args.id, args.goal, args.cwd, args.dep, args.ready, type=args.type, check=args.check,
+                    pid=args.pid, result=args.result)
             print(f'added {args.id} ({args.type})')
         elif args.cmd in ('ready', 'pause'):
             set_field(q, args.id, ready=args.cmd == 'ready')
@@ -1045,6 +1287,8 @@ def main(argv=None):
             r = tick(q, timeout=args.timeout, min_left=args.min_left, dry_run=args.dry_run)
             for jid in r['recovered']:
                 print(f'uncertain: {jid} (was running; not replayed — `requeue {jid}` after review)')
+            for jid in r.get('settled', []):
+                print(f'direct worker ended: {jid} (see `status`)')
             for jid in r.get('failed', []):
                 print(f'failed: {jid} (cwd is not a directory)')
             for jid in r.get('adopted', []):
