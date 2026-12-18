@@ -1,0 +1,68 @@
+# Ready queue (`scripts/ready_queue.py`)
+
+Status: implemented and tested offline, December 18, 2026. Tests use a fake runner, a fake coordinator and a fake `claude` executable. No live agent call was made.
+
+An opt-in, private queue of explicit local jobs. Each `tick` runs at most one job and then exits. `drain` keeps going until no job can start. There is no timer: run either one yourself or from your own scheduler. Nothing is read from Markdown.
+
+```sh
+Q=scripts/ready_queue.py
+python3 $Q init
+python3 $Q add --id scan --goal "List TODOs in src/" --cwd ~/code/app --ready                  # research (default)
+python3 $Q add --id fix --type edit --goal "Fix the parser offset bug" --cwd ~/code/app \
+        --check "python3 -m pytest -q tests/test_parser.py" --ready                           # trusted edit
+python3 $Q tick --dry-run      # shows the exact argv; changes nothing
+python3 $Q tick
+python3 $Q drain               # run ready jobs one after another until none can start
+python3 $Q status              # one action per job, the last tick and the next eligible time
+```
+
+## Job types
+
+| | `research` (default) | `edit` (explicit `--type edit`) |
+|---|---|---|
+| Runs | `claude -p` in plan mode, Read/Grep/Glob only, empty MCP config | `crosstalk run <goal> --project <cwd> --lead claude --direct --no-parallel --no-wake --check <argv>` |
+| Project | any directory | must be listed **exactly** in `~/.config/crosstalk/trusted-executors` (owner-only file; no parent or child match). `CROSSTALK_CLAUDE_SKIP_PERMISSIONS` never grants trust |
+| Check | none | required independent check argv, run by the coordinator without a shell after each write step |
+| `done` when | exit 0 with a nonempty report | the checkpoint is `done`, saved the job's exact check, and every write step passed it |
+
+Edit jobs:
+
+- **Coordinated runner only.** The queue builds the argv, then checks the argv it is about to run independently: it must start the coordinator, match the job's goal, project and check, include `--lead claude --direct --no-wake`, and contain none of `--fresh`, `--continue-interrupted`, `--answer`, `--wake`, `--wake-at` or a permission bypass flag. The runner's working directory is the private queue directory, not the project.
+- **Permission bypass** happens only inside the coordinator, for Claude write steps in a trusted project (`permissions.trusted_project`). The queue never passes the bypass flag and strips `CROSSTALK_CLAUDE_SKIP_PERMISSIONS` and `CROSSTALK_RUN_DEPTH` from the runner's environment. It sets `READY_QUEUE_WORKER=1`, so agents can't tick the queue. The coordinator sets `CROSSTALK_RUN_DEPTH=1` for its agents, so they can't start nested runs.
+- **Locks and checkpoints.** A job is skipped while a live coordinated run (`lock`) or an armed wake (`wake.lock`) holds its project. It is also skipped when the project has an unfinished checkpoint that isn't this job's own capacity pause. Stale locks (dead pid) don't block.
+- **No uncertain replays.** A crash, timeout or launch error makes a job `uncertain`. So does a checkpoint left interrupted, unverified, BLOCKED or not paused for capacity, as well as a finished run without a passing independent check. The queue never resumes those. Inspect the project and `crosstalk status`, then `requeue ID`. A requeued edit job starts a new run and never adopts the old checkpoint.
+- **Capacity pauses.** When the coordinator pauses cleanly for capacity (passing `wake.check_checkpoint`), the job becomes `paused`, with `not_before` set to the known reset when the checkpoint records one. A later tick runs `crosstalk resume --project <cwd> --check <argv>` only if the checkpoint is still the job's own (same `created_at`) and still safe. If someone finished that run outside the queue, the next tick verifies the checkpoint instead of rerunning anything.
+
+- **One writer.** Jobs run one at a time. An `uncertain` edit job also blocks other edit jobs in its project until you `requeue` it or `pause` it after review. The queue can't see an interactive session editing the same project, so don't approve edit jobs while one is.
+- **Timeouts stop everything.** The worker runs in its own process group. On timeout the whole group is interrupted and then killed, so an agent can't keep editing after its job is marked `uncertain`.
+
+## Drain
+
+`drain` starts the next eligible job as soon as one finishes, up to 12 jobs. It always ends in a named state, saved in the queue and shown by `status`:
+
+| State | Meaning | What to do |
+|---|---|---|
+| `empty` | no approved jobs left; unapproved ones are listed | add or approve work |
+| `blocked` | a job failed, is uncertain, or can't start (trust, lock, checkpoint, deps) | fix the named cause |
+| `quota` | a known Claude limit or reserve; the reset time is shown when known | nothing, drain again after the reset |
+| `quota_unknown` | usage is stale or missing | refresh usage |
+| `busy` | another tick holds the queue | nothing |
+| `ready` | the 12-job limit was reached | drain again |
+
+- A research job that fails with Claude's 5-hour limit message, while usage confirms the limit, becomes `quota_wait`. It is retried once, two minutes after the reset. Edit jobs never take this path.
+- A capacity pause with no known reset is looked at again after 15 minutes.
+- A job left `running` by a crash becomes `uncertain` and is never replayed.
+- Your scheduler can pass `refresh` and `notify` callbacks to `ready_queue.drain()`. `refresh` is called only when a job could start and usage is stale. `notify` is called when a job finishes or the state changes, not on every timer firing.
+
+## Scheduling and status
+
+- Blocked jobs (deps, untrusted project, locked project, unsafe or foreign checkpoint, waiting for a reset) are reported and skipped, and the tick moves on to the next ready job. Other projects keep moving.
+- The Claude quota gate is unchanged. Dispatch needs a known, fresh 5-hour window above `--min-left` (default 10%) and a known weekly window above 0%. Edit jobs always keep at least 10% of the 5-hour window, the reserve the coordinator protects, even with a lower `--min-left`.
+- Every non-dry tick saves `last_tick` in the queue state: what ran or why it idled, blocked jobs, and `next_eligible_at`. That time is the known Claude reset (weekly when the weekly window is used up, else the 5-hour one), or the earliest `not_before` of a paused job. When no time is known, it says `unknown` with the action to take. It never guesses.
+- `status` prints one actionable line per job (for example `` not ready: `ready b` to allow it ``, `blocked: a coordinated run holds this project (pid 4242); waiting for it`, or `` ...; inspect, then `requeue fix` ``).
+
+## Limits
+
+- A tick holds the queue lock while its job runs (up to `--timeout`, default 1800 s), so ticks are serial and `add`, `ready`, `pause` and `requeue` are refused until it ends.
+- Edit jobs always use Claude as the direct lead. Coordinator behavior inside the run (capacity, fallback, pauses) is the coordinator's. See the README section "Coordinated runs".
+- No live edit job has been run through the queue yet.

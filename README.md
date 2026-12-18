@@ -244,6 +244,10 @@ codex exec --sandbox read-only|workspace-write -C <project> --color never -o <tm
 - The checkpoint is stored in `${CROSSTALK_STATE_DIR:-${XDG_STATE_HOME:-~/.local/state}/crosstalk}/runs/<project>-<hash>/state.json`. Writes are atomic, the file is 0600 in a 0700 directory, and it sits outside the repo. It holds the goal, lead and owner, steps with bounded summaries and verification notes, the next action and the last 40 decisions. It never stores transcripts. `--fresh` archives an unfinished run and starts over.
 - Environment overrides: `CROSSTALK_CODEX_BIN`, `CROSSTALK_CLAUDE_BIN`, and `CROSSTALK_STEP_TIMEOUT` (seconds, default 3600).
 
+### Ready queue (opt-in)
+
+`scripts/ready_queue.py` runs one explicit job per `tick`, or every ready job in turn with `drain`. It supports read-only research jobs and trusted local edit jobs (`--type edit`). Edit jobs always go through `crosstalk run` with your independent `--check`, respect project locks and checkpoints, never replay uncertain work, and record the next eligible time. `drain` says whether it stopped because the queue is empty, blocked or out of quota. See [docs/ready-queue.md](docs/ready-queue.md).
+
 ### Limits
 
 - Role rules (read-only, no delegation) are enforced only by the CLI permission modes and the depth guard. Nothing inspects what the agents actually do.

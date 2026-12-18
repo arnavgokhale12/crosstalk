@@ -1,26 +1,52 @@
 #!/usr/bin/env python3
-"""ready_queue: an opt-in, private queue of explicit read-only local research jobs.
+"""ready_queue: an opt-in, private queue of explicit local jobs, one per `tick`.
 
-Separate from `crosstalk run` and its checkpoints: a paused coordinator never stalls this queue.
-Each `tick` runs at most one ready job through
+Two explicit job types (chosen with `add --type`; a job without a type is `research`):
 
-    claude -p <prompt> --permission-mode plan --tools Read,Grep,Glob
-           --allowedTools Read Grep Glob --strict-mcp-config --mcp-config <empty.json>
+research  Read-only research through
+              claude -p <prompt> --permission-mode plan --tools Read,Grep,Glob
+                     --allowedTools Read Grep Glob --strict-mcp-config --mcp-config <empty.json>
+          with no dangerous flags.
+edit      A local edit job in a trusted project. Always runs through the coordinated runner
+              crosstalk run <goal> --project <cwd> --lead claude --direct --no-parallel --no-wake
+                                   --check <your argv>
+          (or `crosstalk resume --project <cwd> --check <argv>` for its own safe capacity pause).
+          Requirements, checked at `add` and again before every dispatch:
+          - the cwd is listed exactly (no parent/child match) in the owner-only trust file
+            ~/.config/crosstalk/trusted-executors; environment overrides never count;
+          - an explicit independent check argv (`--check "python3 -m pytest -q"`), run by the
+            coordinator without a shell after each write step; the job is `done` only when the
+            checkpoint shows every write step passed that exact check;
+          - no live coordinated run (project lock), no armed wake, and no unfinished checkpoint that
+            is not this job's own safe capacity pause. Interrupted, unverified or BLOCKED checkpoints
+            make the job `uncertain`; they are never resumed or replayed by the queue.
+          The queue never passes --dangerously-skip-permissions and strips
+          CROSSTALK_CLAUDE_SKIP_PERMISSIONS from the runner's environment: permission bypass happens only
+          inside the coordinator, for Claude write steps of a project in the trust file.
 
-with no dangerous flags. The only files written are the private queue state, lock, empty MCP config
-and reports, all under a 0700 directory outside every job's cwd and outside this repo.
+The only files written by the queue are the private queue state, lock, empty MCP config and reports,
+all under a 0700 directory outside every job's cwd and outside this repo. Edit jobs change their own
+project, through the coordinator, and nothing else.
 
 Rules:
 - Jobs are added explicitly (`add`); nothing is ever ingested from Markdown.
-- A job runs only when ready, pending, and all deps are `done`. Jobs with missing, failed or
-  uncertain deps are reported as blocked and skipped; independent jobs keep moving.
+- A job runs only when ready, pending (or paused for capacity, edit only), and all deps are `done`.
+  Blocked jobs (deps, untrusted project, locked project, unsafe checkpoint) are reported and skipped;
+  the tick advances to the next ready job, so other projects keep moving.
 - A job is marked `running` (atomically, under an exclusive lock) before the worker starts. A job
   found `running` at the next tick crashed mid-flight and becomes `uncertain`; it is never replayed
   automatically (`requeue ID` is the explicit user action). Timeouts and launch errors are `uncertain`.
 - Quota: crosstalk.usage.snapshot(). No dispatch when the Claude 5-hour window is unknown, expired,
   stale or at/below --min-left, or the weekly window is unknown, expired or at 0% left.
+- Never silently idle: every tick saves `last_tick` (reason, blocked jobs, next eligible time when it
+  is known) in the queue state; `status` prints it with one action per job. An unknown time is shown
+  as unknown, never guessed.
 - No recursion: refuses inside a worker or a coordinated run; the worker env marks both.
-- No timers: run `tick` yourself (or from your own scheduler) when you want one job to run.
+- `drain` runs ready jobs one after another, so a finished job starts the next one at once. It ends in a
+  named state: `empty`, `blocked`, `quota` (known limit), `quota_unknown` or `busy`.
+- A research job stopped by a confirmed Claude limit becomes `quota_wait` and is retried once after the
+  reset. Edit jobs never take that path.
+- No timers: run `tick` or `drain` yourself, or from your own scheduler.
 
 State dir: $READY_QUEUE_DIR, else $CROSSTALK_STATE_DIR/ready-queue,
 else ${XDG_STATE_HOME:-~/.local/state}/crosstalk/ready-queue.
@@ -31,7 +57,9 @@ import fcntl
 import json
 import os
 import re
+import shlex
 import shutil
+import signal
 import subprocess
 import sys
 import tempfile
@@ -44,6 +72,10 @@ try:
     from crosstalk import usage  # noqa: E402
 except Exception:  # pragma: no cover - the quota gate then treats every window as unknown
     usage = None
+try:
+    from crosstalk import orchestrate, permissions, wake  # noqa: E402
+except Exception:  # pragma: no cover - edit jobs then refuse to run
+    orchestrate = permissions = wake = None
 
 VERSION = 1
 ID_RE = re.compile(r'^[A-Za-z0-9][A-Za-z0-9_.-]{0,63}$')
@@ -56,7 +88,14 @@ DEPTH_ENV = 'CROSSTALK_RUN_DEPTH'
 TOOLS = ('Read', 'Grep', 'Glob')
 FORBIDDEN = ('--dangerously-skip-permissions', '--allow-dangerously-skip-permissions', 'bypassPermissions',
              'acceptEdits', '--add-dir', 'Bash', 'Edit', 'Write')
-STATUSES = ('pending', 'running', 'done', 'failed', 'uncertain')
+STATUSES = ('pending', 'running', 'paused', 'quota_wait', 'done', 'failed', 'uncertain')
+TYPES = ('research', 'edit')
+SKIP_ENV = 'CROSSTALK_CLAUDE_SKIP_PERMISSIONS'
+RETRY_BUFFER = 120                      # seconds after a known reset before the one research retry
+RECHECK = 900                           # seconds before a capacity pause with no known reset is looked at again
+DRAIN_MAX = 12                          # jobs per drain
+LIMIT_TEXT = "You've hit your 5-hour limit"
+CHECK_MAX = 1000                        # characters in an edit job's check command
 
 
 class Refused(Exception):
@@ -123,7 +162,10 @@ class Queue:
     def load(self):
         if not self.exists():
             raise Refused(f'no queue at {self.path}; run `init` first (opt-in)')
-        data = json.loads(self.path.read_text())
+        try:
+            data = json.loads(self.path.read_text())
+        except ValueError as e:
+            raise Refused(f'{self.path} is not valid JSON ({e}); restore it before dispatching')
         if data.get('version') != VERSION or not isinstance(data.get('jobs'), list):
             raise Refused(f'unrecognised queue format in {self.path}')
         return data
@@ -191,12 +233,19 @@ def read_snapshot():
 
 # ---------- selection ----------
 
-def select(data):
-    """(job or None, blocked [(id, reason)]) — first ready pending job whose deps are all done."""
+def job_type(job):
+    return job.get('type') or 'research'
+
+
+def candidates(data):
+    """(ready jobs in queue order, blocked [(id, reason)]). Ready: `ready`, pending (or an edit job
+    paused for capacity), and every dep `done`."""
     by_id = {j['id']: j for j in data['jobs']}
-    blocked = []
+    out, blocked = [], []
     for j in data['jobs']:
-        if j['status'] != 'pending' or not j.get('ready'):
+        if not j.get('ready'):
+            continue
+        if not (j['status'] == 'pending' or (j['status'] == 'paused' and job_type(j) == 'edit')):
             continue
         why = []
         for d in j.get('deps', []):
@@ -208,11 +257,17 @@ def select(data):
         if why:
             blocked.append((j['id'], ', '.join(why)))
             continue
-        return j, blocked
-    return None, blocked
+        out.append(j)
+    return out, blocked
 
 
-# ---------- worker ----------
+def select(data):
+    """(first ready job or None, dep-blocked) — kept for callers that only need the head of the queue."""
+    ready, blocked = candidates(data)
+    return (ready[0] if ready else None), blocked
+
+
+# ---------- research worker ----------
 
 def prompt_for(job):
     return ('You are a read-only local research worker started by ready_queue.\n'
@@ -247,89 +302,558 @@ def worker_env():
     env = dict(os.environ)
     env[WORKER_ENV] = '1'
     env[DEPTH_ENV] = env.get(DEPTH_ENV) or '1'
+    env.pop(SKIP_ENV, None)
     return env
+
+
+def stop_group(p, grace=10):
+    """Stop a child and everything in its process group. SIGINT first, so the coordinator can stop the
+    user's check and release its lock; then SIGKILL, so no agent keeps editing after a timeout."""
+    for sig, wait in ((signal.SIGINT, grace), (signal.SIGKILL, 5)):
+        with contextlib.suppress(OSError):
+            os.killpg(p.pid, sig)
+        with contextlib.suppress(subprocess.TimeoutExpired):
+            p.wait(timeout=wait)
+
+
+def _run(argv, cwd, timeout, env):
+    with tempfile.TemporaryFile('w+', errors='replace') as out, tempfile.TemporaryFile('w+', errors='replace') as err:
+        def result(code, why=None):
+            for fh in (out, err):
+                fh.seek(0)
+            return {'code': code, 'out': out.read(), 'err': err.read(), 'timeout': why == 'timeout', 'error': why}
+        try:
+            p = subprocess.Popen(argv, cwd=str(cwd), env=env, stdin=subprocess.DEVNULL, stdout=out, stderr=err,
+                                 start_new_session=True)
+        except OSError as e:
+            return result(None, str(e))
+        try:
+            return result(p.wait(timeout=timeout))
+        except subprocess.TimeoutExpired:
+            stop_group(p)
+            return result(None, 'timeout')
+        except BaseException:
+            stop_group(p)
+            raise
 
 
 def run_worker(argv, cwd, timeout):
     """{'code', 'out', 'err', 'timeout', 'error'}; never raises."""
-    try:
-        p = subprocess.run(argv, cwd=str(cwd), env=worker_env(), stdin=subprocess.DEVNULL,
-                           capture_output=True, text=True, timeout=timeout)
-        return {'code': p.returncode, 'out': p.stdout, 'err': p.stderr, 'timeout': False, 'error': None}
-    except subprocess.TimeoutExpired as e:
-        out = e.stdout.decode(errors='replace') if isinstance(e.stdout, bytes) else (e.stdout or '')
-        return {'code': None, 'out': out, 'err': '', 'timeout': True, 'error': 'timeout'}
-    except OSError as e:
-        return {'code': None, 'out': '', 'err': '', 'timeout': False, 'error': str(e)}
+    return _run(argv, cwd, timeout, worker_env())
 
+
+# ---------- edit jobs: trusted project, coordinated runner ----------
+
+COORD_CODE = 'import sys; from crosstalk import orchestrate; sys.exit(orchestrate.main(sys.argv[1:]))'
+COORD_FORBIDDEN = ('--dangerously-skip-permissions', '--allow-dangerously-skip-permissions', 'bypassPermissions',
+                   '--fresh', '--continue-interrupted', '--wake', '--wake-at', '--answer')
+
+
+def parse_check_argv(cmd):
+    """An explicit check command -> argv list (shlex, no shell). Refused when empty or malformed."""
+    if isinstance(cmd, (list, tuple)):
+        argv = list(cmd)
+    else:
+        cmd = (cmd or '').strip()
+        if not cmd or len(cmd) > CHECK_MAX:
+            raise Refused(f'edit jobs need --check "<argv>" (1..{CHECK_MAX} characters)')
+        try:
+            argv = shlex.split(cmd)
+        except ValueError as e:
+            raise Refused(f'--check: {e}')
+    if not argv or not all(isinstance(a, str) and a and '\0' not in a for a in argv):
+        raise Refused('--check must be a non-empty argv of non-empty strings')
+    return argv
+
+
+def is_trusted(cwd):
+    """Exact entry in the owner-only trust file; CROSSTALK_CLAUDE_SKIP_PERMISSIONS never counts."""
+    return bool(permissions and permissions.trusted_project(cwd))
+
+
+def coord_env():
+    """Environment for the coordinator: queue-worker marker set (no ticks from inside), no nesting marker
+    (the coordinator sets its own for its agents) and never the per-invocation bypass override."""
+    env = dict(os.environ)
+    env[WORKER_ENV] = '1'
+    env.pop(DEPTH_ENV, None)
+    env.pop(SKIP_ENV, None)
+    src = str(REPO / 'src')
+    env['PYTHONPATH'] = src + (os.pathsep + env['PYTHONPATH'] if env.get('PYTHONPATH') else '')
+    return env
+
+
+def run_coordinator(argv, cwd, timeout):
+    return _run(argv, cwd, timeout, coord_env())
+
+
+def build_coord_argv(job, resume=False):
+    check = shlex.join(parse_check_argv(job.get('check')))
+    if resume:
+        tail = ['resume', '--project', job['cwd'], '--check', check]
+    else:
+        tail = ['run', job['goal'], '--project', job['cwd'], '--lead', 'claude', '--direct',
+                '--no-parallel', '--no-wake', '--check', check]
+    argv = [sys.executable, '-c', COORD_CODE] + tail
+    verify_coord_argv(argv, job, resume)
+    return argv
+
+
+def verify_coord_argv(argv, job, resume):
+    """Independent check of the argv actually handed to the runner (not of how it was built)."""
+    if argv[:3] != [sys.executable, '-c', COORD_CODE]:
+        raise Refused('edit job argv must start the coordinated runner')
+    rest = argv[3:]
+    want = 'resume' if resume else 'run'
+    if not rest or rest[0] != want:
+        raise Refused(f'edit job argv must be `crosstalk {want}`')
+    opts = rest[1:] if resume else rest[2:]           # the goal is free text, never a flag
+    if not resume and rest[1] != job['goal']:
+        raise Refused('edit job argv goal does not match the job')
+    bad = sorted(set(opts) & set(COORD_FORBIDDEN))
+    if bad:
+        raise Refused(f'forbidden coordinator flags: {bad}')
+
+    def val(flag):
+        if opts.count(flag) != 1:
+            raise Refused(f'edit job argv needs exactly one {flag}')
+        i = opts.index(flag)
+        if i + 1 >= len(opts):
+            raise Refused(f'{flag} has no value')
+        return opts[i + 1]
+    if Path(val('--project')) != Path(job['cwd']):
+        raise Refused('edit job argv project does not match the job cwd')
+    if parse_check_argv(val('--check')) != list(job.get('check') or []):
+        raise Refused('edit job argv check does not match the job check')
+    if not resume:
+        if val('--lead') != 'claude' or '--direct' not in opts or '--no-wake' not in opts:
+            raise Refused('edit job runs need --lead claude --direct --no-wake')
+    return True
+
+
+def project_lock(cwd):
+    """pid of a live coordinated run or armed wake for this project, else None."""
+    if orchestrate is None:
+        return None
+    try:
+        d = orchestrate.run_dir(cwd)
+    except orchestrate.Refused:
+        return None
+    for name in ('lock', 'wake.lock'):
+        try:
+            pid = int(json.loads((d / name).read_text()).get('pid', 0))
+        except (OSError, ValueError, AttributeError, TypeError):
+            continue
+        if pid and orchestrate._alive(pid):
+            return (name, pid)
+    return None
+
+
+def unsafe_steps(st):
+    return [s for s in st.get('steps') or []
+            if s.get('state') in orchestrate.UNSAFE_STATES + ('blocked',)]
+
+
+def preflight_edit(job, now, data=None):
+    """('start'|'resume', None) when the job may be dispatched now; (None, reason) when blocked."""
+    if orchestrate is None or permissions is None:
+        return None, 'coordinator not importable'
+    if not job.get('check'):
+        return None, 'no independent check argv; edit jobs need one'
+    if not is_trusted(job['cwd']):
+        return None, ('project is not listed exactly in ~/.config/crosstalk/trusted-executors '
+                      '(owner-only); edit jobs run only in trusted projects')
+    for other in (data or {}).get('jobs', []):
+        if (other['id'] != job['id'] and other['status'] == 'uncertain' and other.get('ready')
+                and job_type(other) == 'edit' and other['cwd'] == job['cwd']):
+            return None, (f'{other["id"]} left uncertain edits in this project; inspect them, then '
+                          f'`requeue {other["id"]}` or `pause {other["id"]}`')
+    held = project_lock(job['cwd'])
+    if held:
+        what = 'a coordinated run' if held[0] == 'lock' else 'an armed wake'
+        return None, f'{what} holds this project (pid {held[1]}); waiting for it'
+    st = orchestrate.load_state(job['cwd'])
+    if st is None and (orchestrate.run_dir(job['cwd']) / 'state.json').exists():
+        return None, 'the project checkpoint is unreadable; inspect it with `crosstalk status`'
+    mine = bool(st and job.get('run_created_at') and st.get('created_at') == job['run_created_at'])
+    if job['status'] == 'paused':
+        if not mine:
+            return None, 'checkpoint changed since this job paused; review with `crosstalk status`'
+        if st.get('status') == 'done':
+            return 'adopt', None
+        nb = job.get('not_before')
+        if nb and nb > now:
+            return None, f'paused for capacity until {hhmm(nb)}'
+        if not nb and (job.get('recheck_at') or 0) > now:
+            return None, f'paused for capacity, reset unknown; looks again at {hhmm(job["recheck_at"])}'
+        try:
+            wake.check_checkpoint(job['cwd'])
+        except Exception as e:
+            return None, f'checkpoint is not safe to resume unattended: {e}'
+        return 'resume', None
+    if st and st.get('status') != 'done':
+        return None, (f'project has an unfinished coordinated run ({st.get("status")}: '
+                      f'{str(st.get("goal"))[:60]}); finish it with `crosstalk resume` first')
+    return 'start', None
+
+
+def classify_edit(job, r, started):
+    """(status, note, extra fields) from the runner result and the checkpoint the coordinator left."""
+    st = orchestrate.load_state(job['cwd'])
+    ours = bool(st and (st.get('created_at') or 0) >= started - 1 and st.get('goal') == job['goal']) or \
+        bool(st and job.get('run_created_at') and st.get('created_at') == job['run_created_at'])
+    extra = {'run_created_at': st.get('created_at')} if ours else {}
+    if r['timeout'] or r['error']:
+        return 'uncertain', f'coordinator {r["error"]}; edits may be partial: inspect, then `requeue`', extra
+    if not ours:
+        tail = (r['err'] or r['out'] or '').strip().splitlines()[-1:] or [f'exit {r["code"]}']
+        return 'failed', f'coordinator started no run: {tail[0][:200]}', extra
+    writes = [s for s in st.get('steps') or [] if s.get('kind', 'write') == 'write']
+    chk = st.get('check') or {}
+    same_check = chk.get('source') == 'user --check' and chk.get('argv') == list(job['check'])
+    if st.get('status') == 'done':
+        if not same_check:
+            return 'uncertain', 'run finished but its saved check differs from the job check', extra
+        if not writes:
+            return 'uncertain', 'run finished without a write step; the check never ran', extra
+        unverified = [s.get('title', '?') for s in writes
+                      if ((s.get('verification') or {}).get('check') or {}).get('status') != 'pass']
+        if unverified:
+            return 'uncertain', f'write steps without a passing independent check: {unverified[:3]}', extra
+        return 'done', f'{len(writes)} write step(s) passed the independent check', extra
+    if st.get('status') == 'paused':
+        try:
+            wake.check_checkpoint(job['cwd'])
+        except Exception as e:
+            return 'uncertain', f'paused, needs you: {str(e)[:240]}', extra
+        blocks = [b for b in (st.get('blocks') or {}).values() if isinstance(b, (int, float)) and b > time.time()]
+        extra['not_before'] = max(blocks) if blocks else None
+        extra['recheck_at'] = None if blocks else time.time() + RECHECK
+        return 'paused', f'paused for capacity: {str(st.get("pause_reason"))[:200]}', extra
+    return 'uncertain', f'checkpoint left {st.get("status")!r}; inspect with `crosstalk status`', extra
+
+
+def hhmm(ts):
+    return time.strftime('%Y-%m-%d %H:%M', time.localtime(ts)) if ts else 'unknown'
+
+
+# ---------- tick ----------
 
 def guard():
     if os.environ.get(WORKER_ENV) or os.environ.get(DEPTH_ENV):
         raise Refused('refusing to tick from inside a worker or coordinated run (no recursive delegation)')
 
 
+def quota_reset(snap, now):
+    """Known time the Claude gate can lift: the weekly reset when that window is used up, else the 5h
+    reset. None when unknown (never guessed)."""
+    if not isinstance(snap, dict):
+        return None
+    h5 = snap.get('claude') if isinstance(snap.get('claude'), dict) else {}
+    wk = snap.get('claude_wk') if isinstance(snap.get('claude_wk'), dict) else {}
+    if wk.get('pct') is not None and 100.0 - float(wk['pct']) <= 0 and (wk.get('resets_at') or 0) > now:
+        return wk['resets_at']
+    if h5.get('pct') is not None and (h5.get('resets_at') or 0) > now:
+        return h5['resets_at']
+    return None
+
+
 def tick(q, snapshot=read_snapshot, runner=run_worker, binary=None, timeout=TIMEOUT,
-         min_left=MIN_LEFT, now=None, dry_run=False):
+         min_left=MIN_LEFT, now=None, dry_run=False, coord_runner=run_coordinator):
     """Run at most one ready job. Returns a result dict; raises Refused on unsafe setup."""
     guard()
     with q.lock():
         data = q.load()
-        recovered = []
-        for j in data['jobs']:
-            if j['status'] == 'running':          # crash or kill mid-flight: never replay blindly
-                j.update(status='uncertain', note='found running at next tick; result unknown')
-                recovered.append(j['id'])
-        if recovered:
+        res = _tick(q, data, snapshot, runner, binary, timeout, min_left, now, dry_run, coord_runner)
+        if not dry_run:
+            data = q.load()
+            data['last_tick'] = {'at': time.time(), 'ran': res.get('ran'), 'status': res.get('status'),
+                                 'reason': res.get('reason', ''), 'blocked': [list(b) for b in res['blocked']],
+                                 'next_eligible_at': res.get('next_eligible_at'),
+                                 'next_eligible': res.get('next_eligible', '')}
             q.save(data)
-        job, blocked = select(data)
-        res = {'ran': None, 'recovered': recovered, 'blocked': blocked}
-        if job is None:
-            res['reason'] = 'no ready job'
-            return res
+        return res
+
+
+def _tick(q, data, snapshot, runner, binary, timeout, min_left, now, dry_run, coord_runner):
+    now_ = now or time.time()
+    recovered = []
+    for j in data['jobs']:
+        if j['status'] == 'running':          # crash or kill mid-flight: never replay blindly
+            j.update(status='uncertain', note='found running at next tick; result unknown')
+            recovered.append(j['id'])
+    if recovered:
+        q.save(data)
+    ready, blocked = candidates(data)
+    res = {'ran': None, 'recovered': recovered, 'blocked': blocked, 'failed': []}
+    chosen, action, waits = None, None, []
+    for job in ready:
         cwd = Path(job['cwd'])
         if not cwd.is_absolute() or not cwd.is_dir():
             job.update(status='failed', note=f'cwd not a directory: {cwd}')
             q.save(data)
-            res.update(reason=f'{job["id"]}: cwd invalid', failed=job['id'])
-            return res
+            res['failed'].append(job['id'])
+            continue
         check_outside(q.dir, cwd)
-        ok, why = quota_ok(snapshot(), now=now, min_left=min_left)
-        res['quota'] = why
-        if not ok:
-            res['reason'] = f'quota gate: {why}'
-            return res
-        binary = binary or claude_bin()
-        if not q.mcp.exists():
-            write_private(q.mcp, '{"mcpServers": {}}\n')
-        argv = build_argv(binary, job, q.mcp)
-        if dry_run:
-            res.update(reason='dry run', would_run=job['id'], argv=argv)
-            return res
-        started = time.time()
-        job.update(status='running', started_at=started, attempts=job.get('attempts', 0) + 1)
-        q.save(data)                                # committed before launch: no replay after a crash
-        r = runner(argv, cwd, timeout)
-        if r['timeout'] or r['error']:
-            status = 'uncertain'
-        elif r['code'] == 0 and r['out'].strip():
-            status = 'done'
+        if job_type(job) == 'edit':
+            action, why = preflight_edit(job, now_, data)
+            if why:
+                blocked.append((job['id'], why))
+                if job.get('not_before') and job['not_before'] > now_:
+                    waits.append(job['not_before'])
+                continue
+            if action == 'adopt':                     # finished by someone else's resume: verify, never rerun
+                st_, note, extra = classify_edit(job, {'timeout': False, 'error': None, 'code': 0,
+                                                      'out': '', 'err': ''}, job.get('started_at') or 0)
+                job.update(status=st_, note=note, **extra)
+                q.save(data)
+                res.setdefault('adopted', []).append(job['id'])
+                continue
+        chosen = job
+        break
+    if chosen is None:
+        if res['failed']:
+            res['reason'] = f'{res["failed"][0]}: cwd invalid'
+        elif not ready:
+            res['reason'] = 'no ready job'
         else:
-            status = 'failed'
-        report = q.reports / f'{job["id"]}-{int(started)}.md'
-        write_private(report, render_report(job, r, status, started))
-        job.update(status=status, finished_at=time.time(), report=str(report),
-                   note=r['error'] or (f'exit {r["code"]}' if status == 'failed' else ''))
+            res['reason'] = 'every ready job is blocked'
+        if waits:
+            res['next_eligible_at'] = min(waits)
+            res['next_eligible'] = f'earliest paused job may resume at {hhmm(min(waits))}'
+        elif blocked:
+            res['next_eligible'] = 'unknown: resolve a blocked job (see `status`)'
+        return res
+    job = chosen
+    snap = snapshot()
+    if job_type(job) == 'edit':
+        min_left = max(min_left, MIN_LEFT)      # the coordinator protects this reserve: it would only pause
+    ok, why = quota_ok(snap, now=now, min_left=min_left)
+    res['quota'] = why
+    if not ok:
+        res['reason'] = f'quota gate: {why}'
+        at = quota_reset(snap, now_)
+        res['next_eligible_at'] = at
+        res['next_eligible'] = (f'Claude window resets at {hhmm(at)} (then tick again)' if at else
+                                'unknown: Claude usage unknown or stale; refresh usage, then tick')
+        return res
+    if job_type(job) == 'edit':
+        return _run_edit(q, data, job, action, res, timeout, dry_run, coord_runner)
+    binary = binary or claude_bin()
+    if not q.mcp.exists():
+        write_private(q.mcp, '{"mcpServers": {}}\n')
+    argv = build_argv(binary, job, q.mcp)
+    if dry_run:
+        res.update(reason='dry run', would_run=job['id'], argv=argv)
+        return res
+    started = time.time()
+    job.update(status='running', started_at=started, attempts=job.get('attempts', 0) + 1)
+    q.save(data)                                # committed before launch: no replay after a crash
+    r = runner(argv, Path(job['cwd']), timeout)
+    if r['timeout'] or r['error']:
+        status = 'uncertain'
+    elif r['code'] == 0 and r['out'].strip():
+        status = 'done'
+    else:
+        status = 'failed'
+    report = q.reports / f'{job["id"]}-{int(started)}.md'
+    write_private(report, render_report(job, r, status, started))
+    job.update(status=status, finished_at=time.time(), report=str(report),
+               note=r['error'] or (f'exit {r["code"]}' if status == 'failed' else ''))
+    q.save(data)
+    res.update(ran=job['id'], status=status, report=str(report))
+    return res
+
+
+def _run_edit(q, data, job, action, res, timeout, dry_run, coord_runner):
+    resume = action == 'resume'
+    argv = build_coord_argv(job, resume=resume)
+    if dry_run:
+        res.update(reason='dry run', would_run=job['id'], argv=argv, action=action)
+        return res
+    started = time.time()
+    job.update(status='running', started_at=started if not resume else job.get('started_at', started),
+               attempts=job.get('attempts', 0) + 1, not_before=None)
+    q.save(data)                                # committed before launch: no replay after a crash
+    verify_coord_argv(argv, job, resume)        # last check of the exact argv about to run
+    r = coord_runner(argv, q.dir, timeout)      # cwd: the private dir; the project comes from --project
+    status, note, extra = classify_edit(job, r, started if not resume else (job.get('started_at') or started))
+    report = q.reports / f'{job["id"]}-{int(started)}.md'
+    write_private(report, render_report(job, r, status, started, argv=argv, note=note))
+    job.update(status=status, finished_at=time.time(), report=str(report), note=note, **extra)
+    q.save(data)
+    res.update(ran=job['id'], status=status, report=str(report), action=action, note=note)
+    if status == 'paused':
+        res['next_eligible_at'] = extra.get('not_before')
+        res['next_eligible'] = (f'{job["id"]} may resume at {hhmm(extra["not_before"])}'
+                                if extra.get('not_before') else f'{job["id"]} resumes when Claude quota is known and above the gate')
+    return res
+
+
+# ---------- drain ----------
+
+def recover(q, snap, now):
+    """Called with the queue lock held, so no tick is alive. Returns (data, notes).
+    running -> uncertain (never replayed). Read-only research stopped by a confirmed Claude limit ->
+    quota_wait, retried once after the reset. Edit jobs are never retried here."""
+    data, notes, dirty = q.load(), [], False
+    for j in data['jobs']:
+        if j['status'] == 'running':
+            j.update(status='uncertain', note='found running with no live tick; result unknown')
+            notes.append(f'{j["id"]} was interrupted. Review it; it will not be replayed')
+            dirty = True
+            continue
+        if job_type(j) != 'research' or not j.get('ready'):
+            continue
+        if j['status'] == 'quota_wait':
+            if now >= (j.get('retry_after') or 0):
+                j.update(status='pending', note='Awaiting fresh capacity')
+                dirty = True
+            continue
+        if j['status'] != 'failed' or j.get('note') != 'exit 1' or j.get('quota_retry'):
+            continue
+        h5 = (snap or {}).get('claude') or {}
+        reset = h5.get('resets_at')
+        if not h5.get('exhausted') or not reset or reset <= now:
+            continue
+        rep = Path(j.get('report') or '')
+        if rep.resolve().parent != q.reports or not rep.is_file():
+            continue
+        text = rep.read_text().partition('## Output')[2].strip()
+        if len(text.splitlines()) != 1 or not text.startswith(LIMIT_TEXT):
+            continue
+        j.update(status='quota_wait', quota_retry=True, quota_report=str(rep), retry_after=reset + RETRY_BUFFER,
+                 note='Read-only quota retry after reset and fresh capacity')
+        notes.append(f'{j["id"]} waits for the Claude reset. Retry eligible {hhmm(reset + RETRY_BUFFER)}')
+        dirty = True
+    if dirty:
         q.save(data)
-        res.update(ran=job['id'], status=status, report=str(report))
+    return data, notes
+
+
+def peek(data, now):
+    """(first job the next tick could act on or None, blocked), without changing anything."""
+    ready, blocked = candidates(data)
+    for j in ready:
+        if job_type(j) == 'edit':
+            _action, why = preflight_edit(j, now, data)
+            if why:
+                blocked.append((j['id'], why))
+                continue
+        return j, blocked
+    return None, blocked
+
+
+def quota_state(snap, now, min_left):
+    """('ok'|'quota'|'quota_unknown', reason, known reset or None). A used-up window whose reset is still
+    ahead is a real limit even when the reading is old; other old or missing data is unknown."""
+    ok, why = quota_ok(snap, now=now, min_left=min_left)
+    if ok:
+        return 'ok', why, None
+    used = [w for w in ((snap or {}).get(k) for k in ('claude_wk', 'claude')) if isinstance(w, dict)
+            and (w.get('exhausted') or (w.get('pct') or 0) >= 100) and (w.get('resets_at') or 0) > now]
+    if used:
+        at = max(w['resets_at'] for w in used)
+        return 'quota', f'Claude limit reached, resets {hhmm(at)}', at
+    if '% left' in why:
+        return 'quota', why, quota_reset(snap, now)
+    return 'quota_unknown', why, None
+
+
+def idle_state(data, blocked, now):
+    """(state, detail, next time) when no job can be dispatched: quota only when every unfinished job is
+    waiting for a reset; blocked when something needs a person; otherwise empty."""
+    waits = {j['id']: j.get('retry_after') or j.get('not_before') or j.get('recheck_at') for j in data['jobs']
+             if j.get('ready') and (j['status'] == 'quota_wait' or (
+                 j['status'] == 'paused' and (j.get('not_before') or j.get('recheck_at') or 0) > now))}
+    by_id = {j['id']: j for j in data['jobs']}
+    held, grew = set(waits), True
+    while grew:                                  # jobs whose unmet deps all wait for quota wait too
+        grew = False
+        for jid, _why in blocked:
+            unmet = [d for d in by_id[jid].get('deps', []) if by_id.get(d, {}).get('status') != 'done']
+            if jid not in held and unmet and all(d in held for d in unmet):
+                held.add(jid)
+                grew = True
+    stuck = [f'{j["id"]} {j["status"]}: {j.get("note") or "inspect it"}' for j in data['jobs']
+             if j.get('ready') and j['status'] in ('failed', 'uncertain')]
+    stuck += [f'{jid}: {why}' for jid, why in blocked if jid not in held]
+    at = min(waits.values()) if waits else None
+    if stuck:
+        return 'blocked', '; '.join(stuck), at
+    if waits:
+        return 'quota', f'{", ".join(sorted(waits))} waiting for capacity until {hhmm(at)}', at
+    off = [j['id'] for j in data['jobs'] if j['status'] == 'pending' and not j.get('ready')]
+    return 'empty', 'no approved jobs left' + (f'; not approved yet: {", ".join(off)}' if off else ''), None
+
+
+def drain(q, snapshot=read_snapshot, refresh=None, notify=None, min_left=MIN_LEFT, timeout=TIMEOUT,
+          max_jobs=DRAIN_MAX, now=None, **tick_kw):
+    """Run ready jobs one at a time until none can start. Returns {'state', 'detail', 'ran', 'next_at'}.
+    `refresh()` is called only when a startable job is waiting on stale or unknown usage."""
+    guard()
+    say = notify or (lambda _msg: None)
+    clock = (lambda: now) if now else time.time
+    ran = []
+
+    def settle(state, detail, at=None):
+        res = {'state': state, 'detail': detail, 'ran': ran, 'next_at': at}
+        with q.lock():
+            data = q.load()
+            key = f'{state}: {detail}'
+            repeat = (data.get('dispatch') or {}).get('key') == key
+            data['dispatch'] = dict(at=time.time(), state=state, detail=detail, next_at=at, key=key)
+            q.save(data)
+        if ran or not repeat:                    # one alert per change, not one per timer firing
+            head = ', '.join(f'{jid} {st}' for jid, st in ran)
+            say(f'{head}. Queue {state}: {detail}' if head else f'Queue {state}: {detail}')
         return res
 
+    while True:
+        t = clock()
+        snap = snapshot()
+        try:
+            with q.lock():
+                data, notes = recover(q, snap, t)
+        except Refused as e:
+            if 'locked' not in str(e):
+                raise
+            return {'state': 'busy', 'detail': str(e), 'ran': ran, 'next_at': None}
+        for n in notes:
+            say(n)
+        job, blocked = peek(data, t)
+        if job is None:
+            return settle(*idle_state(data, blocked, t))
+        if len(ran) >= max_jobs:
+            return settle('ready', f'{job["id"]} starts at the next drain')
+        floor = max(min_left, MIN_LEFT) if job_type(job) == 'edit' else min_left
+        state, why, at = quota_state(snap, t, floor)
+        if state == 'quota_unknown' and refresh:
+            refresh()
+            snap = snapshot()
+            t = clock()
+            state, why, at = quota_state(snap, t, floor)
+        if state != 'ok':
+            return settle(state, f'{job["id"]} waits: {why}', at)
+        r = tick(q, snapshot=snapshot, timeout=timeout, min_left=min_left, now=now, **tick_kw)
+        if r['ran']:
+            ran.append((r['ran'], r['status']))
+        elif not (r.get('adopted') or r['failed']):
+            return settle('blocked', f'{job["id"]}: {r.get("reason")}', r.get('next_eligible_at'))
 
-def render_report(job, r, status, started):
+
+def render_report(job, r, status, started, argv=None, note=''):
     lines = [f'# {job["id"]}: {status}', '',
-             f'- goal: {job["goal"]}', f'- cwd: {job["cwd"]}',
+             f'- type: {job_type(job)}', f'- goal: {job["goal"]}', f'- cwd: {job["cwd"]}',
              f'- started: {time.strftime("%Y-%m-%d %H:%M:%S", time.localtime(started))}',
-             f'- exit: {r["code"]}' + (f' ({r["error"]})' if r['error'] else ''), '',
-             '## Output', '', (r['out'] or '').strip() or '(empty)']
+             f'- exit: {r["code"]}' + (f' ({r["error"]})' if r['error'] else '')]
+    if job.get('check'):
+        lines.append(f'- check: {shlex.join(job["check"])}')
+    if argv and job_type(job) == 'edit':
+        lines.append('- runner: crosstalk ' + ' '.join(shlex.quote(a) for a in argv[3:]))
+    if note:
+        lines.append(f'- result: {note}')
+    lines += ['', '## Output', '', (r['out'] or '').strip() or '(empty)']
     if r['err'].strip():
         lines += ['', '## Stderr (tail)', '', r['err'].strip()[-2000:]]
     return '\n'.join(lines) + '\n'
@@ -337,9 +861,11 @@ def render_report(job, r, status, started):
 
 # ---------- edits ----------
 
-def add_job(q, jid, goal, cwd, deps=(), ready=False):
+def add_job(q, jid, goal, cwd, deps=(), ready=False, type='research', check=None):
     if not ID_RE.match(jid or ''):
         raise Refused('id must match [A-Za-z0-9][A-Za-z0-9_.-]{0,63}')
+    if type not in TYPES:
+        raise Refused(f'--type must be one of {", ".join(TYPES)}')
     goal = (goal or '').strip()
     if not goal or len(goal) > GOAL_MAX:
         raise Refused(f'goal must be 1..{GOAL_MAX} characters')
@@ -347,6 +873,13 @@ def add_job(q, jid, goal, cwd, deps=(), ready=False):
     if not cwd.is_dir():
         raise Refused(f'cwd {cwd} is not a directory')
     check_outside(q.dir, cwd)
+    if type == 'edit':
+        check = parse_check_argv(check)
+        if not is_trusted(cwd):
+            raise Refused(f'{cwd} is not listed exactly in ~/.config/crosstalk/trusted-executors (owner-only); '
+                          'edit jobs run only in trusted projects')
+    elif check:
+        raise Refused('--check applies only to --type edit')
     with q.lock():
         data = q.load()
         if any(j['id'] == jid for j in data['jobs']):
@@ -354,8 +887,11 @@ def add_job(q, jid, goal, cwd, deps=(), ready=False):
         deps = list(dict.fromkeys(deps))
         if jid in deps:
             raise Refused('a job cannot depend on itself')
-        data['jobs'].append({'id': jid, 'goal': goal, 'cwd': str(cwd), 'ready': bool(ready),
-                             'deps': deps, 'status': 'pending', 'added_at': time.time()})
+        job = {'id': jid, 'type': type, 'goal': goal, 'cwd': str(cwd), 'ready': bool(ready),
+               'deps': deps, 'status': 'pending', 'added_at': time.time()}
+        if type == 'edit':
+            job['check'] = check
+        data['jobs'].append(job)
         q.save(data)
 
 
@@ -367,6 +903,10 @@ def set_field(q, jid, **kw):
             if j['status'] not in ('failed', 'uncertain'):
                 raise Refused(f'{jid} is {j["status"]}; only failed or uncertain jobs can be requeued')
             j.pop('note', None)
+            j.pop('run_created_at', None)       # a requeued edit job starts a new run, never adopts the old one
+            j.pop('not_before', None)
+            j.pop('recheck_at', None)
+            j.pop('quota_retry', None)
         j.update(kw)
         q.save(data)
 
@@ -379,6 +919,52 @@ def init(q):
         return True
 
 
+def job_action(job, data, now=None):
+    """One actionable line per job for `status`."""
+    now = now or time.time()
+    st, jid = job['status'], job['id']
+    if st == 'done':
+        return 'done' + (f' -> {job["report"]}' if job.get('report') else '')
+    if st == 'running':
+        return 'running now (or crashed: the next tick marks it uncertain, never replays it)'
+    if st in ('failed', 'uncertain'):
+        return f'{job.get("note") or st}; inspect, then `requeue {jid}`'
+    if st == 'quota_wait':
+        return f'waiting for the Claude reset; one read-only retry after {hhmm(job.get("retry_after"))}'
+    if not job.get('ready'):
+        return f'not ready: `ready {jid}` to allow it'
+    ready, blocked = candidates(data)
+    why = dict(blocked).get(jid)
+    if why:
+        return f'blocked by deps: {why}'
+    if job_type(job) == 'edit':
+        _a, why = preflight_edit(job, now, data)
+        if why:
+            return f'blocked: {why}'
+    if st == 'paused':
+        return 'eligible to resume its own safe capacity pause at the next tick (quota permitting)'
+    return 'eligible at the next tick (quota permitting)'
+
+
+def print_status(q, out=print, now=None):
+    data = q.load()
+    now = now or time.time()
+    for j in data['jobs']:
+        out(f'{j["id"]:<20} {job_type(j):<8} {j["status"]:<9} {job_action(j, data, now)}')
+    lt = data.get('last_tick')
+    if lt:
+        out(f'last tick {hhmm(lt["at"])}: ' + (f'ran {lt["ran"]} -> {lt["status"]}' if lt.get('ran')
+                                               else f'idle: {lt.get("reason")}'))
+        out('next eligible: ' + (hhmm(lt['next_eligible_at']) if lt.get('next_eligible_at') else 'unknown')
+            + (f' ({lt["next_eligible"]})' if lt.get('next_eligible') else ''))
+    else:
+        out('last tick: never')
+    d = data.get('dispatch')
+    if d:
+        out(f'dispatch {hhmm(d["at"])}: {d["state"]}: {d["detail"]}')
+    return 0
+
+
 # ---------- CLI ----------
 
 def main(argv=None):
@@ -386,27 +972,34 @@ def main(argv=None):
     ap.add_argument('--dir', help='private state dir (default: see module docstring)')
     sub = ap.add_subparsers(dest='cmd', required=True)
     sub.add_parser('init', help='create an empty private queue (opt-in)')
-    a = sub.add_parser('add', help='add an explicit read-only research job')
+    a = sub.add_parser('add', help='add an explicit research job, or a trusted edit job (--type edit)')
     a.add_argument('--id', required=True)
     a.add_argument('--goal', required=True)
     a.add_argument('--cwd', required=True)
+    a.add_argument('--type', choices=TYPES, default='research',
+                   help='research (read-only, default) or edit (trusted project, coordinated runner)')
+    a.add_argument('--check', help='edit jobs: your independent check argv, e.g. "python3 -m pytest -q"')
     a.add_argument('--dep', action='append', default=[])
     a.add_argument('--ready', action='store_true')
     for name in ('ready', 'pause', 'requeue'):
         sub.add_parser(name).add_argument('id')
     sub.add_parser('list')
+    sub.add_parser('status', help='one actionable line per job, last tick and next eligible time')
     t = sub.add_parser('tick', help='run at most one ready job, then exit')
     t.add_argument('--dry-run', action='store_true')
     t.add_argument('--timeout', type=float, default=TIMEOUT)
     t.add_argument('--min-left', type=float, default=MIN_LEFT)
+    d = sub.add_parser('drain', help='run ready jobs one after another until none can start')
+    d.add_argument('--timeout', type=float, default=TIMEOUT)
+    d.add_argument('--min-left', type=float, default=MIN_LEFT)
     args = ap.parse_args(argv)
     try:
         q = Queue(args.dir)
         if args.cmd == 'init':
             print(('created ' if init(q) else 'exists ') + str(q.path))
         elif args.cmd == 'add':
-            add_job(q, args.id, args.goal, args.cwd, args.dep, args.ready)
-            print(f'added {args.id}')
+            add_job(q, args.id, args.goal, args.cwd, args.dep, args.ready, type=args.type, check=args.check)
+            print(f'added {args.id} ({args.type})')
         elif args.cmd in ('ready', 'pause'):
             set_field(q, args.id, ready=args.cmd == 'ready')
             print(f'{args.id}: ready={args.cmd == "ready"}')
@@ -416,20 +1009,36 @@ def main(argv=None):
         elif args.cmd == 'list':
             for j in q.load()['jobs']:
                 deps = f' deps={",".join(j["deps"])}' if j.get('deps') else ''
-                print(f'{j["id"]:<20} {j["status"]:<9} ready={j["ready"]!s:<5}{deps}  {j["goal"][:60]}')
+                print(f'{j["id"]:<20} {job_type(j):<8} {j["status"]:<9} ready={j["ready"]!s:<5}{deps}  '
+                      f'{j["goal"][:60]}')
+        elif args.cmd == 'status':
+            return print_status(q)
+        elif args.cmd == 'drain':
+            r = drain(q, timeout=args.timeout, min_left=args.min_left)
+            for jid, st in r['ran']:
+                print(f'ran {jid}: {st}')
+            print(f'{r["state"]}: {r["detail"]}')
+            return 0 if all(st in ('done', 'paused') for _j, st in r['ran']) else 1
         elif args.cmd == 'tick':
             r = tick(q, timeout=args.timeout, min_left=args.min_left, dry_run=args.dry_run)
             for jid in r['recovered']:
                 print(f'uncertain: {jid} (was running; not replayed — `requeue {jid}` after review)')
+            for jid in r.get('failed', []):
+                print(f'failed: {jid} (cwd is not a directory)')
+            for jid in r.get('adopted', []):
+                print(f'adopted: {jid} (its run was finished outside the queue; verified from the checkpoint)')
             for jid, why in r['blocked']:
                 print(f'blocked: {jid} ({why})')
             if r.get('ran'):
-                print(f'ran {r["ran"]}: {r["status"]} -> {r["report"]}')
+                print(f'ran {r["ran"]}: {r["status"]} -> {r["report"]}' + (f' ({r["note"]})' if r.get('note') else ''))
             else:
                 print(f'idle: {r.get("reason")}')
                 if r.get('argv'):
-                    print('would run: ' + ' '.join(json.dumps(x) if ' ' in x else x for x in r['argv']))
-            return 0 if r.get('status') in (None, 'done') else 1
+                    print('would run: ' + ' '.join(shlex.quote(x) for x in r['argv']))
+            if r.get('next_eligible') or r.get('next_eligible_at'):
+                print('next eligible: ' + (hhmm(r['next_eligible_at']) if r.get('next_eligible_at') else 'unknown')
+                      + (f' ({r["next_eligible"]})' if r.get('next_eligible') else ''))
+            return 0 if r.get('status') in (None, 'done', 'paused') else 1
     except Refused as e:
         print(f'BLOCKED: {e}', file=sys.stderr)
         return 2

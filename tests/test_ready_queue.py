@@ -237,5 +237,565 @@ class TestWorker(Base):
         self.assertEqual(rq.main(d + ['requeue', 'x']), 2)                  # pending, not requeueable
 
 
+
+# ---------- trusted edit jobs ----------
+
+sys.path.insert(0, str(ROOT / 'src'))
+from crosstalk import orchestrate as o  # noqa: E402
+
+CHECK = 'python3 -c "print(1)"'
+
+
+class EditBase(Base):
+    def setUp(self):
+        super().setUp()
+        self.home = self.tmp / 'home'
+        self.home.mkdir()
+        self.ctstate = self.tmp / 'ct-state'
+        p = mock.patch.dict(os.environ, {'HOME': str(self.home), 'CROSSTALK_STATE_DIR': str(self.ctstate)})
+        p.start()
+        self.addCleanup(p.stop)
+        self.other = self.tmp / 'other'
+        self.other.mkdir()
+        self.trust(self.work, self.other)
+        self.coord_calls = []
+
+    def trust(self, *projects):
+        f = self.home / '.config' / 'crosstalk' / 'trusted-executors'
+        f.parent.mkdir(parents=True, exist_ok=True)
+        f.write_text(''.join(f'{Path(x).resolve()}\n' for x in projects))
+        f.chmod(0o600)
+
+    def add_edit(self, jid='e', cwd=None, **kw):
+        kw.setdefault('ready', True)
+        kw.setdefault('check', CHECK)
+        rq.add_job(self.q, jid, kw.pop('goal', f'edit {jid}'), cwd or self.work, type='edit', **kw)
+
+    def checkpoint(self, project, goal, status='done', steps=None, check=None, created=None, **more):
+        st = dict(version=2, project=str(Path(project).resolve()), goal=goal, status=status,
+                  created_at=created or time.time(), steps=steps if steps is not None else [],
+                  decisions=[], check=check)
+        st.update({'pause_reason': '', 'next': '', 'blocks': {}, **more})
+        o.save_state(st)
+        return st
+
+    def step(self, state='done', check='pass', kind='write'):
+        s = {'id': 1, 'title': 'do it', 'state': state, 'kind': kind, 'size': 'small'}
+        if check:
+            s['verification'] = {'check': {'status': check}}
+        return s
+
+    def user_check(self):
+        return {'source': 'user --check', 'argv': ['python3', '-c', 'print(1)'], 'timeout': 600}
+
+    def coord(self, status='done', steps=None, check='same', code=0, timeout=False, error=None, write=True, **more):
+        def run(argv, cwd, t):
+            self.coord_calls.append((argv, cwd, {j['id']: j['status'] for j in self.q.load()['jobs']}))
+            if write:
+                i = argv.index('--project')
+                project = argv[i + 1]
+                goal = argv[4] if argv[3] == 'run' else o.load_state(project)['goal']
+                created = (o.load_state(project) or {}).get('created_at') if argv[3] == 'resume' else None
+                self.checkpoint(project, goal, status=status,
+                                steps=[self.step()] if steps is None else steps,
+                                check=self.user_check() if check == 'same' else check, created=created, **more)
+            return {'code': code, 'out': 'coordinator out', 'err': '', 'timeout': timeout, 'error': error}
+        return run
+
+    def etick(self, coord=None, snapshot=None, **kw):
+        return rq.tick(self.q, snapshot=lambda: snapshot or snap(), binary='/bin/claude-fake', now=NOW,
+                       runner=self.runner(), coord_runner=coord or self.coord(), **kw)
+
+
+class TestEditAdd(EditBase):
+    def test_add_requires_exact_trust_and_explicit_check(self):
+        child = self.work / 'child'
+        child.mkdir()
+        with self.assertRaises(rq.Refused):
+            self.add_edit('c', cwd=child)                              # trust is exact, never a parent
+        with self.assertRaises(rq.Refused):
+            self.add_edit('n', check=None)
+        with self.assertRaises(rq.Refused):
+            self.add_edit('q', check='"unclosed')
+        with self.assertRaises(rq.Refused):
+            rq.add_job(self.q, 'r', 'g', self.work, check=CHECK)     # research jobs take no check
+        with self.assertRaises(rq.Refused):
+            rq.add_job(self.q, 'x', 'g', self.work, type='deploy')
+        with mock.patch.dict(os.environ, {rq.SKIP_ENV: '1'}):
+            untrusted = self.tmp / 'untrusted'
+            untrusted.mkdir()
+            with self.assertRaises(rq.Refused):                        # the env override never grants trust
+                self.add_edit('u', cwd=untrusted)
+        self.add_edit('ok')
+        j = self.jobs()['ok']
+        self.assertEqual((j['type'], j['check']), ('edit', ['python3', '-c', 'print(1)']))
+
+    def test_trust_file_must_be_owner_only(self):
+        f = self.home / '.config' / 'crosstalk' / 'trusted-executors'
+        f.chmod(0o644)
+        with self.assertRaises(rq.Refused):
+            self.add_edit()
+
+    def test_legacy_jobs_are_research(self):
+        data = self.q.load()
+        data['jobs'].append({'id': 'old', 'goal': 'g', 'cwd': str(self.work), 'ready': True, 'deps': [],
+                             'status': 'pending'})
+        self.q.save(data)
+        r = self.etick()
+        self.assertEqual(r['ran'], 'old')
+        self.assertEqual(self.coord_calls, [])
+        self.assertEqual(len(self.calls), 1)
+
+
+class TestEditArgv(EditBase):
+    def test_dry_run_uses_coordinated_runner(self):
+        self.add_edit()
+        r = self.etick(dry_run=True)
+        argv = r['argv']
+        self.assertEqual(argv[:3], [sys.executable, '-c', rq.COORD_CODE])
+        self.assertEqual(argv[3:], ['run', 'edit e', '--project', str(self.work), '--lead', 'claude', '--direct',
+                                    '--no-parallel', '--no-wake', '--check', "python3 -c 'print(1)'"])
+        self.assertFalse(any('dangerous' in a or a == '--fresh' for a in argv))
+        self.assertEqual((self.jobs()['e']['status'], self.coord_calls), ('pending', []))
+        self.assertNotIn('last_tick', self.q.load())                    # dry run changes nothing
+
+    def test_independent_argv_check_rejects_tampering(self):
+        self.add_edit()
+        job = self.jobs()['e']
+        good = rq.build_coord_argv(job)
+        self.assertTrue(rq.verify_coord_argv(good, job, False))
+        bad = {
+            'fresh': good + ['--fresh'],
+            'bypass': good + ['--dangerously-skip-permissions'],
+            'interrupted': rq.build_coord_argv(job, resume=True) + ['--continue-interrupted'],
+            'project': [a if a != str(self.work) else str(self.other) for a in good],
+            'check': good[:-1] + ['true'],
+            'two checks': good + ['--check', 'true'],
+            'lead': [a if a != 'claude' else 'codex' for a in good],
+            'no direct': [a for a in good if a != '--direct'],
+            'no no-wake': [a for a in good if a != '--no-wake'],
+            'not coordinator': ['/bin/sh', '-c', 'x'] + good[3:],
+            'goal': good[:4] + ['other goal'] + good[5:],
+        }
+        for name, argv in bad.items():
+            resume = name == 'interrupted'
+            with self.assertRaises(rq.Refused, msg=name):
+                rq.verify_coord_argv(argv, job, resume)
+
+    def test_goal_that_looks_like_a_flag_is_just_text(self):
+        self.add_edit('f', goal='--fresh please')
+        job = self.jobs()['f']
+        self.assertTrue(rq.verify_coord_argv(rq.build_coord_argv(job), job, False))
+
+    def test_coord_env_never_carries_bypass_or_depth(self):
+        with mock.patch.dict(os.environ, {rq.SKIP_ENV: '1', rq.DEPTH_ENV: '1'}):
+            env = rq.coord_env()
+            wenv = rq.worker_env()
+        self.assertNotIn(rq.SKIP_ENV, env)
+        self.assertNotIn(rq.DEPTH_ENV, env)
+        self.assertEqual(env[rq.WORKER_ENV], '1')
+        self.assertTrue(env['PYTHONPATH'].startswith(str(ROOT / 'src')))
+        self.assertNotIn(rq.SKIP_ENV, wenv)
+
+
+class TestEditRun(EditBase):
+    def test_done_needs_passing_independent_check(self):
+        self.add_edit()
+        r = self.etick()
+        self.assertEqual((r['ran'], r['status']), ('e', 'done'))
+        argv, cwd, during = self.coord_calls[0]
+        self.assertEqual(during['e'], 'running')                       # committed before launch
+        self.assertEqual(Path(cwd), self.q.dir)                        # never runs inside the project
+        rep = Path(r['report']).read_text()
+        self.assertIn('runner: crosstalk run', rep)
+        self.assertIn('check: python3 -c', rep)
+        self.assertTrue(self.jobs()['e']['run_created_at'])
+
+    def test_unverified_results_are_never_done(self):
+        cases = {
+            'check failed': dict(status='paused', steps=[self.step(state='unverified', check='fail')],
+                                 pause_reason='required check failed'),
+            'other check': dict(check={'source': 'user --check', 'argv': ['true']}),
+            'no check ran': dict(steps=[self.step(check=None)]),
+            'no write step': dict(steps=[self.step(kind='read', check=None)]),
+            'interrupted': dict(status='paused', steps=[self.step(state='interrupted', check=None)],
+                                pause_reason='usage limit'),
+            'blocked': dict(status='paused', steps=[self.step(state='blocked', check=None)],
+                            pause_reason='BLOCKED: which file?'),
+            'timeout': dict(timeout=True, error='timeout'),
+        }
+        for i, (name, kw) in enumerate(cases.items()):
+            proj = self.tmp / f'p{i}'
+            proj.mkdir()
+            self.trust(self.work, self.other, *[self.tmp / f'p{k}' for k in range(i + 1)])
+            self.add_edit(f'j{i}', cwd=proj)
+            r = self.etick(coord=self.coord(**kw))
+            self.assertEqual((r['ran'], r['status']), (f'j{i}', 'uncertain'), name)
+
+    def test_no_run_started_is_failed(self):
+        self.add_edit()
+        r = self.etick(coord=self.coord(write=False, code=1))
+        self.assertEqual(r['status'], 'failed')
+
+    def test_crashed_edit_is_uncertain_and_never_replayed(self):
+        self.add_edit()
+
+        def crash(*_a):
+            raise KeyboardInterrupt
+        with self.assertRaises(KeyboardInterrupt):
+            self.etick(coord=crash)
+        r = self.etick()
+        self.assertEqual((r['recovered'], r['ran']), (['e'], None))
+        self.assertEqual(self.coord_calls, [])
+        self.assertEqual(self.jobs()['e']['status'], 'uncertain')
+
+    def test_capacity_pause_then_resume_own_checkpoint(self):
+        self.add_edit()
+        until = NOW + 3600
+        r = self.etick(coord=self.coord(status='paused', steps=[self.step(), {
+            'id': 2, 'title': 'more', 'state': 'pending', 'kind': 'write', 'size': 'small'}],
+            pause_reason='claude out of capacity (usage limit), resets 5pm', next='wait for capacity, then resume',
+            blocks={'claude': until}))
+        self.assertEqual(r['status'], 'paused')
+        self.assertEqual(r['next_eligible_at'], until)
+        r = self.etick()                                               # before the known reset: waits
+        self.assertIsNone(r['ran'])
+        self.assertIn('paused for capacity until', dict(r['blocked'])['e'])
+        self.assertEqual(r['next_eligible_at'], until)
+        self.assertEqual(self.q.load()['last_tick']['next_eligible_at'], until)
+        data = self.q.load()
+        data["jobs"][0]["not_before"] = NOW - 1             # reset passed
+        self.q.save(data)
+        r = self.etick()
+        self.assertEqual((r['ran'], r['action'], r['status']), ('e', 'resume', 'done'))
+        self.assertEqual(self.coord_calls[-1][0][3], 'resume')
+        self.assertNotIn('--continue-interrupted', self.coord_calls[-1][0])
+
+    def test_paused_job_refuses_changed_checkpoint(self):
+        self.add_edit()
+        self.etick(coord=self.coord(status='paused', pause_reason='usage limit', next='wait for capacity'))
+        self.checkpoint(self.work, 'edit e', status='paused', pause_reason='usage limit')   # someone restarted it
+        r = self.etick()
+        self.assertIsNone(r['ran'])
+        self.assertIn('checkpoint changed', dict(r['blocked'])['e'])
+
+
+class TestEditScheduling(EditBase):
+    def test_locked_project_is_skipped_and_other_project_advances(self):
+        self.add_edit('a', cwd=self.work)
+        self.add_edit('b', cwd=self.other)
+        d = o.run_dir(self.work)
+        o._private_dir(d)
+        (d / 'lock').write_text(json.dumps({'pid': os.getpid(), 'at': time.time()}))
+        r = self.etick()
+        self.assertEqual(r['ran'], 'b')
+        self.assertIn('coordinated run holds this project', dict(r['blocked'])['a'])
+        self.assertEqual(self.jobs()['a']['status'], 'pending')
+
+    def test_armed_wake_counts_as_lock(self):
+        self.add_edit('a')
+        d = o.run_dir(self.work)
+        o._private_dir(d)
+        (d / 'wake.lock').write_text(json.dumps({'pid': os.getpid()}))
+        r = self.etick()
+        self.assertIsNone(r['ran'])
+        self.assertIn('armed wake', dict(r['blocked'])['a'])
+
+    def test_stale_lock_does_not_block(self):
+        self.add_edit('a')
+        d = o.run_dir(self.work)
+        o._private_dir(d)
+        (d / 'lock').write_text(json.dumps({'pid': 999999999}))
+        self.assertEqual(self.etick()['ran'], 'a')
+
+    def test_foreign_unfinished_checkpoint_blocks_only_its_project(self):
+        self.checkpoint(self.work, 'someone else', status='paused', pause_reason='usage limit')
+        self.add_edit('a', cwd=self.work)
+        rq.add_job(self.q, 'r', 'research', self.work, ready=True)
+        r = self.etick()
+        self.assertEqual(r['ran'], 'r')                                # research is read-only: still runs
+        self.assertIn('unfinished coordinated run', dict(r['blocked'])['a'])
+
+    def test_trust_removed_after_add_blocks_dispatch(self):
+        self.add_edit('a')
+        self.trust(self.other)
+        r = self.etick()
+        self.assertIsNone(r['ran'])
+        self.assertIn('trusted-executors', dict(r['blocked'])['a'])
+        self.assertEqual(r['reason'], 'every ready job is blocked')
+        self.assertIn('unknown', r['next_eligible'])
+
+    def test_quota_idle_records_durable_next_eligible_time(self):
+        self.add_edit('a')
+        low = snap(h5=5)
+        r = self.etick(snapshot=low)
+        self.assertIn('quota gate', r['reason'])
+        self.assertEqual(r['next_eligible_at'], low['claude']['resets_at'])
+        lt = self.q.load()['last_tick']
+        self.assertEqual(lt['next_eligible_at'], low['claude']['resets_at'])
+        r = self.etick(snapshot=snap(h5=None))
+        self.assertIsNone(r['next_eligible_at'])
+        self.assertIn('unknown', r['next_eligible'])                   # never guessed
+
+    def test_weekly_reset_wins_when_weekly_is_used_up(self):
+        s = snap(h5=50, wk=0)
+        self.assertEqual(rq.quota_reset(s, NOW), s['claude_wk']['resets_at'])
+
+    def test_status_is_actionable(self):
+        self.add_edit('a')
+        self.add_edit('b', ready=False)
+        rq.add_job(self.q, 'c', 'g', self.work, deps=['zz'], ready=True)
+        self.trust(self.other)
+        self.etick()
+        lines = []
+        rq.print_status(self.q, out=lines.append)
+        text = '\n'.join(lines)
+        self.assertIn('blocked: project is not listed', text)
+        self.assertIn('`ready b`', text)
+        self.assertIn('blocked by deps: zz missing', text)
+        self.assertIn('last tick', text)
+        self.assertIn('next eligible: unknown', text)
+
+
+FAKE_CLAUDE = r"""#!@PY@
+import json, os, re, sys
+from pathlib import Path
+text = sys.stdin.read()
+role = re.search(r'ROLE: (\w+)', text).group(1)
+with open(os.environ['FAKE_LOG'], 'a') as fh:
+    fh.write(json.dumps({'role': role, 'argv': sys.argv[1:], 'cwd': os.getcwd(),
+                         'worker': os.environ.get('READY_QUEUE_WORKER'),
+                         'depth': os.environ.get('CROSSTALK_RUN_DEPTH'),
+                         'skip_env': os.environ.get('CROSSTALK_CLAUDE_SKIP_PERMISSIONS')}) + '\n')
+if role == 'planner':
+    print(json.dumps({'steps': [{'title': 'Write out.txt', 'size': 'small', 'instructions': 'create out.txt'}]}))
+else:
+    Path('out.txt').write_text('edited\n')
+    print('SUMMARY: wrote out.txt\nVERIFIED: pass - file exists\nNEXT: none')
+"""
+
+
+class TestEditEndToEnd(EditBase):
+    """Real coordinator subprocess, fake `claude` executable, isolated HOME and usage: no real agent."""
+
+    def setUp(self):
+        super().setUp()
+        self.bin = self.tmp / 'bin'
+        self.bin.mkdir()
+        fake = self.bin / 'claude'
+        fake.write_text(FAKE_CLAUDE.replace('@PY@', sys.executable))
+        fake.chmod(0o755)
+        self.log = self.tmp / 'fake.jsonl'
+        env = {'HOME': str(self.home), 'XDG_CACHE_HOME': str(self.home / '.cache'),
+               'XDG_STATE_HOME': str(self.home / '.local' / 'state'), 'CODEX_HOME': str(self.tmp / 'nocodex'),
+               'CLAUDE_CONFIG_DIR': str(self.tmp / 'noclaude'), 'CROSSTALK_CLAUDE_USAGE': str(self.tmp / 'none.json'),
+               'CROSSTALK_USAGE_DIR': str(self.tmp / 'usage'), 'CROSSTALK_CODEX_BIN': str(self.bin / 'codex'),
+               'CROSSTALK_CLAUDE_BIN': str(fake), 'FAKE_LOG': str(self.log), rq.SKIP_ENV: '1'}
+        p = mock.patch.dict(os.environ, env)
+        p.start()
+        self.addCleanup(p.stop)
+
+    def fake_calls(self):
+        return [json.loads(x) for x in self.log.read_text().splitlines()] if self.log.exists() else []
+
+    def check(self):
+        return f'{sys.executable} -c "import pathlib,sys; sys.exit(0 if pathlib.Path(\'out.txt\').exists() else 1)"'
+
+    def test_trusted_edit_job_runs_through_coordinator_and_check(self):
+        rq.add_job(self.q, 'e2e', 'create out.txt', self.work, type='edit', check=self.check(), ready=True)
+        r = rq.tick(self.q, snapshot=snap, now=NOW, timeout=120)
+        self.assertEqual(r['status'], 'done', Path(r['report']).read_text())
+        self.assertEqual((self.work / 'out.txt').read_text(), 'edited\n')
+        calls = self.fake_calls()
+        self.assertEqual([c['role'] for c in calls], ['planner', 'executor'])
+        ex = calls[1]
+        self.assertIn('--dangerously-skip-permissions', ex['argv'])     # trusted project: the coordinator decides
+        self.assertNotIn('--dangerously-skip-permissions', calls[0]['argv'])
+        self.assertEqual((ex['worker'], ex['depth'], ex['skip_env']), ('1', '1', None))
+        st = o.load_state(self.work)
+        self.assertEqual(st['status'], 'done')
+        self.assertEqual(st['steps'][0]['verification']['check']['status'], 'pass')
+        self.assertEqual(sorted(p.name for p in self.work.iterdir()), ['out.txt'])   # nothing else written
+
+    def test_failing_check_leaves_job_uncertain(self):
+        bad = f'{sys.executable} -c "import sys; sys.exit(3)"'
+        rq.add_job(self.q, 'e2e', 'create out.txt', self.work, type='edit', check=bad, ready=True)
+        r = rq.tick(self.q, snapshot=snap, now=NOW, timeout=120)
+        self.assertEqual(r['status'], 'uncertain', Path(r['report']).read_text())
+        self.assertEqual(o.load_state(self.work)['steps'][0]['state'], 'unverified')
+        r = rq.tick(self.q, snapshot=snap, now=NOW)                    # never retried by the queue
+        self.assertIsNone(r['ran'])
+        self.assertEqual(len([c for c in self.fake_calls() if c['role'] == 'executor']), 1)
+
+    def test_untrusted_project_never_reaches_coordinator(self):
+        rq.add_job(self.q, 'e2e', 'create out.txt', self.work, type='edit', check=self.check(), ready=True)
+        self.trust(self.other)
+        r = rq.tick(self.q, snapshot=snap, now=NOW)
+        self.assertIsNone(r['ran'])
+        self.assertEqual(self.fake_calls(), [])
+        self.assertIsNone(o.load_state(self.work))
+
+
+class TestDrain(EditBase):
+    def setUp(self):
+        super().setUp()
+        self.said = []
+
+    def drain(self, snapshot=None, coord=None, runner=None, **kw):
+        s = snapshot or snap()
+        return rq.drain(self.q, snapshot=s if callable(s) else lambda: s, notify=self.said.append, now=NOW,
+                        binary='/bin/claude-fake', runner=runner or self.runner(),
+                        coord_runner=coord or self.coord(), **kw)
+
+    def patch_job(self, jid, **kw):
+        data = self.q.load()
+        rq.find(data, jid).update(kw)
+        self.q.save(data)
+
+    def test_completion_starts_the_next_job_in_the_same_drain(self):
+        self.add_edit('first')
+        self.add_edit('second', deps=['first'])
+        rq.add_job(self.q, 'review', 'g', self.work, deps=['second'], ready=True)
+        r = self.drain()
+        self.assertEqual(r['ran'], [('first', 'done'), ('second', 'done'), ('review', 'done')])
+        self.assertEqual(r['state'], 'empty')
+        during = self.coord_calls[1][2]                     # the second write started only after the first ended
+        self.assertEqual((during['first'], during['second']), ('done', 'running'))
+
+    def test_uncertain_edit_is_not_replayed_and_stops_dependents(self):
+        self.add_edit('first')
+        self.add_edit('second', deps=['first'])
+        rq.add_job(self.q, 'free', 'g', self.other, ready=True)
+        bad = self.coord(timeout=True, error='timeout')
+        r = self.drain(coord=bad)
+        self.assertEqual(r['ran'], [('first', 'uncertain'), ('free', 'done')])
+        self.assertEqual(r['state'], 'blocked')
+        self.assertIn('first uncertain', r['detail'])
+        self.assertEqual((self.drain()['ran'], len(self.coord_calls)), ([], 1))
+
+    def test_uncertain_edit_blocks_independent_edits_in_that_project_only(self):
+        self.add_edit('a')
+        self.add_edit('same')
+        self.add_edit('elsewhere', cwd=self.other)
+        self.patch_job('a', status='uncertain')
+        self.assertEqual(self.drain()['ran'], [('elsewhere', 'done')])
+        rq.set_field(self.q, 'a', ready=False)              # reviewed
+        self.assertEqual(self.drain()['ran'], [('same', 'done')])
+
+    def test_empty_unapproved_and_single_alert(self):
+        self.add_edit('later', ready=False)
+        r = self.drain()
+        self.assertEqual((r['state'], r['ran']), ('empty', []))
+        self.assertIn('not approved yet: later', r['detail'])
+        self.drain()
+        self.assertEqual(len(self.said), 1)
+
+    def test_blocked_is_not_reported_as_quota_and_does_not_refresh(self):
+        self.add_edit('a')
+        self.trust(self.other)
+        r = self.drain(snapshot=snap(h5=None), refresh=lambda: self.fail('refreshed for a blocked job'))
+        self.assertEqual(r['state'], 'blocked')
+        self.assertIn('trusted-executors', r['detail'])
+
+    def test_known_limit_is_quota_even_when_stale(self):
+        self.add_edit('a')
+        s = snap(h5=win(0, age=9999))
+        r = self.drain(snapshot=s, refresh=lambda: self.fail('refreshed during a known limit'))
+        self.assertEqual((r['state'], r['next_at']), ('quota', s['claude']['resets_at']))
+        self.assertEqual(self.jobs()['a']['status'], 'pending')
+
+    def test_stale_usage_is_unknown_until_refreshed(self):
+        self.add_edit('a')
+        now = [snap(h5=win(80, age=9999))]
+        self.assertEqual(self.drain(snapshot=lambda: now[0])['state'], 'quota_unknown')
+        r = self.drain(snapshot=lambda: now[0], refresh=lambda: now.__setitem__(0, snap()))
+        self.assertEqual(r['ran'], [('a', 'done')])
+
+    def test_edit_keeps_the_coordinator_reserve(self):
+        self.add_edit('a')
+        self.assertEqual(self.drain(snapshot=snap(h5=5), min_left=0)['state'], 'quota')
+        self.assertEqual(self.coord_calls, [])
+
+    def limit(self):
+        return snap(h5=win(0, exhausted=True))
+
+    def test_research_limit_waits_then_retries_once(self):
+        rq.add_job(self.q, 'r', 'g', self.work, ready=True)
+        rq.add_job(self.q, 'after', 'g', self.work, deps=['r'], ready=True)
+        hit = self.runner(code=1, out=rq.LIMIT_TEXT + ' resets 3am')
+        live = [snap()]
+
+        def run(*a):
+            live[0] = self.limit()
+            return hit(*a)
+        r = self.drain(snapshot=lambda: live[0], runner=run)
+        self.assertEqual((r['state'], self.jobs()['r']['status']), ('quota', 'quota_wait'))
+        self.patch_job('r', retry_after=NOW - 1)
+        live[0] = snap()
+        r = self.drain(snapshot=lambda: live[0], runner=run)       # limited again: no second automatic retry
+        self.assertEqual((r['state'], self.jobs()['r']['status']), ('blocked', 'failed'))
+        self.assertEqual(len(self.calls), 2)
+
+    def test_edit_is_never_put_in_quota_wait(self):
+        self.add_edit('a')
+        rep = self.q.reports / 'a.md'
+        rq.write_private(rep, '## Output\n\n' + rq.LIMIT_TEXT)
+        for st in ('failed', 'uncertain'):
+            self.patch_job('a', status=st, note='exit 1', report=str(rep))
+            self.assertEqual(self.drain(snapshot=self.limit())['state'], 'blocked')
+            self.assertEqual(self.jobs()['a']['status'], st)
+
+    def test_abandoned_running_job_is_reported_not_replayed(self):
+        self.add_edit('a')
+        self.patch_job('a', status='running')
+        r = self.drain()
+        self.assertEqual((r['state'], self.jobs()['a']['status'], self.coord_calls), ('blocked', 'uncertain', []))
+
+    def test_live_tick_means_busy(self):
+        self.add_edit('a')
+        with self.q.lock():
+            self.assertEqual(self.drain()['state'], 'busy')
+        self.assertEqual((self.jobs()['a']['status'], self.coord_calls), ('pending', []))
+
+    def test_capacity_pause_without_reset_is_not_hammered(self):
+        self.add_edit('a')
+        pause = self.coord(status='paused', pause_reason='usage limit', next='wait for capacity')
+        with mock.patch.object(rq.time, 'time', return_value=NOW):
+            r = self.drain(coord=pause)
+            self.assertEqual((r['ran'], r['state'], r['next_at']), ([('a', 'paused')], 'quota', NOW + rq.RECHECK))
+            self.assertEqual(self.drain(coord=pause)['ran'], [])
+        self.assertEqual(len(self.coord_calls), 1)
+
+    def test_unreadable_files_stop_dispatch(self):
+        self.add_edit('a')
+        d = o.run_dir(self.work)
+        o._private_dir(d)
+        (d / 'state.json').write_text('{')
+        self.assertIn('unreadable', self.drain()['detail'])
+        self.q.path.write_text('{')
+        with self.assertRaises(rq.Refused):
+            self.drain()
+
+    def test_timeout_stops_the_whole_process_group(self):
+        mark = self.tmp / 'late'
+        child = f'import time, pathlib; time.sleep(2); pathlib.Path({str(mark)!r}).write_text("x")'
+        code = f'import subprocess, sys; print("up", flush=True); subprocess.run([sys.executable, "-c", {child!r}])'
+        r = rq._run([sys.executable, '-c', code], self.tmp, 0.7, dict(os.environ))
+        self.assertTrue(r['timeout'])
+        self.assertIn('up', r['out'])
+        time.sleep(2)
+        self.assertFalse(mark.exists(), 'a grandchild kept writing after the timeout')
+
+
+class TestDrainEndToEnd(TestEditEndToEnd):
+    def test_finished_edit_triggers_the_dependent_edit(self):
+        for jid, deps in (('one', []), ('two', ['one'])):
+            rq.add_job(self.q, jid, f'create out.txt ({jid})', self.work, deps=deps, type='edit',
+                       check=self.check(), ready=True)
+        r = rq.drain(self.q, snapshot=snap, now=NOW, timeout=120)
+        self.assertEqual((r['ran'], r['state']), ([('one', 'done'), ('two', 'done')], 'empty'))
+        self.assertEqual([c['role'] for c in self.fake_calls()], ['planner', 'executor'] * 2)
+
+
 if __name__ == '__main__':
     unittest.main()
