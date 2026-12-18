@@ -10,6 +10,7 @@ Run `crosstalk` to see each agent’s current turn, delegated work and remaining
 - [Performance and memory](docs/performance.md) · Peak memory fell from 1,079 to 85 MiB in a local log benchmark.
 - [Nine live trials](docs/pilot.md) · Parallel scheduling took 28.4% less time than serial execution across three lookups. Standalone Codex was fastest overall.
 - [Parallel work and handoffs](#coordinated-runs-opt-in) · Independent research can run alongside an edit. Each dependent step waits for its inputs.
+- [Local scout](docs/local-scout.md) · Opt-in text tasks on a local Ollama model. It did not pass its quality benchmark, so treat answers as drafts.
 - [Waiting for a reset](docs/wake.md) · Automatic wake for eligible capacity pauses, manual schedules and cancellation.
 
 ![Codex on the left, crosstalk on the right, in one iTerm2 window](docs/side-by-side.png)
@@ -38,6 +39,7 @@ crosstalk web           # Codex and Claude in a browser tab, served on 127.0.0.1
 crosstalk dump          # print the last few events and exit (--full for original text)
 crosstalk --hours 3     # only the last 3 hours
 crosstalk --demo        # try it with a made-up conversation, no logs needed
+crosstalk doctor        # check CLIs, quota readings, status line and checkpoint (read-only)
 ```
 
 Press `h` to filter the terminal to handoffs between agents.
@@ -105,6 +107,24 @@ The opt-in Mac helper `scripts/refresh_claude.py --cwd <trusted project> [--forc
 - Without `--force` it skips (exit 0) when the five-hour reading is fresh or there was no recent Claude activity. It also skips during the cooldown or while another refresh holds the lock, even with `--force`. Output is one line: `ok: five-hour refreshed`, `skip: <reason>` or `fail: <reason>`.
 - Failures exit 1 and send no further keys: `startup-timeout`, `no-command-echo`, `no-usage-screen`, `blocked-screen`, `exited-early`, `cache-not-refreshed` or a missing executable. Bad `--cwd` exits 2. State and the lock live next to the usage cache (`refresh-claude.json`, `refresh-claude.lock`) and record only times, the result and its own session IDs.
 - Success means the five-hour cache entry is valid and was written after launch. Check that before relying on it. A manual `--force` run in a trusted project printed `ok: five-hour refreshed` on December 17 and left no child process.
+
+## Check your setup
+
+```sh
+crosstalk doctor                  # text report for the current directory
+crosstalk doctor --project DIR    # check another project
+crosstalk doctor --json           # one JSON object
+crosstalk doctor --probe          # also run `agy usage --json` once
+```
+
+`doctor` writes nothing. Without `--probe` it starts no process and uses no network. `--probe` queries Antigravity's quota through its CLI and never sends a prompt.
+
+- **CLIs**: the path of `codex`, `claude` and `agy`, or `missing`. `CROSSTALK_CODEX_BIN` and `CROSSTALK_CLAUDE_BIN` are respected.
+- **Quota windows**: each is `ok`, `stale` (older than 10 minutes), `expired` (its reset has passed), `exhausted`, `malformed` or `absent`, with its age and source. Antigravity reads `unknown` until you use `--probe`. Nothing is estimated.
+- **Claude status line**: which user or project settings file sets it, and whether a different command keeps quota readings from being cached. Only the command name is shown, never its arguments or other settings. Doctor can't see inside a wrapper script, so it warns even if yours passes the data on. Managed settings are not checked.
+- **Workflow files**: whether the run checkpoint and `HANDOFF.md` can be read. Having neither is normal. Their contents are never shown.
+
+Exit code 0 means no problems, 1 means warnings and 2 means failures. Failures are a missing `codex` or `claude`, an unreadable or malformed checkpoint or `HANDOFF.md`, and an unusable project directory, checkpoint location or environment setting. Other problems, including a missing `agy`, are warnings. The report includes local CLI paths, so check it before sharing.
 
 ## How it works
 
@@ -241,8 +261,10 @@ codex exec --sandbox read-only|workspace-write -C <project> --color never -o <tm
 ```
 
 - At most one call per CLI (two in total), at most one writing step, and one run per project (lock file). Agents get `CROSSTALK_RUN_DEPTH=1` and cannot start a nested run.
-- The checkpoint is stored in `${CROSSTALK_STATE_DIR:-${XDG_STATE_HOME:-~/.local/state}/crosstalk}/runs/<project>-<hash>/state.json`. Writes are atomic, the file is 0600 in a 0700 directory, and it sits outside the repo. It holds the goal, lead and owner, steps with bounded summaries and verification notes, the next action and the last 40 decisions. It never stores transcripts. `--fresh` archives an unfinished run and starts over.
-- Environment overrides: `CROSSTALK_CODEX_BIN`, `CROSSTALK_CLAUDE_BIN`, and `CROSSTALK_STEP_TIMEOUT` (seconds, default 3600).
+- The checkpoint is stored in `${CROSSTALK_STATE_DIR:-${XDG_STATE_HOME:-~/.local/state}/crosstalk}/runs/<project>-<hash>/state.json`. Writes are atomic, the file is 0600 in a 0700 directory, and it sits outside the repo. It holds the goal, lead and owner, steps with bounded summaries and verification notes, the next action, the last 40 decisions and the sizes of the last 64 calls. It never stores transcripts. `--fresh` archives an unfinished run and starts over.
+- Environment overrides: `CROSSTALK_CODEX_BIN`, `CROSSTALK_CLAUDE_BIN`, `CROSSTALK_STEP_TIMEOUT` (seconds, default 3600) and `CROSSTALK_HANDOFF_CHARS` (default 12000, minimum 3000).
+- Each call is a fresh CLI process. The variable part of its prompt (user note, answer, review notes or resume evidence, dependency reports, plan) stays within `CROSSTALK_HANDOFF_CHARS` characters. The goal, current step, instructions and check line are never trimmed to fit and don't count. If anything is shortened or left out, the prompt and the run log say so.
+- The checkpoint records prompt sizes for the last 64 calls, never prompt text, and `crosstalk status` shows the latest six. Input tokens appear only when the provider reports them with `--structured`; otherwise they are `unknown`. See [docs/context.md](docs/context.md).
 
 ### Ready queue (opt-in)
 

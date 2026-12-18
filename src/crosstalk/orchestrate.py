@@ -80,6 +80,7 @@ MAX_FALLBACKS = 1               # quota fallbacks per step
 MAX_REWORKS = 1                 # executor retries after a failed review
 SUMMARY_LEN = 400
 DECISIONS_KEPT = 40
+CALLS_KEPT = 64                 # per-call size records kept in the checkpoint (never prompt text)
 DEPTH_ENV = 'CROSSTALK_RUN_DEPTH'
 # Provider limit notices as the CLIs print them (line-anchored; never a bare "429" or "rate limit"
 # that a failing test or the agent's own prose may contain). Searched only in a short reply without
@@ -847,6 +848,35 @@ def parse_claude_json(out):
     return res, sid, d.get('is_error', False), '' if sid else 'claude result has no valid session_id'
 
 
+def _count(v):
+    return v if isinstance(v, int) and not isinstance(v, bool) and 0 <= v < 10**12 else None
+
+
+def measured_input(agent, raw):
+    """Input tokens the provider reported for one whole call in its JSON output -> dict(tokens, source), else
+    None (unknown). A call may make many model requests, so this is usage, not the size of the context.
+    claude: input_tokens plus the cache creation/read counts of the result object (absent = none reported).
+    codex: the sum of input_tokens over turn.completed events (cached input is already inside it).
+    Any invalid count or unreadable event makes the total unknown; a partial sum is never recorded."""
+    try:
+        if agent == 'claude':
+            d = json.loads((raw or '').strip())
+            u = d.get('usage') if isinstance(d, dict) and d.get('type') == 'result' else None
+            if not isinstance(u, dict):
+                return None
+            counts = [_count(u.get('input_tokens'))] + [
+                _count(u[k]) for k in ('cache_creation_input_tokens', 'cache_read_input_tokens') if k in u]
+            source = 'claude json usage'
+        else:
+            events = [json.loads(ln) for ln in (raw or '').splitlines() if ln.strip()]
+            turns = [e.get('usage') for e in events if isinstance(e, dict) and e.get('type') == 'turn.completed']
+            counts = [_count(u.get('input_tokens')) if isinstance(u, dict) else None for u in turns]
+            source = 'codex json usage'
+    except ValueError:
+        return None
+    return dict(tokens=sum(counts), source=source) if counts and None not in counts else None
+
+
 def parse_codex_events(out):
     """`codex exec --json` JSONL stdout -> (thread_id|None, error messages, problem, turn_failed). Unknown
     event types are ignored; malformed lines or conflicting thread ids are reported and never yield an id.
@@ -915,33 +945,101 @@ ROLE_TEXT = {
 }
 
 
-def prompt(role, st, step=None, extra=''):
-    lines = [f'[crosstalk run] ROLE: {role}', f'Project: {st["project"]}', f'Goal: {clip(st["goal"], 2000)}',
-             f'Your role: {ROLE_TEXT[role].format(n=MAX_STEPS)}', RULES]
+# Bounded handoff (M8). Every coordinated call is a fresh CLI process and no provider session is resumed, so
+# the prompt is the only context carried between steps. Its variable part (user note, answer, review notes or
+# handoff evidence, dependency reports, plan) stays within HANDOFF_MAX characters, trim notice included.
+HANDOFF_FLOOR = 3000            # the note and the answer (at most 1000 characters each) always fit
+HANDOFF_MIN_ITEM = 200          # an item that would be cut shorter than this is left out instead
+
+
+def _handoff_max(default=12000):
+    try:
+        return max(HANDOFF_FLOOR, int(os.environ.get('CROSSTALK_HANDOFF_CHARS') or default))
+    except ValueError:
+        return default
+
+
+HANDOFF_MAX = _handoff_max()
+
+
+def _size(lines):
+    return sum(len(x) + 1 for x in lines)       # + 1: the newline
+
+
+def _fit(items, room):
+    """Fit items into `room` characters, keeping their order: short items stay whole and the long ones share
+    the rest evenly. If that share is under HANDOFF_MIN_ITEM, the last long item is left out and the rest
+    is shared again. -> (lines, trimmed, omitted)"""
+    keep = list(items)
+    while keep:
+        left, cap = room, None
+        for n, size in enumerate(sorted(len(x) + 1 for x in keep)):
+            share = left // (len(keep) - n)
+            if size > share:
+                cap = share
+                break
+            left -= size
+        if cap is None:
+            return keep, 0, len(items) - len(keep)
+        if cap >= HANDOFF_MIN_ITEM:
+            cut = [x if len(x) + 1 <= cap else x[:cap - 3] + ' …' for x in keep]
+            return cut, sum(len(x) + 1 > cap for x in keep), len(items) - len(keep)
+        del keep[max(i for i, x in enumerate(keep) if len(x) + 1 > cap)]
+    return [], 0, len(items)
+
+
+def _trim_notice(trimmed, omitted):
+    return (f'Note: this handoff was kept within {HANDOFF_MAX} characters: {trimmed} item(s) shortened, '
+            f'{omitted} left out. Inspect the project for details you need instead of guessing.')
+
+
+def prompt_meta(role, st, step=None, extra=''):
+    """-> (prompt text, dict(prompt_chars, handoff_chars, budget, trimmed, omitted)).
+    Fixed, never trimmed and not counted: role, rules, goal, current step, instructions, check line.
+    Counted against HANDOFF_MAX, claimed in this order: user note, BLOCKED answer, extra (review notes or
+    handoff evidence), dependency reports, plan. The section order in the prompt does not depend on it."""
+    head = [f'[crosstalk run] ROLE: {role}', f'Project: {st["project"]}', f'Goal: {clip(st["goal"], 2000)}',
+            f'Your role: {ROLE_TEXT[role].format(n=MAX_STEPS)}', RULES]
+    current, check = [], []
+    part = dict(note=[f'User note: {st["note"]}'] if st.get('note') else [], answer=[],
+                extra=extra.split('\n') if extra else [], deps=[], plan=[])
+    label = dict(deps=['Results of the steps this one depends on:'], plan=['Plan so far:'])
     # A worker only needs its instructions and dependency reports. Lead handoffs retain the plan.
-    if not step and st['steps']:
-        lines.append('Plan so far:')
+    if step:
+        current = [f'Current step: {step["title"]} ({step["size"]})', f'Instructions: {step["instructions"]}']
+        byid = {s.get('id'): s for s in st['steps']}
+        part['deps'] = [f'  [step {d["id"]}: {d["title"]}] {d.get("result") or d.get("summary") or "(no report)"}'
+                        for d in (byid[i] for i in step.get('deps', []) if i in byid)]
+        if step.get('answer'):
+            part['answer'] = [f'Answer to your earlier BLOCKED question: {step["answer"]}']
+        if role == 'executor' and st.get('check'):
+            check = [f'After your reply, crosstalk runs the check the user selected: {check_text(st["check"])}. '
+                     'The step completes only if it passes.']
+    else:
         for i, s in enumerate(st['steps'], 1):
             done = f' - {s["summary"]}' if s.get('summary') else ''
-            lines.append(f'  {s.get("id", i)}. [{s["state"]}] ({s.get("kind", "write")}) {s["title"]}{clip(done, 300)}')
-    if st.get('note'):
-        lines.append(f'User note: {st["note"]}')
-    if step:
-        lines += [f'Current step: {step["title"]} ({step["size"]})', f'Instructions: {step["instructions"]}']
-        byid = {s.get('id'): s for s in st['steps']}
-        deps = [byid[d] for d in step.get('deps', []) if d in byid]
-        if deps:
-            lines.append('Results of the steps this one depends on:')
-            for d in deps:
-                lines.append(f'  [step {d["id"]}: {d["title"]}] {d.get("result") or d.get("summary") or "(no report)"}')
-        if step.get('answer'):
-            lines.append(f'Answer to your earlier BLOCKED question: {step["answer"]}')
-        if role == 'executor' and st.get('check'):
-            lines.append(f'After your reply, crosstalk runs the check the user selected: {check_text(st["check"])}. '
-                         'The step completes only if it passes.')
-    if extra:
-        lines.append(extra)
-    return '\n'.join(lines) + '\n'
+            part['plan'].append(f'  {s.get("id", i)}. [{s["state"]}] ({s.get("kind", "write")}) '
+                                f'{s["title"]}{clip(done, 300)}')
+    full = {k: (label.get(k, []) if v else []) + v for k, v in part.items()}
+    used, trimmed, omitted, notice = sum(map(_size, full.values())), 0, 0, []
+    if used > HANDOFF_MAX:
+        total = sum(map(len, part.values()))
+        used = len(_trim_notice(total, total)) + 1          # reserved first, at its longest
+        for k, v in part.items():
+            lab = label.get(k, [])
+            got, t, o = _fit(v, max(0, HANDOFF_MAX - used - _size(lab)))
+            full[k] = (lab if got else []) + got
+            used, trimmed, omitted = used + _size(full[k]), trimmed + t, omitted + o
+        notice = [_trim_notice(trimmed, omitted)]
+        used = sum(map(_size, full.values())) + _size(notice)
+    text = '\n'.join(head + full['plan'] + full['note'] + current + full['deps'] + full['answer'] + check
+                     + full['extra'] + notice) + '\n'
+    return text, dict(prompt_chars=len(text), handoff_chars=used, budget=HANDOFF_MAX, trimmed=trimmed,
+                      omitted=omitted)
+
+
+def prompt(role, st, step=None, extra=''):
+    return prompt_meta(role, st, step, extra)[0]
 
 
 def call(agent, path, role, text, project, rdir, timeout=None, structured=False, skip_permissions=False):
@@ -1002,7 +1100,8 @@ def call(agent, path, role, text, project, rdir, timeout=None, structured=False,
     limit = '' if timeout else provider_limit(code, out, err)
     return dict(ok=code == 0 and bool(out.strip()) and not limit and not failed, code=code, out=out,
                 err=clip(err, 300), quota=bool(limit), limit=limit, timeout=timeout, failed=failed,
-                session=dict(id=sid) if sid else None, structured=problem if structured else '')
+                session=dict(id=sid) if sid else None, structured=problem if structured else '',
+                measured=measured_input(agent, raw) if structured else None)
 
 
 def new_step(i, title, size='substantial', instructions='', kind='write', deps=None):
@@ -1068,6 +1167,15 @@ def normalize(st):
     for i, s in enumerate(st['steps'], 1):
         for k, v in new_step(i, s.get('title', '?')).items():
             s.setdefault(k, v)
+
+
+def call_text(c):
+    """One status line for a per-call size record."""
+    cut = f', {c.get("trimmed")} shortened, {c.get("omitted")} left out' if c.get('trimmed') or c.get('omitted') else ''
+    tok = c.get('input_tokens')
+    return (f'{"step " + str(c["step"]) + " " if c.get("step") is not None else ""}{c.get("kind")} {c.get("agent")}: '
+            f'prompt {c.get("prompt_chars")} chars, handoff {c.get("handoff_chars")}/{c.get("budget")}{cut}, '
+            + ('input tokens unknown' if tok is None else f'{tok} input tokens for the call ({c.get("token_source")})'))
 
 
 def handoff_lines(st, step=None):
@@ -1149,6 +1257,24 @@ class Coordinator:
     def save(self, st):
         save_state(st)
 
+    def record_call(self, st, kind, agent, role, meta, step=None):
+        """Append the size record of the call about to start (sizes only, never prompt text) and log any trim.
+        The caller saves the checkpoint before the call."""
+        rec = dict(step=step['id'] if step else None, kind=kind, agent=agent, role=role, at=round(time.time()),
+                   **meta, input_tokens=None, token_source=None)
+        st['calls'] = ((st.get('calls') or []) + [rec])[-CALLS_KEPT:]
+        if meta['trimmed'] or meta['omitted']:
+            self.decide(st, f'{self.label(st, step) if step else kind}: handoff to {agent} kept within '
+                            f'{meta["budget"]} characters ({meta["trimmed"]} shortened, {meta["omitted"]} left out)')
+        return rec
+
+    @staticmethod
+    def record_tokens(rec, r):
+        """Add the input tokens the provider reported for this call; otherwise they stay unknown (None)."""
+        m = r.get('measured')
+        if m:
+            rec.update(input_tokens=m['tokens'], token_source=m['source'])
+
     def record_session(self, st, holder, kind, agent, r):
         """--structured: keep the validated provider session id of this call on its step (or the run, for
         planning) for follow-up; never raw events. A problem with the events is logged, never fatal here."""
@@ -1197,14 +1323,18 @@ class Coordinator:
                   and 100 - e['pct'] <= WARN]
         st['blocks'][agent] = min(resets) if resets else 0   # 0: blocked for the rest of this run
 
-    def agent_call(self, st, agent, role, text, timeout=None):
+    def agent_call(self, st, agent, role, kind, extra='', timeout=None):
         h = self.healths(st)[agent]
         if not h['path']:
             return dict(ok=False, code=-1, out='', err=f'{agent} CLI not found', quota=False, timeout=False)
+        text, meta = prompt_meta(role, st, extra=extra)
+        rec = self.record_call(st, kind, agent, role, meta)
         st['owner'] = agent
         self.save(st)
-        return call(agent, h['path'], role, text, self.project, self.rdir, timeout=timeout,
-                    structured=bool(st.get('structured')))
+        r = call(agent, h['path'], role, text, self.project, self.rdir, timeout=timeout,
+                 structured=bool(st.get('structured')))
+        self.record_tokens(rec, r)
+        return r
 
     # --- return to the preferred lead ---
     def track(self, st, H=None, snap=None):
@@ -1268,7 +1398,7 @@ class Coordinator:
         self.save(st)            # persisted first: a crash, resume or wake never repeats this attempt
         reason = f'returning the lead to the preferred {pref} ({why})'
         extra = '\n'.join([f'Reason: {reason}.'] + [f'Handoff: {ln}' for ln in handoff_lines(st)])
-        r = self.agent_call(st, pref, 'transfer', prompt('transfer', st, extra=extra), timeout=PROBE_TIMEOUT)
+        r = self.agent_call(st, pref, 'transfer', 'return', extra, timeout=PROBE_TIMEOUT)
         st['owner'] = None
         if r['ok'] and ack_lead(r['out']):
             st['lead'] = pref
@@ -1666,6 +1796,7 @@ class Coordinator:
             del self.inflight[job['agent']]
             pre = self.halt
             if job['kind'] != 'check':
+                self.record_tokens(job['record'], r)
                 self.record_session(st, job['step'], job['kind'], job['agent'], r)
             self.finish(st, job, r)
             s = job['step']
@@ -1795,7 +1926,8 @@ class Coordinator:
         others = [f'{a} on step {j["step"]["id"]}' for a, j in self.inflight.items()]
         self.decide(st, f'{label}: {kind} -> {agent}: {why}' + (f' (parallel with {", ".join(others)})' if others else ''))
         self.inflight[agent] = job
-        text = prompt(role, st, s, extra)
+        text, meta = prompt_meta(role, st, s, extra)
+        job['record'] = self.record_call(st, kind, agent, role, meta, s)
         path = H[agent]['path']
         structured = bool(st.get('structured'))
         # trusted Claude write jobs only, and only with this invocation's explicit opt-in
@@ -1990,7 +2122,7 @@ class Coordinator:
             self.pause(st, f'lead transfer limit reached ({MAX_TRANSFERS}); {reason}',
                        'pick a lead and `crosstalk resume`')
         extra = '\n'.join([f'Reason: {reason}.'] + [f'Handoff: {ln}' for ln in handoff_lines(st)])
-        r = self.agent_call(st, new, 'transfer', prompt('transfer', st, extra=extra))
+        r = self.agent_call(st, new, 'transfer', 'transfer', extra)
         if not (r['ok'] and ack_lead(r['out'])):   # exact `ACK: lead`, fail closed
             self.pause(st, f'{new} did not acknowledge the lead transfer ({reason})',
                        'confirm the lead, then `crosstalk resume`')
@@ -2018,7 +2150,7 @@ class Coordinator:
                 self.pause(st, f'lead {lead} is {h["status"]} ({h["note"]}): capacity protected at '
                                f'<= {PROTECT:g}%, no planning call', 'wait for capacity, then `crosstalk resume`')
             self.decide(st, f'planning with {lead} (read-only)')
-            r = self.agent_call(st, lead, 'planner', prompt('planner', st))
+            r = self.agent_call(st, lead, 'planner', 'plan')
             self.record_session(st, st, 'plan', lead, r)
             if r['ok']:
                 if tag(r['out'], 'BLOCKED'):
@@ -2099,6 +2231,11 @@ def status(project, out=print, snap_fn=None):
         if s.get('touched') and s['state'] != 'done':
             out(f'       files changed: {touched_text(s["touched"])}')
     out(f'next:   {st.get("next") or "-"}')
+    calls = st.get('calls') or []          # absent in checkpoints written before calls were recorded
+    if calls:
+        out(f'recent calls (each a fresh process; {len(calls)} recorded):')
+        for rec in calls[-6:]:
+            out(f'  {call_text(rec)}')
     out('recent decisions:')
     for d in st['decisions'][-6:]:
         out(f'  {d}')

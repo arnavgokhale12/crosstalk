@@ -18,6 +18,9 @@ def main(argv=None):
     if argv[:1] == ['report']:
         from . import report           # read-only summary of the run checkpoint; no agent or model call
         sys.exit(report.main(argv[1:]))
+    if argv[:1] == ['doctor']:
+        from . import doctor           # read-only setup check; agy is queried only with --probe
+        sys.exit(doctor.main(argv[1:]))
     if argv[:1] == ['windows']:
         from . import windows          # local 5h quota history and session summaries; no model call
         sys.exit(windows.main(argv[1:]))
@@ -29,7 +32,8 @@ def main(argv=None):
                                         '[--lead auto|codex|claude] [--dry-run] [--direct] · crosstalk status · '
                                         'crosstalk resume · crosstalk wake [--at HH:MM | --in 2h] [--background] '
                                         '[--dry-run] | wake status | wake cancel · crosstalk report '
-                                        '[--project DIR] [--json] (read-only run summary) · crosstalk windows [--goal TEXT] [--focus TEXT] '
+                                        '[--project DIR] [--json] (read-only run summary) · crosstalk doctor '
+                                        '[--project DIR] [--json] [--probe] (read-only setup check) · crosstalk windows [--goal TEXT] [--focus TEXT] '
                                         '[--handoff TEXT] [--json] (5h quota history and sessions). See the README, '
                                         '"Coordinated runs", docs/wake.md and docs/report.md.')
     ap.add_argument('mode', nargs='?', default='tui', choices=['tui', 'web', 'dump'],

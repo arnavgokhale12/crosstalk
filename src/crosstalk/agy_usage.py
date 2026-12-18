@@ -16,6 +16,15 @@ from datetime import datetime
 BUCKET = 'gemini-weekly'
 INTERVAL = 300        # seconds between background refreshes
 TIMEOUT = 10          # seconds before one `agy usage` call is abandoned
+# diagnose() reasons (a nonzero exit is `exit code N`)
+OK = 'ok'
+ABSENT = 'absent'
+TIMED_OUT = 'timeout'
+NO_START = 'could not start'
+UNPARSEABLE = 'unparseable output'
+NOT_SUCCESS = 'status not SUCCESS'
+NO_BUCKET = 'weekly bucket missing'
+BAD_BUCKET = 'malformed bucket'
 
 
 def _epoch(v):
@@ -25,12 +34,14 @@ def _epoch(v):
         return None
 
 
-def parse(raw, now=None):
-    """Entry for the gemini-weekly bucket from `agy usage --json` output, or None."""
+def _inspect(raw, now=None):
+    """(entry or None, reason) for the gemini-weekly bucket. The reason never quotes the output."""
     try:
         doc = json.loads(raw) if isinstance(raw, (str, bytes)) else raw
-        if not isinstance(doc, dict) or doc.get('status') != 'SUCCESS':
-            return None
+        if not isinstance(doc, dict):
+            return None, UNPARSEABLE
+        if doc.get('status') != 'SUCCESS':
+            return None, NOT_SUCCESS
         groups = ((doc.get('command') or {}).get('data') or {}).get('groups') or []
         for g in groups:
             for b in (g or {}).get('buckets') or []:
@@ -38,28 +49,43 @@ def parse(raw, now=None):
                     continue
                 frac = b.get('remaining_fraction')
                 if isinstance(frac, bool) or not isinstance(frac, (int, float)) or not 0 <= frac <= 1:
-                    return None
+                    return None, BAD_BUCKET
                 return {'pct': round((1 - frac) * 100, 2),
                         'seen_at': time.time() if now is None else now,
-                        'resets_at': _epoch(b.get('reset_time'))}
+                        'resets_at': _epoch(b.get('reset_time'))}, OK
     except (ValueError, TypeError, AttributeError):
-        return None
-    return None
+        return None, UNPARSEABLE
+    return None, NO_BUCKET
+
+
+def parse(raw, now=None):
+    """Entry for the gemini-weekly bucket from `agy usage --json` output, or None."""
+    return _inspect(raw, now)[0]
+
+
+def diagnose(timeout=TIMEOUT, now=None):
+    """(entry or None, reason). Runs `agy usage --json` at most once; the reason is one of the
+    constants above or `exit code N`, never anything agy printed."""
+    agy = shutil.which('agy')
+    if not agy:
+        return None, ABSENT
+    try:
+        r = subprocess.run([agy, 'usage', '--json'], stdin=subprocess.DEVNULL, capture_output=True,
+                           text=True, timeout=timeout)
+    except subprocess.TimeoutExpired:
+        return None, TIMED_OUT
+    except (OSError, subprocess.SubprocessError):
+        return None, NO_START
+    except UnicodeDecodeError:
+        return None, UNPARSEABLE
+    if r.returncode != 0:
+        return None, f'exit code {r.returncode}'
+    return _inspect(r.stdout, now)
 
 
 def read_quota(timeout=TIMEOUT, now=None):
     """Query `agy usage --json` once. None when agy is absent, slow, failing or the bucket is missing."""
-    agy = shutil.which('agy')
-    if not agy:
-        return None
-    try:
-        r = subprocess.run([agy, 'usage', '--json'], stdin=subprocess.DEVNULL, capture_output=True,
-                           text=True, timeout=timeout)
-    except (OSError, subprocess.SubprocessError):
-        return None
-    if r.returncode != 0:
-        return None
-    return parse(r.stdout, now)
+    return diagnose(timeout, now)[0]
 
 
 class Poller:

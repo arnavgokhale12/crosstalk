@@ -2,7 +2,7 @@
 
 `crosstalk scout --local` sends one short text task to a Qwen3 4B model running in [Ollama](https://ollama.com) on this machine. It never falls back to Antigravity, Claude or Codex. Use it for a first pass on text you don't want to send to a provider.
 
-**Status:** tested against a mock server only. It has not been run with a real model, so answer quality, speed and memory use are unknown. Crosstalk never installs Ollama or downloads a model.
+**Status:** runs against a real model, but **did not pass its quality benchmark** on December 18, 2026 ([results](local-model-plan.md#benchmark-result-december-18-2026)). In that run it dropped one of 30 items from a grouping task, every time, without saying so. Treat each answer as a draft and check lists for missing items. Crosstalk never installs Ollama or downloads a model.
 
 ```sh
 crosstalk scout --local --check                                  # is it ready? sends no prompt
@@ -60,7 +60,7 @@ Check the hardware and disk gates in the [local model plan](local-model-plan.md#
 3. Confirm that it listens on loopback only: `lsof -nP -iTCP:11434 -sTCP:LISTEN`.
 4. Run `crosstalk scout --local --check`.
 
-Then run the plan's benchmark before relying on it.
+The [benchmark result](local-model-plan.md#benchmark-result-december-18-2026) comes from one 16 GB M1 Pro. Speed and memory use will differ on other machines.
 
 ## Not connected to anything else
 

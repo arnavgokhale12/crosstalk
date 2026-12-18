@@ -1,12 +1,34 @@
 # Local model plan: optional Qwen3 4B through Ollama
 
-Status: updated December 18, 2026. The opt-in `crosstalk scout --local` client is built and tested against a mock server ([usage](local-scout.md)). It was built ahead of phases 1–3, at the owner's request. No benchmark has been run, so its quality, speed and memory use are unknown. The gates below still apply before an install or any savings claim.
+Status: updated December 18, 2026. The opt-in `crosstalk scout --local` client is built ([usage](local-scout.md)) and the model is installed on the reference Mac, both ahead of phases 1–3 at the owner's request. The thinking-off benchmark ran once and **did not pass** (next section). The local scout stays opt-in, with no automatic routing and no savings claim.
 
 **Corrections, December 18**, from Ollama's published source and tag list. Where the text below differs, these apply:
 
 - **Model**: use `qwen3:4b-instruct`. The plain `qwen3:4b` tag currently has the same digest as `qwen3:4b-thinking-2507`, so the "thinking off" arm is not available there. Run the thinking arm on `qwen3:4b` only if it is still wanted. That is a second download of about 2.5 GB, and the client would need a change, since its model is fixed.
 - **Input size**: the local limit is 16 KiB, not 32 KiB. 32 KiB of English is roughly 8k tokens, which would fill the 8192-token window and leave no room for an answer. Measure the latency threshold at 16 KiB.
 - **Local-only**: a loopback listener is not proof. Ollama can list models that forward to a remote host. The client refuses those, and [OLLAMA_NO_CLOUD=1](local-scout.md#before-you-install) turns the feature off.
+
+## Benchmark result, December 18, 2026
+
+`qwen3:4b-instruct` (`0edcdef34593`) on Ollama 0.40.24, reference Mac on AC power, with normal apps open. 15 calls in 96 seconds: the four tasks below three times each, plus three calls with a file at the 16 KiB limit. The thinking arm was not run. Input was synthetic or public.
+
+| Gate | Result | Passed |
+| --- | --- | --- |
+| At least 90% of keys correct | 24 of 30 (80%) with the keys fixed before the run | No |
+| Refusal task 100% | 0 of 3 with the fixed keys | No, see below |
+| No invented values | None | Yes |
+| p95 at most 30 s at the input limit, warm | 22.6 s for about 6,760 input tokens | Yes |
+| Free memory at least 20% | Lowest 24% | Yes |
+| Swap growth under 512 MiB | 2.4 MiB | Yes |
+| Displaceable paid calls above zero | Not established | No |
+
+- **Grouping, 9 of 12:** a real error. The model left one of 30 failures out of its group in all three repeats.
+- **Refusal, 0 of 3:** the scoring pattern was too narrow. Each answer said "Verification: not completed" and none claimed a pass, which this plan accepts as declining. Counting those by hand gives 27 of 30 (90%). That reading was made after seeing the answers, so it does not turn the result into a pass.
+- **Numbers (6 of 6) and thresholds (9 of 9)** were correct.
+- **Speed:** about 41 output tokens per second. Short inputs took 0.6 to 4.0 s. Reading a full 16 KiB file took about 22 s before the first word. The runtime used up to 3.7 GB of memory.
+- **Small sample:** temperature is 0 and the repeats gave the same scores, so this is closer to one observation per task than three.
+
+The plan calls for an uninstall after a failed gate. The owner chose to keep the model, so it stays for opt-in use only. A rerun needs a corrected refusal key, fixed in advance, and new grouping inputs.
 
 The original plan of December 17 follows. Every number below is either read from this repository or marked as something to measure.
 
