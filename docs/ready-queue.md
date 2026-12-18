@@ -47,11 +47,11 @@ python3 $Q add --id port-review --goal "Review the parser port" --cwd ~/code/app
 ```
 
 - **Only watched.** The queue never starts, signals, resumes or replays the worker, and `requeue` refuses it. The process id and start time are saved, so a reused id isn't mistaken for the worker. A process that can't be inspected stays `watching`.
-- **Result.** Have the worker write the file before it exits. The first word of the first nonblank line decides: `DONE` is `done`, `BLOCKED` or `FAILED` is `failed`. A missing, unchanged, linked, oversized or other file is `uncertain`. Nothing else in the file is used. Its text is never run, read for jobs or flags, or copied into an alert. `DONE` is the worker's own claim, so queue a review after it.
+- **Result.** Give each worker its own result file and have it write the file before it exits. The first word of the first nonblank line decides: `DONE` is `done`, `BLOCKED` or `FAILED` is `failed`. A missing, unchanged, linked, oversized or other file is `uncertain`. Nothing else in the file is used. Its text is never run, read for jobs or flags, or copied into an alert. `DONE` is the worker's own claim, so queue a review after it.
 - **Alerts.** The new status is saved before the alert, so a crash can't lose it. A failed alert is tried again on later drains, three times at most, and `status` shows when one wasn't delivered. If a drain dies between sending the alert and saving that, the alert can repeat. Return `False` from `notify` when sending failed. A `drain` without a `notify` callback, such as the command line one, leaves the alert for one that has it.
 - **Next job.** The alert names each job that depends on the worker: either it goes to Claude, or what blocks it. Jobs still need `--ready`, and quota rules still apply. Claude is the only agent the queue starts.
-- **Acknowledged handoff.** A follow-up job is `offered` before launch. A research job must reply with the exact line `ACK: <job id>`, otherwise it ends `uncertain`. For an edit job the coordinator's own checkpoint is the acknowledgment. `status` shows the state.
-- **Same project.** Edit jobs for the same directory wait while the worker runs, and after an `uncertain` end until you inspect it and `pause` the direct job.
+- **Acknowledged handoff.** A follow-up job is `offered` before launch. A research job must reply with the exact line `ACK: <job id>` and no `BLOCKED:` line, otherwise it ends `uncertain`. For an edit job the coordinator's own checkpoint is the acknowledgment. `status` shows the state.
+- **Same project.** Edit jobs for the same directory wait while the worker runs, and after a `failed` or `uncertain` end until you inspect it and `pause` the direct job. Only the identical directory counts, not a parent or child folder.
 
 ## Drain
 

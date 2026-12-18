@@ -1708,6 +1708,7 @@ class Coordinator:
     def loop(self, st, cont, answer=None):
         self.inflight, self.results, self.halt = {}, queue.Queue(), None
         self.max_inflight = len(AGENTS) if st.get('parallel') and not st.get('direct') else 1
+        self.take_answer(st, answer)     # before planning or any pause, so it is never lost
         try:
             if not st['steps']:
                 if st.pop('provisional_lead', False):     # nobody has led yet: choose now, no transfer
@@ -1723,7 +1724,7 @@ class Coordinator:
                     self.ensure_lead(st)
                 self.plan(st)
             normalize(st)
-            self.prepare(st, cont, answer)
+            self.prepare(st, cont)
             self.run_dag(st)
             st.update(status='done', owner=None, running={}, next='', pause_reason='')
             self.decide(st, f'done: {len(st["steps"])} steps completed')
@@ -1751,11 +1752,19 @@ class Coordinator:
             self.out('interrupted; checkpoint saved')
             return 130
 
-    def prepare(self, st, cont, answer):
-        """Make a loaded checkpoint safe to schedule: nothing is left 'running'."""
+    def take_answer(self, st, answer):
+        """Save `--answer` on every blocked step, or as a note for every prompt when none is blocked."""
+        if not (answer or '').strip():
+            return
         blocked = [s for s in st['steps'] if s['state'] == 'blocked']
-        if answer and not blocked:
+        for s in blocked:
+            s.update(state='pending', answer=answer.strip(), blocked='')
+        if not blocked:
             st['note'] = answer.strip()
+        self.save(st)
+
+    def prepare(self, st, cont):
+        """Make a loaded checkpoint safe to schedule: nothing is left 'running'."""
         for s in st['steps']:
             label = self.label(st, s)
             if s['state'] in ('running', 'interrupted') and s['kind'] == 'write':
@@ -1779,8 +1788,6 @@ class Coordinator:
                                    'resume with --check "<command>" to verify independently, or '
                                    '--continue-interrupted to let the executor finish')
                     s.update(state=s.get('retry') or 'pending', resume_note=True)
-            elif s['state'] == 'blocked' and answer:
-                s.update(state='pending', answer=answer.strip(), blocked='')
 
     @staticmethod
     def label(st, s):

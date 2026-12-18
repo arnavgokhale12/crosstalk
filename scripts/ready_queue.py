@@ -288,6 +288,7 @@ def check_result_path(path):
         raise Refused(f'the result folder {p.parent} does not exist')
     if not p.parent.is_dir() or folder.st_uid != os.getuid():
         raise Refused(f'the result folder {p.parent} must be a folder you own')
+    p = p.parent.resolve() / p.name             # one spelling, so two workers can't share a file unnoticed
     try:
         st = p.lstat()
     except FileNotFoundError:
@@ -337,7 +338,8 @@ def check_direct(data):
         if state == 'unknown' or (state == 'alive' and start == j['pid_start']):
             continue
         status, note = read_result(j)
-        j.update(status=status, note=note, finished_at=time.time(), notice='pending', notice_tries=0)
+        j.update(status=status, note=note, finished_at=time.time(), notice='pending', notice_tries=0,
+                 ready=True)                    # a pause while it ran doesn't count as a review of its outcome
         settled.append(j['id'])
     return settled
 
@@ -376,12 +378,14 @@ def route(data, jid, snap, now, min_left):
     return out
 
 
-def deliver(q, data, say, snap, now, min_left):
+def deliver(q, data, say, snap, now, min_left, tried):
     """Send saved completion notices. Called with the lock held, so two drains can't send the same one. Each
-    attempt is saved first: a crash or a failed alert is retried, at most NOTICE_TRIES times in all."""
+    attempt is saved first: a crash or a failed alert is retried, at most NOTICE_TRIES times in all and once
+    per drain (`tried` holds the ids this drain already tried)."""
     for j in data['jobs']:
-        if j.get('notice') != 'pending':
+        if j.get('notice') != 'pending' or j['id'] in tried:
             continue
+        tried.add(j['id'])
         if j.get('notice_tries', 0) >= NOTICE_TRIES:
             j['notice'] = 'undelivered'
             q.save(data)
@@ -442,7 +446,9 @@ def ack_line(job):
 
 
 def acknowledged(job, text):
-    return any(ln.strip() == ack_line(job) for ln in (text or '').splitlines())
+    """The exact ACK line, and no line that also refuses."""
+    lines = [ln.strip() for ln in (text or '').splitlines()]
+    return ack_line(job) in lines and not any(ln.startswith('BLOCKED:') for ln in lines)
 
 
 def prompt_for(job, handoff=()):
@@ -647,7 +653,7 @@ def preflight_edit(job, now, data=None):
     for other in (data or {}).get('jobs', []):
         if other['status'] == 'watching' and other['cwd'] == job['cwd']:
             return None, f'direct worker {other["id"]} (pid {other["pid"]}) is still working in this project'
-        if (other['status'] == 'uncertain' and job_type(other) == 'direct' and other.get('ready')
+        if (other['status'] in ('uncertain', 'failed') and job_type(other) == 'direct' and other.get('ready')
                 and other['cwd'] == job['cwd']):
             return None, (f'direct worker {other["id"]} may have left partial edits in this project; inspect them, '
                           f'then `pause {other["id"]}`')
@@ -850,7 +856,7 @@ def _tick(q, data, snapshot, runner, binary, timeout, min_left, now, dry_run, co
     if handoff and acknowledged(job, r['out']):
         job['handoff'].update(state='acknowledged', at=time.time())
     elif handoff and status == 'done':
-        status, note = 'uncertain', f'the reply has no `{ack_line(job)}` line, so the handoff was not accepted'
+        status, note = 'uncertain', f'the reply has no clear `{ack_line(job)}` line, so the handoff was not accepted'
     report = q.reports / f'{job["id"]}-{int(started)}.md'
     write_private(report, render_report(job, r, status, started))
     job.update(status=status, finished_at=time.time(), report=str(report), note=note)
@@ -1022,7 +1028,7 @@ def drain(q, snapshot=read_snapshot, refresh=None, notify=None, min_left=MIN_LEF
     guard()
     say = notify or (lambda _msg: None)
     clock = (lambda: now) if now else time.time
-    ran = []
+    ran, tried = [], set()
 
     def settle(state, detail, at=None):
         res = {'state': state, 'detail': detail, 'ran': ran, 'next_at': at}
@@ -1044,7 +1050,7 @@ def drain(q, snapshot=read_snapshot, refresh=None, notify=None, min_left=MIN_LEF
             with q.lock():
                 data, notes = recover(q, snap, t)
                 if notify:                       # without a callback the notice stays saved for one that has it
-                    deliver(q, data, notify, snap, t, min_left)
+                    deliver(q, data, notify, snap, t, min_left, tried)
         except Refused as e:
             if 'locked' not in str(e):
                 raise
@@ -1124,6 +1130,10 @@ def add_job(q, jid, goal, cwd, deps=(), ready=False, type='research', check=None
         data = q.load()
         if any(j['id'] == jid for j in data['jobs']):
             raise Refused(f'duplicate id {jid!r}')
+        if type == 'direct':
+            same = [w['id'] for w in watchers(data) if w['result'] == str(result)]
+            if same:
+                raise Refused(f'{same[0]} already reports to {result}; give each worker its own result file')
         deps = list(dict.fromkeys(deps))
         if jid in deps:
             raise Refused('a job cannot depend on itself')

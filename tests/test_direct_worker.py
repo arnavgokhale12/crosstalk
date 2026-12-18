@@ -79,6 +79,20 @@ class Add(DirectBase):
             with self.subTest(kw), self.assertRaises(rq.Refused):
                 rq.add_job(self.q, 'x', 'g', self.work, **kw)
 
+    def test_two_live_workers_cannot_share_a_result_file(self):
+        self.proc[5] = ('alive', START)
+        self.add('a')
+        (self.tmp / 'alias').symlink_to(self.out)
+        for path in (self.result, self.tmp / 'alias' / 'result'):
+            with self.subTest(path=path), self.assertRaises(rq.Refused):
+                self.add('b', pid=5, result=str(path))
+        self.finish()
+        self.drain()
+        self.add('b', pid=5)                              # free again; the old DONE is recorded as old
+        self.proc.pop(5)
+        self.drain()
+        self.assertEqual(self.jobs()['b']['status'], 'uncertain')
+
     def test_queue_never_selects_or_requeues_it(self):
         self.add()
         self.assertIsNone(self.tick()['ran'])
@@ -219,6 +233,14 @@ class Notices(DirectBase):
             self.assertEqual(len(tries), rq.NOTICE_TRIES)
             self.assertEqual((self.jobs()['w']['status'], self.jobs()['w']['notice']), ('done', 'undelivered'))
 
+    def test_one_drain_uses_one_attempt_even_when_it_runs_other_jobs(self):
+        self.add()
+        for jid in ('a', 'b', 'c'):
+            self.review(jid, deps=())
+        self.finish()
+        self.assertEqual(len(self.drain(notify=lambda m: False)['ran']), 3)
+        self.assertEqual((self.jobs()['w']['notice'], self.jobs()['w']['notice_tries']), ('pending', 1))
+
     def test_tick_and_drain_without_notify_leave_the_notice_for_later(self):
         self.add()
         self.finish()
@@ -262,6 +284,14 @@ class Followup(DirectBase):
         self.assertEqual(self.jobs()['review']['handoff']['state'], 'offered')
         self.drain()
         self.assertEqual(len(self.ran), 1)
+
+    def test_ack_with_a_refusal_is_not_accepted(self):
+        self.add()
+        self.review()
+        self.finish()
+        r = self.drain(reply='ACK: review\nBLOCKED: cannot read the project')
+        self.assertEqual(r['ran'], [('review', 'uncertain')])
+        self.assertEqual(self.jobs()['review']['handoff']['state'], 'offered')
 
     def test_unapproved_followup_is_named_and_not_started(self):
         self.add()
@@ -310,15 +340,22 @@ class SameProject(DirectBase):
         self.finish()
         self.assertEqual(self.drain()['ran'], [('same', 'done')])
 
-    def test_uncertain_worker_holds_edits_until_reviewed(self):
-        self.add()
-        self.add_edit('same')
-        self.finish('eh\n')
-        r = self.drain()
-        self.assertEqual((r['ran'], r['state']), ([], 'blocked'))
-        self.assertIn('`pause w`', r['detail'])
-        rq.set_field(self.q, 'w', ready=False)
-        self.assertEqual(self.drain()['ran'], [('same', 'done')])
+    def test_unfinished_worker_holds_edits_until_reviewed_even_if_paused_while_running(self):
+        for i, (text, early) in enumerate((('eh\n', False), ('eh\n', True), ('FAILED\n', False))):
+            with self.subTest(text=text, early=early):
+                w, e = f'w{i}', f'same{i}'
+                self.proc[4242] = ('alive', START)
+                self.result.unlink(missing_ok=True)
+                self.add(w)
+                self.add_edit(e)
+                if early:
+                    rq.set_field(self.q, w, ready=False)
+                self.finish(text)
+                r = self.drain()
+                self.assertEqual((r['ran'], r['state']), ([], 'blocked'))
+                self.assertIn(f'`pause {w}`', r['detail'])
+                rq.set_field(self.q, w, ready=False)
+                self.assertEqual(self.drain()['ran'], [(e, 'done')])
 
     def test_recovery_of_running_jobs_leaves_watched_ones(self):
         self.add()

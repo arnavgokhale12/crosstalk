@@ -65,6 +65,26 @@ class RefusedBeforeStart(t.Base):
             self.coordinator().resume(answer='a' * (o.ANSWER_MAX + 1))
         self.assertEqual(o.load_state(self.project), before)
 
+    def test_answer_to_a_blocked_planner_reaches_the_next_planner(self):
+        self.scenario({'planner': [{'out': 'BLOCKED: which database?'}, {'out': 'BLOCKED: which version?'},
+                                   {'out': t.PLAN}],
+                       'reviewer': [{'out': 'VERDICT: pass\nNOTES: ok'}]})
+        self.assertEqual(self.coord().start('build it', lead='claude', direct=True), 2)
+        self.assertEqual(self.coord().resume(answer='use sqlite\nversion 3'), 2)
+        self.assertEqual(o.load_state(self.project)['note'], 'use sqlite\nversion 3')     # kept by the new pause
+        prompts = [c['text'] for c in self.calls(role='planner')]
+        self.assertNotIn('use sqlite', prompts[0])
+        self.assertIn('User note: use sqlite\nversion 3\n', prompts[1])
+
+    def test_answer_survives_a_pause_on_an_earlier_interrupted_step(self):
+        steps = [dict(o.new_step(1, 'a', deps=[]), state='interrupted'),
+                 dict(o.new_step(2, 'b', deps=[]), state='blocked', blocked='which?')]
+        o.save_state(dict(version=2, project=str(Path(self.project).resolve()), goal='g', status='paused', steps=steps,
+                          lead='claude', preferred='claude', direct=True, parallel=False, created_at=1, decisions=[],
+                          blocks={}, transfers=0, running={}, owner=None, pause_reason='q', next='n'))
+        self.assertEqual(self.coord().resume(answer='the second'), 2)
+        self.assertEqual(o.load_state(self.project)['steps'][1]['answer'], 'the second')
+
 
 if __name__ == '__main__':
     unittest.main()
