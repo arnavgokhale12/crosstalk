@@ -226,7 +226,7 @@ def read_snapshot():
     if usage is None:
         return None
     try:
-        return usage.snapshot()
+        return usage.snapshot(time.time())      # an explicit time skips the 15 s reuse, so a refresh is seen
     except Exception:
         return None
 

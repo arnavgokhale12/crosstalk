@@ -711,6 +711,22 @@ class TestDrain(EditBase):
         r = self.drain(snapshot=lambda: now[0], refresh=lambda: now.__setitem__(0, snap()))
         self.assertEqual(r['ran'], [('a', 'done')])
 
+    def test_refreshed_usage_is_seen_in_the_same_process(self):
+        cache = self.tmp / 'usage.json'
+
+        def reading(age):
+            t = time.time()
+            cache.write_text(json.dumps({'version': 2, 'captured_at': t - age, **{
+                k: dict(used_percentage=10, resets_at=t + 7200, captured_at=t - age)
+                for k in ('five_hour', 'seven_day')}}))
+        with mock.patch.dict(os.environ, {'CROSSTALK_CLAUDE_USAGE': str(cache), 'CROSSTALK_USAGE_DIR': str(self.tmp / 'u'),
+                                          'CODEX_HOME': str(self.tmp / 'nocodex'),
+                                          'CLAUDE_CONFIG_DIR': str(self.tmp / 'noclaude')}):
+            reading(9999)
+            self.assertEqual(rq.quota_state(rq.read_snapshot(), time.time(), 0)[0], 'quota_unknown')
+            reading(0)
+            self.assertEqual(rq.quota_state(rq.read_snapshot(), time.time(), 0)[0], 'ok')
+
     def test_edit_keeps_the_coordinator_reserve(self):
         self.add_edit('a')
         self.assertEqual(self.drain(snapshot=snap(h5=5), min_left=0)['state'], 'quota')
