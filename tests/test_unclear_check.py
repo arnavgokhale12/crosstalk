@@ -53,6 +53,24 @@ class UnclearRunsCheck(_Fixture):
         self.assertEqual((s2['state'], s2['verification']['level']), ('done', 'independent'))
         self.assertEqual(s2['verification']['reported'], 'unclear')
 
+    def test_pass_with_a_check_not_run_lets_the_users_check_decide(self):
+        said = 'pass - ran test_a.py (61 tests); all passed. The full test suite was not run.'
+        self.assertEqual(o.verify_outcome(said), 'unclear')
+        self.update(**{'codex:executor': [dict(DENIED, out=f'SUMMARY: edited\nVERIFIED: {said}\nNEXT: none')]})
+        self.assertEqual(self.coord().start('goal', check=self.cmd), 0, self.lines)
+        self.assertEqual(len(self.calls(role='executor', step='Tweak docs')), 1)      # write not replayed
+        s1 = self.state()['steps'][0]
+        self.assertEqual((s1['state'], s1['verification']['level'], s1['verification']['reported']),
+                         ('done', 'independent', 'unclear'))
+
+    def test_pass_that_mentions_a_failure_still_pauses_without_a_check(self):
+        self.update(**{'codex:executor': [dict(DENIED, out='SUMMARY: edited\nVERIFIED: pass - 61 passed, 2 failed, '
+                                                           'full suite not run\nNEXT: none')]})
+        self.assertNotEqual(self.coord().start('goal', check=self.cmd), 0)
+        self.assertEqual(self.checks(), [])
+        st = self.state()
+        self.assertEqual((st['status'], st['steps'][0]['state']), ('paused', 'unverified'))
+
     def test_unclear_without_changes_checks_current_files_no_replay(self):
         self.update(**{'codex:executor': [{'out': 'SUMMARY: already fine\nVERIFIED: unclear - git denied'}]})
         self.assertEqual(self.coord().start('goal', check=self.cmd), 0, self.lines)

@@ -9,8 +9,17 @@ class Trust(unittest.TestCase):
     def test_unclear_requires_clean_completion(self):
         from crosstalk.orchestrate import checkable_unclear
         self.assertTrue(checkable_unclear('unclear - python3 permission denied'))
-        for v in ('partial', 'pass but 2 failed', 'unclear - partial edit', 'unclear - tests failed', 'unknown - error', ''):
-            self.assertFalse(checkable_unclear(v))
+        for v in ('pass - 61 tests passed. The full test suite was not run.', 'pass (could not run integration tests)',
+                  'pass - 12 tests, 0 failures, lint skipped'):
+            self.assertTrue(checkable_unclear(v), v)
+        for v in ('pass - 3 errors, rest not run', 'pass - docs partially done, tests not run', 'pass - build broken, not run',
+                  'pass - todo: edge cases, not tested', 'pass - works when it failed', 'tests pass', 'fail - not run',
+                  'partial', 'pass but 2 failed', 'unclear - partial edit', 'unclear - tests failed', 'unknown - error', ''):
+            self.assertFalse(checkable_unclear(v), v)
+
+    def test_executors_are_told_to_keep_caveats_off_the_verified_line(self):
+        from crosstalk.orchestrate import ROLE_TEXT
+        self.assertIn('Put caveats and descriptions of error-handling tests above', ROLE_TEXT['executor'])
 
     def test_exact_local_trust(self):
         with tempfile.TemporaryDirectory() as home, patch.dict(os.environ, HOME=home):

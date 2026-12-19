@@ -16,9 +16,11 @@ VERIFIED: unclear - no tests cover this
 |---|---|---|
 | starts with `pass`, `passed` or `ok`, and mentions no failure (`0 failures` is fine) | pass | goes on to the check (if any), then to review (delegated) or done (lead) |
 | starts with `fail` | fail | pauses, not complete |
-| explicit unclear verification after a normal write response, with no reported failure or partial work | unclear | run the configured check once on current files, otherwise pause |
+| explicit unclear verification, or a pass that adds that something was not run (`pass - 61 tests; full suite not run`), with no mention of a failure, error or partial work | unclear | run the configured check once on current files, otherwise pause |
 | anything else, e.g. legacy `tests pass`, `pass, but 2 failed`, `skipped` | unclear | pauses, not complete |
 | no `VERIFIED:` line | missing | pauses, not complete |
+
+The parser doesn't interpret sentences: `pass - shows a message when /x failed` still pauses, because it mentions a failure. Executors are told to put caveats and descriptions of error-handling tests above the report lines.
 
 If no files changed, the step goes back to `pending` (or `rework`). If files changed, it becomes `unverified` and the changes stay in place. A plain `crosstalk resume` then refuses to rerun the agent. To continue, use `--check "<command>"` to verify the kept changes independently, or `--continue-interrupted` to let the executor finish with an "inspect first, do not redo" note. Dependent steps do not start until the step is done.
 
@@ -31,7 +33,7 @@ crosstalk resume --check "python3 -m pytest -q"      # set or replace it for the
 
 - The string is split with `shlex` and run with `shell=False` in the project directory. No stdin. It gets `CROSSTALK_RUN_DEPTH=1`, so it cannot start a nested run. `;`, `|` and `$VAR` are passed through as literal arguments.
 - Only your flag sets it. Agent text never becomes a command. Executors are told which check will run.
-- It runs after a write step reports `VERIFIED: pass` or explicitly lacks verification evidence as described above, before review or completion. It never runs on `--dry-run`, which only prints "would run your check (not now)".
+- It runs after a write step reports `VERIFIED: pass` or lacks verification evidence as described above, before review or completion. It never runs on `--dry-run`, which only prints "would run your check (not now)".
 - It counts as a writer. No agent write overlaps it, and it waits for any write in progress. Read-only work may continue.
 - Timeout defaults to 600 s, accepted range is >0 to 3600 s. On timeout its whole process group is killed.
 - Outcomes:

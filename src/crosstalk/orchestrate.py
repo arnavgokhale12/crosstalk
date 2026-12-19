@@ -19,8 +19,9 @@ Completion (see docs/verification.md): a write step completes only with `VERIFIE
 executor (lead, delegated or rework) and, with --check "argv", only after that user-selected command
 exits 0 in the project. Fail, missing, timeout or a missing command pause the run and keep the
 changes; resume re-runs only the check. A clean `VERIFIED: unclear` reply (e.g. the agent's own test or git
-commands were denied) with a configured --check runs that check once on the current files instead of
-pausing: pass completes the step (the write is never replayed), anything else pauses as above.
+commands were denied), or a pass that says something was not run, with a configured --check runs that
+check once on the current files instead of pausing: pass completes the step (the write is never
+replayed), anything else pauses as above.
 
 Agents are the real local CLIs, started with argv + stdin and normal permissions:
   claude -p --permission-mode plan|acceptEdits --output-format text      (prompt on stdin)
@@ -236,14 +237,15 @@ VERIFY_ZERO_RE = re.compile(r'\b(?:0|no|zero) (?:fail\w*|errors?)\b', re.I)
 
 
 def checkable_unclear(value):
-    """Independent validation may cover missing evidence, never a reported partial edit or failure."""
+    """Independent validation may cover missing evidence, never a reported partial edit or failure. That
+    includes a `pass` that adds that something was not run: the user's check decides."""
     m = VERIFY_HEAD_RE.match((value or '').strip())
     if not m:
         return False
     denied = re.search(r"\b(denied|not permitted|not allowed)\b", m.group(2), re.I)
-    if not denied and m.group(1).lower() not in ('unclear', 'unknown', 'not run', 'skipped'):
+    if not denied and m.group(1).lower() not in ('unclear', 'unknown', 'not run', 'skipped', 'pass', 'passed', 'ok'):
         return False
-    return not re.search(r"\b(fail\w*|partial\w*|incomplete|interrupted|broken|errors?|unfinished)\b",
+    return not re.search(r"\b(fail\w*|partial\w*|incomplete|interrupted|broken|errors?|unfinished|todo)\b",
                          VERIFY_ZERO_RE.sub('', m.group(2)), re.I)
 
 
@@ -948,7 +950,8 @@ ROLE_TEXT = {
                    'End with lines `SUMMARY: <your answer>` and `NEXT: ...`.'),
     'executor': ('you implement exactly the current step, then verify it (run the relevant tests). '
                  'End with lines `SUMMARY: ...`, `VERIFIED: pass|fail|unclear - <what you ran and the result>` '
-                 'and `NEXT: ...`. Write `pass` only if every check you ran succeeded.'),
+                 'and `NEXT: ...`. Write `pass` only if every check you ran succeeded. Put caveats and '
+                 'descriptions of error-handling tests above these lines, but never hide a real failure.'),
     'reviewer': ('read-only. Do not modify files. Review the current step as implemented in the working tree '
                  'against its instructions and the executor report. End with `VERDICT: pass` or '
                  '`VERDICT: fail` and a line `NOTES: ...`.'),
