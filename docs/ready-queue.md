@@ -30,7 +30,7 @@ Edit jobs:
 - **Coordinated runner only.** The queue builds the argv, then checks the argv it is about to run independently: it must start the coordinator, match the job's goal, project and check, include `--lead claude --direct --no-wake`, and contain none of `--fresh`, `--continue-interrupted`, `--answer`, `--wake`, `--wake-at` or a permission bypass flag. The runner's working directory is the private queue directory, not the project.
 - **Permission bypass** happens only inside the coordinator, for Claude write steps in a trusted project (`permissions.trusted_project`). The queue never passes the bypass flag and strips `CROSSTALK_CLAUDE_SKIP_PERMISSIONS` and `CROSSTALK_RUN_DEPTH` from the runner's environment. It sets `READY_QUEUE_WORKER=1`, so agents can't tick the queue. The coordinator sets `CROSSTALK_RUN_DEPTH=1` for its agents, so they can't start nested runs.
 - **Locks and checkpoints.** A job is skipped while a live coordinated run (`lock`) or an armed wake (`wake.lock`) holds its project. It is also skipped when the project has an unfinished checkpoint that isn't this job's own capacity pause. Stale locks (dead pid) don't block.
-- **No uncertain replays.** A crash, timeout or launch error makes a job `uncertain`. So does a checkpoint left interrupted, unverified, BLOCKED or not paused for capacity, as well as a finished run without a passing independent check. The queue never resumes those. Inspect the project and `crosstalk status`, then `requeue ID`. A requeued edit job starts a new run and never adopts the old checkpoint.
+- **No uncertain replays.** A crash, timeout or launch error makes a job `uncertain`. So does a checkpoint left interrupted, unverified, BLOCKED or not paused for capacity, as well as a finished run without a passing independent check. The queue never resumes those. Inspect the project and `crosstalk status` before you `requeue ID`. A requeued edit job starts a new run and never adopts the old checkpoint. Don't requeue it if you already finished that run with `crosstalk resume`: the new run can repeat completed edits. `pause` it instead.
 - **Capacity pauses.** When the coordinator pauses cleanly for capacity (passing `wake.check_checkpoint`), the job becomes `paused`, with `not_before` set to the known reset when the checkpoint records one. A later tick runs `crosstalk resume --project <cwd> --check <argv>` only if the checkpoint is still the job's own (same `created_at`) and still safe. If someone finished that run outside the queue, the next tick verifies the checkpoint instead of rerunning anything.
 
 - **One writer.** Jobs run one at a time. An `uncertain` edit job also blocks other edit jobs in its project until you `requeue` it or `pause` it after review. The queue can't see an interactive session editing the same project unless you add it as a direct job, so don't approve edit jobs while one is.
@@ -48,10 +48,48 @@ python3 $Q add --id port-review --goal "Review the parser port" --cwd ~/code/app
 
 - **Only watched.** The queue never starts, signals, resumes or replays the worker, and `requeue` refuses it. The process id and start time are saved, so a reused id isn't mistaken for the worker. A process that can't be inspected stays `watching`.
 - **Result.** Give each worker its own result file and have it write the file before it exits. The first word of the first nonblank line decides: `DONE` is `done`, `BLOCKED` or `FAILED` is `failed`. A missing, unchanged, linked, oversized or other file is `uncertain`. Nothing else in the file is used. Its text is never run, read for jobs or flags, or copied into an alert. `DONE` is the worker's own claim, so queue a review after it.
-- **Alerts.** The new status is saved before the alert, so a crash can't lose it. A failed alert is tried again on later drains, three times at most, and `status` shows when one wasn't delivered. If a drain dies between sending the alert and saving that, the alert can repeat. Return `False` from `notify` when sending failed. A `drain` without a `notify` callback, such as the command line one, leaves the alert for one that has it.
-- **Next job.** The alert names each job that depends on the worker: either it goes to Claude, or what blocks it. Jobs still need `--ready`, and quota rules still apply. Claude is the only agent the queue starts.
+- **Alerts.** The new status is saved before the alert, so a crash can't lose it. A failed direct-worker alert is tried again on later drains, three times at most, and `status` shows when one wasn't delivered. If a drain dies between sending the alert and saving that, the alert can repeat. Return `False` from `notify` when sending failed. A `drain` without a `notify` callback, such as the command line one, leaves the alert for one that has it.
+- **Next job.** After `done`, the alert names each pending job that depends on the worker: either it goes to Claude, or what blocks it. After `failed` or `uncertain`, it names the dependents that stay blocked. It ends with the next step for the whole queue (see [Completion messages](#completion-messages)). Jobs still need `--ready`, and quota rules still apply. Claude is the only agent the queue starts.
 - **Acknowledged handoff.** A follow-up job is `offered` before launch. A research job must reply with the exact line `ACK: <job id>` and no `BLOCKED:` line, otherwise it ends `uncertain`. For an edit job the coordinator's own checkpoint is the acknowledgment. `status` shows the state.
-- **Same project.** Edit jobs for the same directory wait while the worker runs, and after a `failed` or `uncertain` end until you inspect it and `pause` the direct job. Only the identical directory counts, not a parent or child folder.
+- **Same project.** Edit jobs for the same directory wait while the worker runs, and after a `failed` or `uncertain` end until you inspect it and `pause` the direct job. The pause releases the project for other edit jobs, but not the worker's dependents: add the follow-up again under a new id without `--dep` on that worker, and pause the old one. Only the identical directory counts, not a parent or child folder.
+
+## Completion messages
+
+A completion message says what happened, what to do and what is next. A direct worker gets its own alert. Other jobs are reported together when the drain ends.
+
+| Outcome | Wording | Meaning | What to do |
+|---|---|---|---|
+| Finished | `finished: review goes to claude` | the worker reported `DONE` and a follow-up can start | nothing |
+| Finished, nothing to follow | `finished, no eligible follow-up: <reason>` | the worker reported `DONE`, but no dependent job exists, or it is unapproved or blocked | nothing is wrong with the worker; act on the reason if you want a follow-up |
+| Finished, waiting for capacity | `finished, follow-up waiting for capacity: <reason>` | the worker reported `DONE`, but Claude's usage is too low or unknown for the follow-up | nothing; it can start later, even in the same drain once usage is refreshed |
+| Blocked (`failed`) | `blocked, <note>` | the job ended and failed, or the worker reported `BLOCKED` or `FAILED` | inspect it, then `pause` a direct worker or `requeue` another job |
+| Stalled (`uncertain`) | `stalled, result not confirmed, <note>` | the job ended or was interrupted without a result the queue can trust | inspect the result and the project first, then as above |
+| Waiting for capacity (`paused`, `quota_wait`) | `e waiting for capacity until <time>` | a capacity pause or a confirmed Claude limit | nothing; drain again after that time |
+
+The three `finished` wordings appear in direct-worker alerts. Another finished job reads `r done`.
+
+A running worker is never called stalled, because the queue doesn't detect hangs. It stays `watching` until its process ends.
+
+A direct-worker alert ends with one of these:
+
+- `Next approved job: ID`: it is next and Claude has capacity. The queue still checks its folder and any run already finished outside the queue before starting it.
+- `Next approved job: ID, waits: <reason>`: it is next, but Claude's usage is too low or unknown.
+- `Queue empty: no approved jobs left`: no approved work is left. Unapproved jobs may still be listed, as in `; not approved yet: later`.
+- `` No approved job can start: queue blocked; see `status` ``: approved work or a running worker remains, but nothing can start. The state can also be `waiting` or `quota`.
+
+The message at the end of a drain gives the state and its detail instead, such as `Queue empty: ...` or `Queue blocked: ...`. It adds the next approved job if there is one and the detail doesn't already name it.
+
+Examples:
+
+```text
+port done: finished: port-review goes to claude. Next approved job: port-review
+port uncertain: stalled, result not confirmed, worker ended without a result file. Inspect its result and the project, then `pause port`. port-review blocked: port uncertain, and stays blocked after the pause; add the follow-up again under a new id without `--dep port`, and pause the old one. No approved job can start: queue blocked; see `status`
+```
+
+- **Informational only.** A message never approves, starts or retries a job. `drain` starts only jobs you approved, and uncertain work is never retried automatically.
+- **No goal or result text.** Text from goals and worker results is never run or copied into a message. Messages use job ids, fixed wording and saved notes, cut to 200 characters each. An edit job's note can quote an agent, a step title or coordinator output, so alerts show only its fixed opening words. `status` shows the full note.
+- **Delivery.** Only direct-worker completion alerts are retried after a failed delivery. Alerts for other jobs and state changes are not, so check `status` if one may have been lost.
+- **Compatibility.** Existing queue files need no migration, and upgrading doesn't repeat an alert already sent.
 
 ## Drain
 

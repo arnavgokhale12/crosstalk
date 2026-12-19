@@ -56,6 +56,10 @@ Rules:
 - `drain` runs ready jobs one after another, so a finished job starts the next one at once. It ends in a
   named state: `empty`, `waiting` (a direct worker still runs), `blocked`,
   `quota` (known limit), `quota_unknown` or `busy`.
+- Alerts say what happened, what to do and what is next, from job ids, saved notes and fixed wording only:
+  a finished worker with no eligible follow-up, `failed` (blocked), `uncertain` (stalled, result not
+  confirmed) and capacity waits read differently. They end with the next approved job, an explicit empty
+  queue, or the state that stops it. This text never starts, retries or approves anything.
 - A research job stopped by a confirmed Claude limit becomes `quota_wait` and is retried once after the
   reset. Edit jobs never take that path.
 - No timers: run `tick` or `drain` yourself, or from your own scheduler.
@@ -116,6 +120,12 @@ CHECK_MAX = 1000                        # characters in an edit job's check comm
 RESULT_MAX = 1024 * 1024                # bytes in a direct worker's result file
 RESULT_WORD = re.compile(r'(DONE|BLOCKED|FAILED)(?![\w-])')
 NOTICE_TRIES = 3                        # delivery attempts for one completion notice
+NOTE_MAX = 200                          # characters of a saved note shown in an alert
+RUN_GOAL = re.compile(r'(unfinished coordinated run \([^:()]*): .*?(\); finish it with `crosstalk resume` first)', re.S)
+# Edit-job notes whose tail can quote an agent, a step title or coordinator output. Alerts keep only the head.
+QUOTING_NOTE = re.compile(r'(paused, needs you|paused for capacity|coordinator started no run|'
+                          r'write steps without a passing independent check): ')
+UNSAFE_RUN = 'checkpoint is not safe to resume unattended'
 
 
 class Refused(Exception):
@@ -378,6 +388,80 @@ def route(data, jid, snap, now, min_left):
     return out
 
 
+def brief(note):
+    """A saved note on one line, capped for an alert."""
+    note = ' '.join(str(note or '').split())
+    return note if len(note) <= NOTE_MAX else note[:NOTE_MAX - 3] + '...'
+
+
+def alert_note(job):
+    """A saved note as an alert may show it: an edit job's note without the text it quotes, and capped."""
+    note = str(job.get('note') or '')
+    m = QUOTING_NOTE.match(note) if job_type(job) == 'edit' else None
+    return m.group(1) if m else brief(note)
+
+
+def alert_text(text, data):
+    """`text` as it may be shown: saved notes as in alert_note, and no goal or step text of a coordinated
+    run. The saved detail and dispatch key keep the full text."""
+    for j in sorted(data['jobs'], key=lambda j: -len(str(j.get('note') or ''))):
+        note = j.get('note')
+        if isinstance(note, str) and note and (len(note) > NOTE_MAX or job_type(j) == 'edit'):
+            text = text.replace(note, alert_note(j))
+    ids = '|'.join(re.escape(j['id']) for j in data['jobs'])
+    text = re.sub(rf'({UNSAFE_RUN}): .*?(?=; (?:{ids})(?::| )|\. (?:Next approved job|No approved job can start|'
+                  rf'Queue empty)|$)', r'\1', text, flags=re.S)
+    return RUN_GOAL.sub(r'\1\2', text)
+
+
+def outcome(data, job, snap, now, min_left, with_note=True):
+    """What a job's saved status means and what to do about it. Read-only. `watching` is never a stall."""
+    jid, status, kind = job['id'], job['status'], job_type(job)
+    if status in ('paused', 'quota_wait'):
+        return 'waiting for capacity'
+    if status in ('watching', 'running'):
+        return 'still running'
+    if status == 'pending':
+        return 'not started'
+    deps = [j for j in data['jobs'] if jid in j.get('deps', [])]
+    if status == 'done':
+        lines = route(data, jid, snap, now, min_left)
+        if any(ln.endswith(' goes to claude') for ln in lines):
+            return 'finished: ' + '; '.join(lines)
+        if any(' goes to claude once ' in ln or ' blocked: Claude has no capacity, ' in ln for ln in lines):
+            return 'finished, follow-up waiting for capacity: ' + '; '.join(lines)
+        why = '; '.join(lines) or ('no dependent job is pending' if deps else 'no job depends on it')
+        return f'finished, no eligible follow-up: {why}'
+    text = 'blocked' if status == 'failed' else 'stalled, result not confirmed'
+    if with_note and job.get('note'):
+        text += f', {alert_note(job)}'
+    if kind == 'edit':
+        return (f'{text}. Inspect the project and `crosstalk status` first. If you finish it with `crosstalk '
+                f'resume`, `pause {jid}` instead of requeuing: `requeue {jid}` starts a new run and can repeat '
+                'completed edits')
+    if kind != 'direct':
+        return f'{text}. Inspect the report, then `requeue {jid}`'
+    text += f'. Inspect its result and the project, then `pause {jid}`'
+    held = ', '.join(j['id'] for j in deps if j['status'] == 'pending')
+    if held:
+        text += (f'. {held} blocked: {jid} {status}, and stays blocked after the pause; add the follow-up again '
+                 f'under a new id without `--dep {jid}`, and pause the old one')
+    return text
+
+
+def next_step(data, snap, now, min_left):
+    """(next approved job id or None, one line about it). Read-only: the same choice and quota floor as
+    `drain`. The queue is called empty only when idle_state says so."""
+    job, blocked = peek(data, now)
+    if job is None:
+        state, detail, _at = idle_state(data, blocked, now)
+        return None, (f'Queue empty: {detail}' if state == 'empty' else
+                      f'No approved job can start: queue {state}; see `status`')
+    floor = max(min_left, MIN_LEFT) if job_type(job) == 'edit' else min_left
+    state, why, _at = quota_state(snap, now, floor)
+    return job['id'], f'Next approved job: {job["id"]}' + ('' if state == 'ok' else f', waits: {why}')
+
+
 def deliver(q, data, say, snap, now, min_left, tried):
     """Send saved completion notices. Called with the lock held, so two drains can't send the same one. Each
     attempt is saved first: a crash or a failed alert is retried, at most NOTICE_TRIES times in all and once
@@ -392,10 +476,10 @@ def deliver(q, data, say, snap, now, min_left, tried):
             continue
         j['notice_tries'] = j.get('notice_tries', 0) + 1
         q.save(data)
-        nxt = route(data, j['id'], snap, now, min_left)
-        text = f'{j["id"]} {j["status"]}' + (f': {j["note"]}' if j['status'] != 'done' else '')
+        text = (f'{j["id"]} {j["status"]}: {outcome(data, j, snap, now, min_left)}. '
+                f'{next_step(data, snap, now, min_left)[1]}')
         try:
-            sent = say(text + '. ' + ('; '.join(nxt) if nxt else 'No follow-up job is queued')) is not False
+            sent = say(alert_text(text, data)) is not False
         except Exception:
             sent = False
         if sent:
@@ -682,7 +766,7 @@ def preflight_edit(job, now, data=None):
         try:
             wake.check_checkpoint(job['cwd'])
         except Exception as e:
-            return None, f'checkpoint is not safe to resume unattended: {e}'
+            return None, f'{UNSAFE_RUN}: {e}'
         return 'resume', None
     if st and st.get('status') != 'done':
         return None, (f'project has an unfinished coordinated run ({st.get("status")}: '
@@ -1040,7 +1124,17 @@ def drain(q, snapshot=read_snapshot, refresh=None, notify=None, min_left=MIN_LEF
             q.save(data)
         if ran or not repeat:                    # one alert per change, not one per timer firing
             head = ', '.join(f'{jid} {st}' for jid, st in ran)
-            say(f'{head}. Queue {state}: {detail}' if head else f'Queue {state}: {detail}')
+            parts = ([head] if head else []) + [f'Queue {state}: {detail}']
+            by_id = {j['id']: j for j in data['jobs']}
+            for jid in dict.fromkeys(jid for jid, _st in ran):
+                j = by_id.get(jid)
+                if j and j['status'] in ('failed', 'uncertain'):
+                    told = bool(j.get('note')) and j['note'] in detail      # don't print the same note twice
+                    parts.append(f'{jid} {outcome(data, j, snap, t, min_left, with_note=not told)}')
+            nxt, line = next_step(data, snap, t, min_left)
+            if nxt and not detail.startswith((f'{nxt} ', f'{nxt}: ')):
+                parts.append(line)
+            say(alert_text('. '.join(parts), data))
         return res
 
     while True:
@@ -1192,7 +1286,9 @@ def job_action(job, data, now=None):
     if st == 'running':
         return 'running now (or crashed: the next tick marks it uncertain, never replays it)'
     if st in ('failed', 'uncertain'):
-        return f'{job.get("note") or st}; inspect, then `requeue {jid}`'
+        other = (f'; if you finished its run with `crosstalk resume`, `pause {jid}` instead'
+                 if job_type(job) == 'edit' else '')
+        return f'{job.get("note") or st}; inspect, then `requeue {jid}`{other}'
     if st == 'quota_wait':
         return f'waiting for the Claude reset; one read-only retry after {hhmm(job.get("retry_after"))}'
     if not job.get('ready'):

@@ -41,6 +41,7 @@ class AutoBase(unittest.TestCase):
         self.addCleanup(self.srv.shutdown)
         self.cloud = patch.object(cascade, 'run', return_value='cloud answer')
         for p in (patch.dict(os.environ, {'XDG_CACHE_HOME': str(self.root / 'cache'), autolocal.DEPTH_ENV: '',
+                                          queue_tests.rq.WORKER_ENV: '',
                                           local.PORT_ENV: str(self.srv.server_port), autolocal.ENV: '1'}),
                   patch('subprocess.run', side_effect=AssertionError('no process may start')),
                   patch('subprocess.Popen', side_effect=AssertionError('no process may start'))):
