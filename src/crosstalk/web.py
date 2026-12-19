@@ -1,6 +1,7 @@
 """`crosstalk web`: the same timeline in a browser tab, served on 127.0.0.1 only.
 
-GET /feed (timeline), GET /windows (quota windows report, read-only) and GET / (the page).
+GET /feed (timeline), GET /windows (quota windows report, read-only), GET /retry (next workflow retry from
+saved local state, read-only) and GET / (the page).
 Quota readings are recorded by a throttled background thread (QuotaRecorder), never by a request.
 """
 import json
@@ -12,7 +13,7 @@ import webbrowser
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 from importlib.resources import files
 
-from . import compact, feed
+from . import compact, feed, retry
 
 RECORD_EVERY = 120       # seconds between passive quota recordings (local file reads only)
 LOCAL_HOSTS = ('127.0.0.1', 'localhost', '[::1]')
@@ -161,6 +162,49 @@ def windows_payload(now=None):
     return {'available': True, 'now': now, **safe_report(rep)}
 
 
+# ---------- /retry: a strict, JSON-safe projection of retry.status() ----------
+
+RETRY_STATES = ('pending', 'none', 'absent', 'unavailable')
+RETRY_CHECKS = ('on', 'off', 'stale', 'busy', 'absent')
+_CODE = re.compile(r'[a-z][a-z-]{0,39}')
+
+
+def _one_of(v, allowed):
+    return v if isinstance(v, str) and v in allowed else None
+
+
+def _retry_entry(e):
+    """One entry with the documented keys, or None when its kind is not one we can name."""
+    if not isinstance(e, dict) or not _one_of(e.get('kind'), retry.KINDS):
+        return None
+    out = {'kind': e['kind'], 'at': retry._num(e.get('at')), 'due': e.get('due') is True,
+           'owner': _one_of(e.get('owner'), retry.AGENTS), 'task': _str(e.get('task'), 100),
+           'reason': _str(e.get('reason'), 200)}
+    return dict(out, held=True) if e.get('held') is True else out
+
+
+def safe_retry(r):
+    """Only the documented keys and types survive, so nothing else in saved state reaches the page."""
+    agents, checks, problems = r['agents'], r['checks'], r['problems']
+    return {'now': retry._num(r['now']) or time.time(),
+            'state': _one_of(r['state'], RETRY_STATES) or 'unavailable', 'next': _retry_entry(r['next']),
+            'agents': {a: _retry_entry(agents.get(a)) for a in retry.AGENTS},
+            'checks': {'state': _one_of(checks.get('state'), RETRY_CHECKS) or 'off',
+                       'interval': retry._num(checks.get('interval')),
+                       'last_check': retry._num(checks.get('last_check'))},
+            'problems': [{'code': p['code'], 'task': _str(p.get('task'), 100) or None} for p in problems[:50]
+                         if isinstance(p, dict) and isinstance(p.get('code'), str) and _CODE.fullmatch(p['code'])]}
+
+
+def retry_payload():
+    """The body for GET /retry. Read-only; any failure is `unavailable` with no entries."""
+    try:
+        return safe_retry(retry.status())
+    except Exception:
+        return {'now': time.time(), 'state': 'unavailable', 'next': None, 'agents': dict.fromkeys(retry.AGENTS),
+                'checks': {'state': 'off', 'interval': None, 'last_check': None}, 'problems': []}
+
+
 def _local_host(host):
     h = (host or '').strip().lower()
     if h.startswith('['):
@@ -188,6 +232,8 @@ def make_handler(page, hours):
                 body, ctype = json.dumps(d).encode(), 'application/json'
             elif path.split('?')[0] == '/windows':
                 body, ctype = json.dumps(windows_payload(), allow_nan=False).encode(), 'application/json'
+            elif path.split('?')[0] == '/retry':
+                body, ctype = json.dumps(retry_payload(), allow_nan=False).encode(), 'application/json'
             elif path.split('?')[0] in ('/', '/index.html'):
                 body, ctype = page, 'text/html; charset=utf-8'
             else:

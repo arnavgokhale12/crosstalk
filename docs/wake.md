@@ -31,6 +31,8 @@ crosstalk wake status
 crosstalk wake cancel
 ```
 
+The viewer headers show a verified wake as `wakes <time>`; see [Next retry](../README.md#next-retry).
+
 The default also covers **starting** while both CLIs are out of capacity. With `--no-wake` the run
 refuses. Otherwise the goal is saved as a planning checkpoint, no agent is called, and the wake is
 armed for the earliest known reset (+2 min). When the wake fires, planning starts and the lead is

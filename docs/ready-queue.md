@@ -116,6 +116,7 @@ port uncertain: stalled, result not confirmed, worker ended without a result fil
 - The Claude quota gate is unchanged. Dispatch needs a known, fresh 5-hour window above `--min-left` (default 10%) and a known weekly window above 0%. Edit jobs always keep at least 10% of the 5-hour window, the reserve the coordinator protects, even with a lower `--min-left`.
 - Every non-dry tick saves `last_tick` in the queue state: what ran or why it idled, blocked jobs, and `next_eligible_at`. That time is the known Claude reset (weekly when the weekly window is used up, else the 5-hour one), or the earliest `not_before` of a paused job. When no time is known, it says `unknown` with the action to take. It never guesses.
 - `status` prints one actionable line per job (for example `` not ready: `ready b` to allow it ``, `blocked: a coordinated run holds this project (pid 4242); waiting for it`, or `` ...; inspect, then `requeue fix` ``).
+- The viewer headers show a waiting job as `eligible after <time>`, separately from the check interval; see [Next retry](../README.md#next-retry).
 
 ## Local summaries
 

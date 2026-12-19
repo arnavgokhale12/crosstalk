@@ -6,7 +6,7 @@
 header{position:sticky;top:0;z-index:3;background:#15232b;color:#fff;padding:10px 3vw;display:flex;gap:14px;align-items:center;flex-wrap:wrap}
 header h1{font-size:17px;margin:0 auto 0 0}
 .who{display:flex;align-items:center;gap:7px;background:#ffffff14;border-radius:99px;padding:5px 12px;font-size:13.5px;font-weight:600}
-.dot{width:9px;height:9px;border-radius:50%;background:#7c8a91}.active .dot{background:#4ade80;box-shadow:0 0 0 4px #4ade8033;animation:p 1.4s infinite}
+.dot{flex:none;width:9px;height:9px;border-radius:50%;background:#7c8a91}.active .dot{background:#4ade80;box-shadow:0 0 0 4px #4ade8033;animation:p 1.4s infinite}
 .limited .dot{background:#f87171}#codex-ctx.heavy{color:#fbbf24}#codex-ctx.rotate{color:#f87171;font-weight:600}@keyframes p{50%{box-shadow:0 0 0 7px #4ade8000}}
 .controls{display:flex;gap:14px;padding:10px 3vw;font-size:13.5px;color:#4d5b62;flex-wrap:wrap;align-items:center;border-bottom:1px solid var(--line);background:#faf9f5}
 .controls label{display:flex;gap:6px;align-items:center;cursor:pointer}
@@ -70,13 +70,21 @@ main{max-width:1000px;margin:0 auto;padding:14px 3vw 120px}
 table.wt{width:100%;border-collapse:collapse;font-size:13px}.wt th,.wt td{text-align:left;padding:5px 8px;border-bottom:1px solid var(--line)}
 @media(max-width:640px){.agents{grid-template-columns:1fr}.lane,.axis{grid-template-columns:64px 1fr}.focus{font-size:16px}}
 @media(prefers-reduced-motion:reduce){.active .dot{animation:none}.live{animation:none;background:none;-webkit-text-fill-color:currentColor}}
+/* next workflow retry: a full-width row under the agent pills; separators belong to the part they precede */
+.rt{flex:0 0 100%;min-width:0;font-size:13px;line-height:1.45;color:#e6ecef;border-top:1px solid #ffffff24;padding-top:7px}
+.rt>div{overflow-wrap:anywhere}.rt .sep::before{content:"· ";color:#93a1a8}.rt-k{color:#a9b6bc}.rt-w{font-weight:700}
+.rt-time,.rt-left{white-space:nowrap;font-variant-numeric:tabular-nums}.rt-left{display:inline-block}
+.rt-task{display:inline-block;max-width:min(100%,44ch);overflow:hidden;text-overflow:ellipsis;white-space:nowrap;vertical-align:bottom}
+.rt-task,.rt-checks,.rt-none{color:#a9b6bc}.rt-warn,.rt-bad,.rt-off{color:#facc15}.rt-pill{font-weight:500;color:#cbd5da}
+@media(max-width:640px){.rt-reason,.rt-checks{display:none}.rt-task{max-width:min(100%,24ch)}}
 </style>
 <header><h1>crosstalk</h1>
 <span class=who id=w-you><span class=dot></span><span style="color:#cbd5da">You</span></span>
-<span class=who id=w-codex><span class=dot></span>Codex <small id=codex-note></small> <small id=codex-ctx></small></span>
-<span class=who id=w-claude><span class=dot></span>Claude <small id=claude-note></small></span>
-<span class=who id=w-qwen><span class=dot></span><span class=nm>Qwen (local)</span> <small id=qwen-note></small></span>
-<nav style="display:flex;gap:8px"><a class=navbtn id=nav-log href="#log" aria-current=page>Log</a><a class=navbtn id=nav-windows href="#windows" title="Quota windows, goals, sessions and handoffs (shortcut: W)">Windows</a></nav></header>
+<span class=who id=w-codex><span class=dot></span>Codex <small id=codex-note></small> <small id=codex-ctx></small> <small id=codex-retry class=rt-pill></small></span>
+<span class=who id=w-claude><span class=dot></span>Claude <small id=claude-note></small> <small id=claude-retry class=rt-pill></small></span>
+<span class=who id=w-qwen><span class=dot></span><span class=nm>Qwen (local)</span> <small id=qwen-note></small> <small id=qwen-retry class=rt-pill></small></span>
+<nav style="display:flex;gap:8px"><a class=navbtn id=nav-log href="#log" aria-current=page>Log</a><a class=navbtn id=nav-windows href="#windows" title="Quota windows, goals, sessions and handoffs (shortcut: W)">Windows</a></nav>
+<div class=rt id=retry-strip role=group aria-label="Next workflow retry" hidden></div></header>
 <div class=controls>
  <label><input type=checkbox id=show-work checked> Show work steps (commands, files, searches)</label>
  <label><input type=checkbox id=only-handoffs> Only messages between Codex and Claude</label>
@@ -161,6 +169,89 @@ function status(d){last=d;gotAt=performance.now();for(const w of ['codex','claud
  document.getElementById('updated').textContent='Updated '+new Date().toLocaleTimeString([], {hour:'numeric',minute:'2-digit',second:'2-digit'});}
 async function tick(){try{const d=await (await fetch('/feed',{cache:'no-store'})).json();status(d);if(!feedEl.hidden)render(d);}catch(e){last=null;document.getElementById('updated').textContent='Feed offline: is crosstalk web still running?';}}
 tick();setInterval(tick,4000);
+// ---------- Next workflow retry: saved scheduler state from /retry, same meanings as retry_rows() in tui.py ----------
+// retry wording: pure, no page access
+const RWHO={codex:'Codex',claude:'Claude',agy:'Antigravity',qwen:'Qwen (local)'},RPILLS=['codex','claude','qwen'];
+const RBAD={
+ 'wake-not-running':'armed wake is not running',
+ 'wake-expired':'armed wake has expired',
+ 'wake-checkpoint-changed':'armed wake no longer matches its run',
+ 'wake-unverified':'armed wake could not be verified',
+ 'runs-unreadable':'wake records unreadable',
+ 'runs-truncated':'too many wake records, some not checked',
+ 'queue-unreadable':'queue state unreadable',
+ 'queue-truncated':'too many queue jobs, some not checked',
+ 'queue-job-invalid':'damaged queue job ignored',
+ 'queue-time-invalid':'queue job has an unusable time',
+ 'checks-unreadable':'queue check settings unreadable'};
+function retryClock(t,now){const d=new Date(t*1000),n=new Date(now*1000),two=x=>String(x).padStart(2,'0'),
+  days=Math.abs(Math.round((new Date(d).setHours(0,0,0,0)-new Date(n).setHours(0,0,0,0))/864e5)),
+  wd=['Sun','Mon','Tue','Wed','Thu','Fri','Sat'][d.getDay()],
+  mo=['Jan','Feb','Mar','Apr','May','Jun','Jul','Aug','Sep','Oct','Nov','Dec'][d.getMonth()];
+ return `${days?days<7?wd+' ':`${wd} ${two(d.getDate())} ${mo} `:''}${d.getHours()%12||12}:${two(d.getMinutes())} ${d.getHours()<12?'AM':'PM'}`;}
+function retryLeft(x){const s=Math.max(0,Math.floor(x)),two=n=>String(n).padStart(2,'0');
+ return s<60?`${s}s`:s<3600?`${Math.floor(s/60)}m ${two(s%60)}s`:s<86400?`${Math.floor(s/3600)}h ${two(Math.floor(s%3600/60))}m`
+  :`${Math.floor(s/86400)}d ${two(Math.floor(s%86400/3600))}h`;}
+// How often the queue looks, and when it last did. Never a guess at the next check.
+function retryChecks(c,now){
+ let t=c.state==='on'&&c.interval?'queue checks every '+retryLeft(c.interval).replace(/ 00[sm]$/,'')
+  :({busy:'queue busy with a job',off:'queue checks off',stale:'queue checks stopped'})[c.state]||'';
+ if(t&&c.last_check&&c.state!=='off')t+=` · last ${retryLeft(now-c.last_check).split(' ')[0]} ago`;
+ return t;}
+// One entry. Only a verified wake `wakes`; a queue time is always `after`.
+function retryRow(e,c,now,label){
+ const wakes=e.kind==='scheduled',re=e.kind==='recheck',known=e.at!=null,due=known&&e.at<=now,time=known&&!due?retryClock(e.at,now):'';
+ const held=e.held?(c.state==='off'?'queue checks off':'queue checks stopped'):'';
+ const verb=!known?(wakes?'wake':re?'queue looks again':'eligible')+', time unknown'
+  :due?(wakes?'wake due now':'eligible now, waiting for the next queue check'):wakes?'wakes':re?'queue looks again after':'eligible after';
+ const brief=!known?(wakes?'wake':re?'recheck':'eligible')+', time unknown':due?(wakes?'wake due now':'eligible now')
+  :(wakes?'wakes ':re?'recheck after ':'eligible after ')+time;
+ return {label,owner:e.owner,who:RWHO[e.owner]||'Paused run',queue:re&&!due,verb,time,left:time?'in '+retryLeft(e.at-now):'',held,
+  reason:re?'reset unknown':e.reason,task:e.task||'',pill:`· ${brief}${held?' · '+held.slice(6):''}`};}
+// r is a /retry payload, or null when it could not be fetched: nothing is counted from old data then.
+function retryView(r,now){
+ const v={show:true,rows:[],note:'',warn:false,checks:'',bad:'',badAll:'',pills:{}};
+ if(!r){v.note='retry status offline';v.warn=true;return v;}
+ const e=r.next,c=r.checks,absent=r.state==='absent';
+ if(e){v.rows.push(retryRow(e,c,now,'Next retry'));
+  Object.keys(RWHO).filter(a=>r.agents[a]&&a!==e.owner).map(a=>r.agents[a]).sort((x,y)=>(x.at??Infinity)-(y.at??Infinity)||0)
+   .forEach(x=>v.rows.push(retryRow(x,c,now,'Also')));
+  for(const a of RPILLS)if(r.agents[a])v.pills[a]=retryRow(r.agents[a],c,now,'').pill;}
+ else if(r.state==='none')v.note='none pending';
+ else if(!absent){v.note='unknown · queue state unreadable';v.warn=true;}
+ // A wake does not depend on the queue, so queue checks being off says nothing about it.
+ if(e?!e.held&&(e.kind!=='scheduled'||c.state==='on'||c.state==='busy'):r.state==='none')v.checks=retryChecks(c,now);
+ const bad=r.problems.filter(p=>p.code!=='internal-error'&&(e||p.code!=='queue-unreadable')&&!(absent&&p.code==='checks-unreadable'))
+  .map(p=>(RBAD[p.code]||'saved retry state has a problem')+(p.task?' · '+p.task:''));
+ if(bad.length){v.bad=`! ${bad[0]}${bad.length>1?` · +${bad.length-1} more`:''}`;v.badAll=bad.join('\n');}
+ v.show=!absent||!!e||!!v.bad;         // no queue and no wakes: only a problem is worth a line
+ return v;}
+// end retry wording
+const rtEl=document.getElementById('retry-strip');
+let rtData,rtAt=0,rtSig='';                                   // rtData: undefined before the first answer, null when offline
+function drawRetry(){if(rtData===undefined)return;
+ const v=retryView(rtData,rtData?rtData.now+(performance.now()-rtAt)/1000:0);
+ rtEl.hidden=!v.show;
+ for(const a of RPILLS){const n=document.getElementById(a+'-retry'),t=v.pills[a]||'';if(n.textContent!==t)n.textContent=t;}
+ // Rebuild only when the wording changes, so a hover or selection survives the countdown.
+ const sig=JSON.stringify([v.rows.map(r=>({...r,left:!!r.left})),v.note,!!v.checks,v.bad,v.badAll]);
+ if(sig!==rtSig){rtSig=sig;rtEl.replaceChildren();
+  const part=(row,cls,text)=>{const n=el('span',cls,text);row.append(n,' ');return n;};
+  v.rows.forEach(r=>{const row=el('div','rt-row');part(row,'rt-k',r.label);part(row,'rt-w',r.who);
+   part(row,r.queue?'sep':'',r.verb);if(r.time){part(row,'rt-time',r.time);part(row,'rt-left sep',r.left);}
+   if(r.held)part(row,'rt-warn sep',r.held);if(r.reason)part(row,'rt-reason sep',r.reason);
+   if(r.task)part(row,'rt-task sep',r.task).title=r.task;rtEl.appendChild(row);});
+  if(v.note){const row=el('div',v.warn?'rt-off':'rt-none');if(rtData)part(row,'rt-k','Next retry');part(row,'',v.note);rtEl.appendChild(row);}
+  if(v.checks)rtEl.appendChild(el('div','rt-checks'));
+  if(v.bad)rtEl.appendChild(el('div','rt-bad',v.bad)).title=v.badAll;}
+ rtEl.querySelectorAll('.rt-left').forEach((n,i)=>{n.textContent=v.rows.filter(r=>r.left)[i].left;});
+ const ck=rtEl.querySelector('.rt-checks');if(ck)ck.textContent=v.checks;}
+async function loadRetry(){
+ try{const a=await fetch('/retry',{cache:'no-store',signal:AbortSignal.timeout(4000)});if(!a.ok)throw Error(a.status);
+  const r=await a.json();retryView(r,r.now);rtData=r;rtAt=performance.now();}
+ catch(e){rtData=null;}
+ drawRetry();}
+loadRetry();setInterval(loadRetry,5000);setInterval(drawRetry,1000);
 // ---------- Windows view: built with DOM nodes and textContent only (no HTML from data) ----------
 const WNAME={codex:'Codex',claude:'Claude',agy:'Antigravity'},WAGENTS=['codex','claude','agy'];
 const winEl=document.getElementById('windows'),controls=document.querySelector('.controls');

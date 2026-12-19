@@ -109,6 +109,36 @@ The opt-in Mac helper `scripts/refresh_claude.py --cwd <trusted project> [--forc
 - Failures exit 1 and send no further keys: `startup-timeout`, `no-command-echo`, `no-usage-screen`, `blocked-screen`, `exited-early`, `cache-not-refreshed` or a missing executable. Bad `--cwd` exits 2. State and the lock live next to the usage cache (`refresh-claude.json`, `refresh-claude.lock`) and record only times, the result and its own session IDs.
 - Success means the five-hour cache entry is valid and was written after launch. Check that before relying on it. A manual `--force` run in a trusted project printed `ok: five-hour refreshed` on December 17 and left no child process.
 
+### Next retry
+
+The terminal header and the browser header show when paused or waiting work may continue: the agent, a local clock time with a countdown, the reason and the task ID. For example:
+
+```
+Next retry  Claude eligible after 4:20 PM · in 1h 05m · one research retry after the Claude reset · scan · queue checks every 3m · last 1m ago
+```
+
+Three different times can appear:
+
+- **`wakes 4:20 PM`** is a [wake](docs/wake.md): a local timer that is running now and whose saved checkpoint is unchanged. At that time it rechecks capacity and the checkpoint, and it may still refuse.
+- **`eligible after 4:20 PM`** is the earliest time the [ready queue](docs/ready-queue.md) may retry a job. Nothing is booked for that moment. The job still needs a queue check and fresh capacity. Once the time passes, the line reads `eligible now, waiting for the next queue check`. If the reset is unknown, it says `queue looks again after` or `time unknown`.
+- **`queue checks every 3m`** is only how often the queue looks for work. It is not a retry time, and no next check is predicted.
+
+| Text | Meaning |
+|---|---|
+| `none pending` | the saved state holds no retry |
+| `queue checks off` | no enabled check schedule was found; a waiting queue job stays put until checks run again |
+| `queue checks stopped` | a schedule exists, but no recent check was recorded (three intervals, at least 10 minutes) |
+| `queue busy with a job` | a job is running, so the next check waits for it |
+| `unknown · queue state unreadable` | the queue file could not be read, so a retry may exist |
+| `! armed wake …` | a wake is recorded but its process is gone, it expired, its run changed or it could not be verified; it is not counted as a retry. Check `crosstalk wake status` |
+| `retry status offline` | browser only: the page cannot reach `crosstalk web` |
+
+With no queue and no wake records, there is no line. An agent is named only when a retry is assigned to it. Today wakes belong to Codex or Claude and queue retries to Claude, so Antigravity and Qwen normally show none. Qwen shows local activity only: it runs on your machine and has no quota.
+
+Narrow windows drop the check interval, reason and task ID first. The terminal adds one `Also` row for the next other agent, and a short pane drops these rows. The browser lists every assigned agent.
+
+The line reads saved local files only. It polls no provider and changes no scheduler, queue or wake. Its evidence has limits: the LaunchAgent file (`~/Library/LaunchAgents/local.crosstalk.ready-queue.plist`) shows that an interval is configured, not that `launchd` loaded it. For a wake, a live process ID that matches its lock file is the evidence that the timer is running.
+
 ## Check your setup
 
 ```sh

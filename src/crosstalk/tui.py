@@ -13,7 +13,7 @@ import unicodedata
 from datetime import datetime, timezone
 from pathlib import Path
 
-from . import compact as compact_mod, feed, qwen, usage, scout, agy_usage, web
+from . import compact as compact_mod, feed, qwen, retry, usage, scout, agy_usage, web
 
 RGB = {'you': (150, 165, 175), 'codex': (96, 165, 250), 'claude': (232, 128, 88), 'script': (180, 150, 220),
        'agy': (52, 211, 153), 'qwen': (168, 110, 255)}
@@ -23,6 +23,7 @@ HOURS = 12
 CSI = '\x1b['
 IDLE_AFTER = 90          # seconds without a new event before an agent counts as idle (matches feed)
 FETCH_EVERY = 3
+RETRY_EVERY = 5          # seconds between reads of the saved retry state (local files only)
 COMPACT_DEFAULT = True   # compact telemetry on start; `c` toggles the full original text
 ANSI = re.compile(r'\x1b\[[0-9;?]*[A-Za-z]')
 
@@ -751,6 +752,154 @@ def quota_rows(snap, now, cols):
     return [fit(r, cols) for r in rows]
 
 
+# ---------- next workflow retry (saved scheduler state, see retry.py) ----------
+
+RETRY_TINY = {'codex': 'Cod', 'claude': 'Cla', 'agy': 'Agy', 'qwen': 'Qwn', None: 'Run'}
+RETRY_WARN = f'{CSI}38;2;250;204;21m'
+RETRY_PROBLEMS = {
+    'wake-not-running': 'armed wake is not running',
+    'wake-expired': 'armed wake has expired',
+    'wake-checkpoint-changed': 'armed wake no longer matches its run',
+    'wake-unverified': 'armed wake could not be verified',
+    'runs-unreadable': 'wake records unreadable',
+    'runs-truncated': 'too many wake records, some not checked',
+    'queue-unreadable': 'queue state unreadable',
+    'queue-truncated': 'too many queue jobs, some not checked',
+    'queue-job-invalid': 'damaged queue job ignored',
+    'queue-time-invalid': 'queue job has an unusable time',
+    'checks-unreadable': 'queue check settings unreadable',
+}
+# (label, wording, show_checks, show_reason, task_chars, show_clock, show_countdown)
+RETRY_TIERS = (
+    (True,  'full',  True,  True,  99, True,  True),
+    (True,  'full',  False, True,  99, True,  True),
+    (True,  'full',  False, False, 99, True,  True),
+    (True,  'full',  False, False, 18, True,  True),
+    (True,  'full',  False, False, 10, True,  True),
+    (True,  'full',  False, False, 0,  True,  True),
+    (True,  'short', False, False, 0,  True,  True),
+    (False, 'short', False, False, 0,  True,  True),
+    (False, 'tiny',  False, False, 0,  True,  True),
+    (False, 'tiny',  False, False, 0,  True,  False),
+    (False, 'tiny',  False, False, 0,  False, True),
+    (False, 'tiny',  False, False, 0,  False, False),
+)
+RETRY_SECOND = 2         # the second agent's row never shows the checks or a reason
+
+
+def _retry_checks(checks, now):
+    """How often the queue looks, and when it last did. Never a guess at the next check."""
+    state, every, last = checks.get('state'), checks.get('interval'), checks.get('last_check')
+    if state == 'on' and every:
+        text = 'queue checks every ' + re.sub(r' 00[sm]$', '', retry.countdown(every))
+    else:
+        text = {'busy': 'queue busy with a job', 'off': 'queue checks off', 'stale': 'queue checks stopped'}.get(state)
+    if text and last and state != 'off':
+        text += f' · last {retry.countdown(now - last).split()[0]} ago'
+    return text
+
+
+def _retry_when(e, now, words, clock, count):
+    """The kind and time of one entry. Only a verified wake `wakes`; a queue time is always `after`."""
+    kind, at = e['kind'], e['at']
+    wakes, full, tiny = kind == 'scheduled', words == 'full', words == 'tiny'
+    if at is None:
+        lead = 'wake' if wakes else 'recheck' if kind == 'recheck' else 'eligible'
+        if full and kind == 'recheck':
+            lead = 'queue looks again'
+        return lead + (' ?' if tiny else ', time unknown')
+    if at <= now:
+        if wakes:
+            return 'wake due now'
+        return 'eligible now' + (', waiting for the next queue check' if full else '')
+    verb = 'wakes' if wakes else ('queue looks again after' if full else 'recheck') if kind == 'recheck' \
+        else ('eligible after' if full else 'after')
+    when, left = retry.clock(at, now), retry.countdown(at - now)
+    if tiny:
+        return ' '.join([verb] + [when.replace(' AM', 'AM').replace(' PM', 'PM')] * clock + [left.replace(' ', '')] * count)
+    return f'{verb} {when} · in {left}'
+
+
+def _retry_row(e, checks, now, tier, label):
+    show_label, words, show_checks, show_reason, task_n, clock, count = tier
+    who, full, tiny = e['owner'], words == 'full', words == 'tiny'
+    name = (NAME[who] if who else 'Paused run') if full else RETRY_TINY[who] if tiny else QUOTA_SHORT.get(who) or (
+        'Qwen' if who else 'Run')
+    sep = f' {DIM}·{RESET} '
+    if full and e['kind'] == 'recheck' and (e['at'] is None or e['at'] > now):
+        name_gap = sep                  # it is the queue that looks again, not the agent
+    else:
+        name_gap = ' '
+    out = f'{fg(who, True)}{name}{RESET}{name_gap}' + _retry_when(e, now, words, clock, count)
+    if show_label:
+        out = f'{label if full else label.replace("Next retry", "Retry")}  {out}'
+    if e.get('held'):
+        word = 'queue checks off' if checks.get('state') == 'off' else 'queue checks stopped'
+        out += f' {DIM}held{RESET}' if tiny else f'{sep}{RETRY_WARN}{word if full else word[6:]}{RESET}'
+    if show_reason:
+        out += sep + ('reset unknown' if e['kind'] == 'recheck' else e['reason'])
+    task = e['task'] or ''
+    if task and task_n:
+        out += f'{sep}{DIM}{task if len(task) <= task_n else task[:task_n - 1] + "…"}{RESET}'
+    # A wake does not depend on the queue, so queue checks being off says nothing about it.
+    text = _retry_checks(checks, now) if show_checks and not e.get('held') else None
+    if text and (e['kind'] != 'scheduled' or checks.get('state') in ('on', 'busy')):
+        out += f'{sep}{DIM}{text}{RESET}'
+    return out
+
+
+def _retry_fit(options, cols):
+    """The first option that fits, else the last one cut to `cols`."""
+    for i, row in enumerate(options):
+        if usage.vlen(row) <= cols:
+            return i, row
+    return len(options) - 1, fit(options[-1], cols)
+
+
+def _retry_rows(status, now, cols):
+    state, e, checks = status['state'], status['next'], status['checks']
+    rows = []
+    if e:
+        used, row = _retry_fit([_retry_row(e, checks, now, t, 'Next retry') for t in RETRY_TIERS], cols)
+        rows.append(row)
+        others = [x for a, x in status['agents'].items() if x and a != e['owner']]
+        if others:
+            x = min(others, key=lambda x: (x['at'] is None, x['at'] or 0))
+            tiers = RETRY_TIERS[max(used, RETRY_SECOND):]        # not wider in style than the row above
+            rows.append(_retry_fit([_retry_row(x, checks, now, t, f'{"Also":<{10 if t[1] == "full" else 5}}')
+                                    for t in tiers], cols)[1])
+    elif state == 'unavailable':
+        rows.append(_retry_fit([f'Next retry  {RETRY_WARN}unknown · queue state unreadable{RESET}',
+                                f'Retry  {RETRY_WARN}unknown · queue unreadable{RESET}',
+                                f'Retry  {RETRY_WARN}unknown{RESET}'], cols)[1])
+    elif state != 'absent':
+        text = _retry_checks(checks, now)
+        rows.append(_retry_fit([f'{DIM}Next retry  none pending{" · " + text if text else ""}{RESET}',
+                                f'{DIM}Next retry  none pending{RESET}', f'{DIM}Retry  none{RESET}'], cols)[1])
+    hide = {'internal-error'} if e else {'internal-error', 'queue-unreadable'}      # already said above
+    if state == 'absent':
+        hide.add('checks-unreadable')       # no queue to check
+    bad = [p for p in status['problems'] if p['code'] not in hide]
+    if bad:
+        text = '! ' + RETRY_PROBLEMS.get(bad[0]['code'], 'saved retry state has a problem')
+        more = f' · +{len(bad) - 1} more' if len(bad) > 1 else ''
+        task = f' · {bad[0]["task"]}' if bad[0]['task'] else ''
+        short = text if len(text) <= cols else text[:max(0, cols - 1)] + '…'
+        rows.append(_retry_fit([f'{RETRY_WARN}{t}{RESET}' for t in (text + task + more, text + more, short)], cols)[1])
+    return rows
+
+
+def retry_rows(status, now, cols):
+    """Header rows for a retry.status() dict: the next retry, another agent's own entry, a warning.
+    Pure: times are recomputed from `now`, nothing is read. No value or no scheduler gives no rows."""
+    if not status:
+        return []
+    try:
+        return _retry_rows(status, now, cols)
+    except Exception:
+        return []
+
+
 # ---------- windows report overlay (u opens, u/Esc closes, j/k scroll) ----------
 
 REPORT_TTL = 5           # seconds a windows.report() result is reused while the overlay is open
@@ -831,7 +980,8 @@ def compose(d, cols, rows, view_state, body, now=None, snap=None, lead=None):
             except Exception:
                 snap = {}
         head = header(d, cols, sw, oh, now, sstate, cp)
-        head[2:2] = quota_rows(snap, now, cols)     # Codex, Claude, Antigravity 5h | wk above the rule
+        quota = quota_rows(snap, now, cols)
+        head[2:2] = quota                           # Codex, Claude, Antigravity 5h | wk above the rule
         lines, grew = body.get(d, cols, sw, oh, cp)
         scroll = view_state['scroll']
         if scroll and grew > 0:
@@ -846,6 +996,9 @@ def compose(d, cols, rows, view_state, body, now=None, snap=None, lead=None):
         back = return_line(view_state, snap, now, cols)
         if back and rows >= len(head) + len(foot) + 4:
             head.append(back)                        # below the lead warning; dropped first when short
+        # Below the quota rows; only as many as leave everything else in place.
+        spare = rows - len(head) - len(foot) - 4
+        head[2 + len(quota):2 + len(quota)] = retry_rows(view_state.get('retry'), now, cols)[:max(0, spare)]
         if rows < len(head) + len(foot) + 3:        # tiny pane: keep the title, drop the rest of the header
             head = ([head[0]] + ([warn] if warn and rows >= len(foot) + 3 else [])
                     + ([scroll_line] if scroll_line and rows >= len(foot) + 4 + bool(warn) else []))
@@ -950,7 +1103,7 @@ def main():
     agy_usage.start()             # single background daemon: quota query only, every 5 minutes
     recorder = web.QuotaRecorder()   # passive quota history: at most one local write every 2 minutes, off-thread
     body, scr = Body(), Screen(out)
-    d, last_fetch, last_local, last_tick, dirty, frame = None, 0.0, 0.0, -1, True, []
+    d, last_fetch, last_local, last_retry, last_tick, dirty, frame = None, 0.0, 0.0, 0.0, -1, True, []
     try:
         while True:
             now = time.time()
@@ -962,6 +1115,9 @@ def main():
             if now - last_local >= 1:    # one small file: local calls are often shorter than a fetch
                 last_local = now
                 qwen.refresh(d, now)
+            if now - last_retry >= RETRY_EVERY:      # compose only counts down from this
+                last_retry = now
+                vs['retry'] = retry.status(now)
             recorder.maybe(now)       # non-blocking; returns at once unless a recording is due
             cols, rows = shutil.get_terminal_size((100, 30))
             tick = int(now * 2)       # header clock and spinner; Screen only rewrites rows that changed
