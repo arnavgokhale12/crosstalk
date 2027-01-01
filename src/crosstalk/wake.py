@@ -341,7 +341,12 @@ def wait_until(job, p, clock, sleep, out, tick):
 def default_fire(project):
     from . import orchestrate as o
     os.environ[WAKE_ENV] = '1'               # agents started by the resumed run inherit it: no nested wake
-    return o.main(['resume', '--project', str(project)])
+    sha = (read_json(paths(project)['job']) or {}).get('checkpoint_sha')
+    if not (isinstance(sha, str) and re.fullmatch(r'[0-9a-f]{64}', sha)):
+        say('crosstalk wake: not resuming: the wake job no longer names its checkpoint')
+        return 1
+    # resume checks the checkpoint is still exactly the one this wake was armed (and just checked) for
+    return o.main(['resume', '--project', str(project), '--expect-sha', sha])
 
 
 def finish(p, job, status, note='', **kw):
@@ -494,13 +499,18 @@ def plan_target(st, at, in_, now, snap, out):
 
 
 def arm(project='.', at=None, in_=None, background=False, dry=False, expire_hours=EXPIRE_HOURS,
-        out=say, clock=time.time, snap_fn=None, spawn=None, auto=False, **run_kw):
-    """auto: armed by a coordinated run (may re-arm itself after a safe capacity re-pause; see rearm)."""
+        out=say, clock=time.time, snap_fn=None, spawn=None, auto=False, expect_sha=None, **run_kw):
+    """auto: armed by a coordinated run (may re-arm itself after a safe capacity re-pause; see rearm).
+    expect_sha: the checkpoint the caller saved under its project lock; any other checkpoint (replaced after
+    that lock was released) is refused, so a timer never targets a run it was not armed for."""
     guard()
     if at and in_:
         raise Refused('use either --at or --in, not both')
     project = Path(project).resolve()
     st, sha = check_checkpoint(project)
+    if expect_sha is not None and sha != expect_sha:
+        raise Refused('the checkpoint changed after this run saved it (another run or resume wrote it); '
+                      'no wake armed: check `crosstalk status`')
     now = clock()
     try:
         snap = (snap_fn or (lambda: usage.snapshot(now)))() or {}

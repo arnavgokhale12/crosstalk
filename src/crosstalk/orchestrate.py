@@ -1632,11 +1632,19 @@ class Coordinator:
                                                                        ' for the capacity reset')
                             + f' ({st["wakes"]}/{MAX_WAKES} this run)')
                 self.save(st)          # saved before arming: the wake hashes this exact checkpoint
-        except Refused as e:
+                try:
+                    sha = hashlib.sha256((self.rdir / 'state.json').read_bytes()).hexdigest()   # under the lock
+                except OSError as e:
+                    st['wake_armed'] = False
+                    st['wakes'] -= 1
+                    self.decide(st, f'wake not armed: the checkpoint could not be read back ({e.strerror})')
+                    self.save(st)
+                    raise Refused(f'the checkpoint could not be read back ({e.strerror})')
+        except (Refused, OSError) as e:
             self.out(f'wake: not armed: {e}')
             return False
         fn = self.wake_fn or (lambda project, at: wk.arm(project, at=at, background=True, out=self.out,
-                                                         auto=True))
+                                                         auto=True, expect_sha=sha))
         try:
             rc = fn(self.project, at)
             err = None if rc == 0 else f'exit {rc}'
@@ -1656,13 +1664,25 @@ class Coordinator:
             return False
         return True
 
-    def resume(self, dry=False, cont=False, answer=None, check=None, check_timeout=None, expect_run=None):
+    def resume(self, dry=False, cont=False, answer=None, check=None, check_timeout=None, expect_run=None,
+               expect_sha=None):
         """expect_run: the created_at of the run the caller means (the ready queue passes it). Checked again
         under the project lock, so a checkpoint replaced meanwhile is never resumed in its place."""
         guard()
         whole(answer, ANSWER_MAX, 'answer')
         chk = parse_check(check, check_timeout) if check is not None else None
+        def exact():                                      # a wake: exactly the checkpoint it was armed for
+            try:
+                raw = (self.rdir / 'state.json').read_bytes()
+            except OSError:
+                raw = b''
+            if hashlib.sha256(raw).hexdigest() != expect_sha:
+                raise Refused('the checkpoint changed since the wake checked it; nothing resumed')
+        if expect_sha is not None:
+            exact()
         st = load_state(self.project)
+        if expect_sha is not None:
+            exact()                   # before and after the load: what was loaded is that checkpoint
         if not st:
             raise Refused('no run checkpoint for this project; start one with `crosstalk run "goal"`')
         as_loaded = json.dumps(st, sort_keys=True)        # compared again under the project lock
@@ -2418,6 +2438,8 @@ def main(argv):
     z.add_argument('--continue-interrupted', action='store_true',
                    help='after you inspected partial changes, let the executor finish an interrupted step')
     z.add_argument('--answer', help='answer for BLOCKED steps (otherwise a note added to every prompt)')
+    z.add_argument('--expect-sha', metavar='SHA256',
+                   help='resume only if the checkpoint file has exactly this sha256 (a wake passes it)')
     z.add_argument('--expect-run', type=float, metavar='CREATED_AT',
                    help='resume only the run with this created_at (the ready queue passes it); refused otherwise')
     for p in (r, z):
@@ -2445,7 +2467,7 @@ def main(argv):
                            no_return=a.no_return, structured=a.structured, no_wake=a.no_wake, note=a.note,
                            run_token=a.run_token)
         return c.resume(a.dry_run, a.continue_interrupted, a.answer, check=a.check, check_timeout=a.check_timeout,
-                        expect_run=getattr(a, 'expect_run', None))
+                        expect_run=getattr(a, 'expect_run', None), expect_sha=getattr(a, 'expect_sha', None))
     except Refused as e:
         print(f'crosstalk: {e}', file=sys.stderr)
         return 1

@@ -848,5 +848,118 @@ class UsageCacheTick(unittest.TestCase):
         self.assertNotEqual(first, second)
 
 
+
+class WakeArmTargetsItsOwnCheckpoint(unittest.TestCase):
+    """Follow-up: a checkpoint replaced between arm_wake's save and wake.arm is never the timer's target."""
+
+    def test_replaced_checkpoint_is_refused(self):
+        import hashlib
+        import os
+        import tempfile
+        from unittest import mock
+        from crosstalk import orchestrate as o, wake
+        with tempfile.TemporaryDirectory() as d, mock.patch.dict(os.environ, CROSSTALK_STATE_DIR=d + '/st'):
+            os.environ.pop(o.DEPTH_ENV, None)             # as a standalone run arms it (worker mode sets it)
+            proj = Path(d) / 'p'
+            proj.mkdir()
+            c = o.Coordinator.__new__(o.Coordinator)
+            c.project = proj.resolve()
+            st = c.new_state('g', 'claude', 'claude', True, False, wake=True)
+            st.update(status='paused', pause_reason='claude limit reached', next='wait for capacity')
+            o.save_state(st)
+            path = o.run_dir(proj) / 'state.json'
+            sha = hashlib.sha256(path.read_bytes()).hexdigest()
+            other = dict(st, goal='someone else\'s run', created_at=st['created_at'] + 5)
+            o.save_state(other)                              # replaced after the lock was released
+            with self.assertRaises(wake.Refused) as e:
+                wake.arm(str(proj), in_='1m', background=True, out=lambda s: None, expect_sha=sha,
+                         spawn=lambda *a: self.fail('armed for a replaced checkpoint'))
+            self.assertIn('changed after this run saved it', str(e.exception))
+
+    def coordinator_with_paused_run(self, d):
+        import os
+        from crosstalk import orchestrate as o
+        proj = Path(d) / 'p'
+        proj.mkdir()
+        c = o.Coordinator(str(proj), out=lambda s: None)
+        st = c.new_state('g', 'claude', 'claude', True, False, wake=True)
+        st.update(status='paused', pause_reason='claude limit reached', next='wait for capacity')
+        o.save_state(st)
+        return c, proj, o.load_state(proj)
+
+    def test_sha_is_taken_before_the_lock_is_released(self):
+        import hashlib
+        import os
+        import tempfile
+        from unittest import mock
+        from crosstalk import orchestrate as o, wake
+        with tempfile.TemporaryDirectory() as d, mock.patch.dict(os.environ, CROSSTALK_STATE_DIR=d + '/st'):
+            os.environ.pop(o.DEPTH_ENV, None)
+            os.environ.pop(wake.WAKE_ENV, None)
+            c, proj, st = self.coordinator_with_paused_run(d)
+            path = o.run_dir(proj) / 'state.json'
+            seen, real_exit = {}, o.Lock.__exit__
+
+            def exit_then_replace(lock, *exc):
+                r = real_exit(lock, *exc)
+                if 'saved' not in seen:
+                    seen['saved'] = hashlib.sha256(path.read_bytes()).hexdigest()
+                    o.save_state(dict(o.load_state(proj), goal='replacement'))   # right after the release
+                return r
+            with mock.patch.object(o.Lock, '__exit__', exit_then_replace), \
+                    mock.patch.object(wake, 'check_checkpoint', lambda p: (None, 'x')), \
+                    mock.patch.object(wake, 'arm', lambda project, **kw: seen.update(expect=kw.get('expect_sha')) or 0):
+                c.wake_fn = None
+                c.arm_wake(st)
+            self.assertEqual(seen['expect'], seen['saved'])      # hashed what it saved, not the replacement
+
+    def test_unreadable_checkpoint_does_not_leave_the_wake_armed(self):
+        import os
+        import tempfile
+        from unittest import mock
+        from crosstalk import orchestrate as o, wake
+        with tempfile.TemporaryDirectory() as d, mock.patch.dict(os.environ, CROSSTALK_STATE_DIR=d + '/st'):
+            os.environ.pop(o.DEPTH_ENV, None)
+            os.environ.pop(wake.WAKE_ENV, None)
+            c, proj, st = self.coordinator_with_paused_run(d)
+            real_read = Path.read_bytes
+
+            def read_bytes(self_path):
+                if self_path.name == 'state.json':
+                    raise OSError(5, 'EIO')
+                return real_read(self_path)
+            with mock.patch.object(wake, 'check_checkpoint', lambda p: (None, 'x')), \
+                    mock.patch.object(Path, 'read_bytes', read_bytes):
+                c.wake_fn = lambda *a: self.fail('armed without a fingerprint')
+                self.assertFalse(c.arm_wake(st))
+            saved = o.load_state(proj)
+            self.assertEqual((saved['wake_armed'], saved.get('wakes', 0)), (False, 0))
+
+    def test_fired_resume_refuses_a_replaced_checkpoint(self):
+        import os
+        import tempfile
+        from unittest import mock
+        from crosstalk import orchestrate as o, wake
+        with tempfile.TemporaryDirectory() as d, mock.patch.dict(os.environ, CROSSTALK_STATE_DIR=d + '/st'):
+            os.environ.pop(o.DEPTH_ENV, None)
+            c, proj, st = self.coordinator_with_paused_run(d)
+            with self.assertRaises(o.Refused) as e:
+                c.resume(expect_sha='0' * 64)
+            self.assertIn('changed since the wake checked it', str(e.exception))
+            self.assertEqual(o.load_state(proj)['status'], 'paused')
+            calls = []
+            sha = 'a' * 64
+            wake.write_json(wake.paths(proj)['job'], {'checkpoint_sha': sha})
+            with mock.patch.object(o, 'main', lambda argv: calls.append(argv) or 0):
+                wake.default_fire(proj)
+                self.assertEqual(calls[0][-2:], ['--expect-sha', sha])
+                for bad in ({}, {'checkpoint_sha': None}, {'checkpoint_sha': 'abc'}):
+                    wake.write_json(wake.paths(proj)['job'], bad)
+                    self.assertEqual(wake.default_fire(proj), 1)      # never resume without the fingerprint
+                wake.paths(proj)['job'].unlink()
+                self.assertEqual(wake.default_fire(proj), 1)
+            self.assertEqual(len(calls), 1)
+
+
 if __name__ == '__main__':
     unittest.main()
