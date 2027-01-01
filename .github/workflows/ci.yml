@@ -22,6 +22,8 @@ jobs:
             python: "3.9"
     runs-on: ${{ matrix.os }}
     timeout-minutes: 20
+    env:
+      CROSSTALK_TEST_WATCHDOG: "480"      # a hung suite prints every thread's stack, then fails
     steps:
       - uses: actions/checkout@v4
       - uses: actions/setup-python@v5
