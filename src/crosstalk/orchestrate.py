@@ -1809,11 +1809,12 @@ class Coordinator:
         self.take_answer(st, answer)     # before planning or any pause, so it is never lost
         try:
             if not st['steps']:
-                if st.pop('provisional_lead', False):     # nobody has led yet: choose now, no transfer
+                if st.get('provisional_lead'):            # nobody has led yet: choose now, no transfer
                     H = self.healths(st)
                     new, why = choose_lead(st['preferred'], H)
-                    if new is None:
+                    if new is None:                       # still provisional: the next resume chooses again
                         self.pause(st, why, 'wait for capacity, then `crosstalk resume`')
+                    st.pop('provisional_lead', None)
                     st['lead'] = new
                     self.decide(st, why)
                     self.warn_capacity(st, H)
@@ -1902,6 +1903,8 @@ class Coordinator:
         while True:
             if not self.halt:
                 if not self.inflight:
+                    if all(s['state'] == 'done' for s in st['steps']):
+                        return                   # finished: no lead check, transfer or capacity pause
                     self.ensure_lead(st)
                 self.dispatch(st)
             self.refresh(st)
@@ -2259,6 +2262,8 @@ class Coordinator:
                        'pick a lead and `crosstalk resume`')
         extra = '\n'.join([f'Reason: {reason}.'] + [f'Handoff: {ln}' for ln in handoff_lines(st)])
         r = self.agent_call(st, new, 'transfer', 'transfer', extra)
+        if r.get('quota'):                         # recorded like any quota failure (a known reset holds it across resumes)
+            self.block(st, new, r)
         if not (r['ok'] and ack_lead(r['out'])):   # exact `ACK: lead`, fail closed
             self.pause(st, f'{new} did not acknowledge the lead transfer ({reason})',
                        'confirm the lead, then `crosstalk resume`')

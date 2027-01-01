@@ -1247,5 +1247,54 @@ class LegacyLocksReview(unittest.TestCase):
         self.assertEqual(locks.holder(self.path), os.getpid())
 
 
+
+class RunLogic(unittest.TestCase):
+    """P13: a finished run never spends a transfer or pauses; a provisional lead stays provisional until chosen;
+    a quota failure during a transfer is recorded."""
+
+    def setUp(self):
+        import test_orchestrate as to
+        self.to = to
+        self.base = to.Base('run')
+        self.base.setUp()
+        self.addCleanup(self.base.doCleanups)
+
+    def test_finished_run_skips_the_lead_check(self):
+        from unittest import mock
+        from crosstalk import orchestrate as o
+        c = self.base.coord()
+        c.inflight, c.results, c.halt = {}, None, None
+        st = dict(steps=[dict(id=1, state='done')], lead='codex', preferred='codex', transfers=0, decisions=[])
+        with mock.patch.object(o.Coordinator, 'ensure_lead', side_effect=AssertionError('lead check after the end')), \
+                mock.patch.object(o.Coordinator, 'dispatch', side_effect=AssertionError('dispatch after the end')):
+            c.run_dag(st)
+
+    def test_provisional_lead_survives_a_capacity_pause(self):
+        from unittest import mock
+        from crosstalk import orchestrate as o
+        c = self.base.coord()
+        st = c.new_state('goal', 'codex', 'codex', True, False)
+        st.update(provisional_lead=True, status='paused')
+        o.save_state(st)
+        with mock.patch.object(o, 'choose_lead', lambda pref, H, current=None: (None, 'both CLIs are out')):
+            self.assertEqual(c.loop(st, cont=False), 2)
+        self.assertTrue(o.load_state(self.base.project).get('provisional_lead'))
+
+    def test_quota_failure_during_transfer_is_recorded(self):
+        from unittest import mock
+        from crosstalk import orchestrate as o
+        c = self.base.coord()
+        st = c.new_state('goal', 'codex', 'codex', False, False)
+        blocked = []
+        quota = dict(ok=False, code=1, out='', err='usage limit reached', quota=True, limit='usage limit reached',
+                     timeout=False)
+        with mock.patch.object(o.Coordinator, 'agent_call', lambda self, *a, **k: quota), \
+                mock.patch.object(o.Coordinator, 'block', lambda self, st, agent, r=None: blocked.append(agent)):
+            with self.assertRaises(o.Paused):
+                c.transfer(st, 'claude', 'codex is low')
+        self.assertEqual(blocked, ['claude'])
+        self.assertEqual(st['transfers'], 0)
+
+
 if __name__ == '__main__':
     unittest.main()
