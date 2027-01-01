@@ -83,6 +83,7 @@ SUMMARY_LEN = 400
 # What the user or the plan asks for is never shortened: it fits, or it is refused before anything starts.
 GOAL_MAX = 16000
 ANSWER_MAX = 1000
+NOTE_MAX = 8000                 # `run --note`: handoff context kept apart from the goal, never cut
 INSTRUCTIONS_MAX = 6000         # per plan step
 DECISIONS_KEPT = 40
 CALLS_KEPT = 64                 # per-call size records kept in the checkpoint (never prompt text)
@@ -965,7 +966,8 @@ ROLE_TEXT = {
 # Bounded handoff (M8). Every coordinated call is a fresh CLI process and no provider session is resumed, so
 # the prompt is the only context carried between steps. Its variable part (user note, answer, review notes or
 # handoff evidence, dependency reports, plan) stays within HANDOFF_MAX characters, trim notice included.
-HANDOFF_FLOOR = 3000            # the note and the answer (at most 1000 characters each) always fit
+HANDOFF_FLOOR = 3000            # the newest answer is fixed text and never trimmed; earlier answers and a long
+                                # `--note` share this budget and are trimmed with a notice, never silently
 HANDOFF_MIN_ITEM = 200          # an item that would be cut shorter than this is left out instead
 
 
@@ -1012,13 +1014,19 @@ def _trim_notice(trimmed, omitted):
 
 def prompt_meta(role, st, step=None, extra=''):
     """-> (prompt text, dict(prompt_chars, handoff_chars, budget, trimmed, omitted)).
-    Fixed, never trimmed and not counted: role, rules, goal, current step, instructions, check line.
-    Counted against HANDOFF_MAX, claimed in this order: user note, BLOCKED answer, extra (review notes or
-    handoff evidence), dependency reports, plan. The section order in the prompt does not depend on it."""
+    Fixed, never trimmed and not counted: role, rules, goal, current step, instructions, check line, and the
+    newest answer (the current decision, at most ANSWER_MAX characters plus its question).
+    Counted against HANDOFF_MAX, claimed in this order: earlier step answers and earlier answers to the
+    planner (newest first, so the oldest is the first left out), user note, extra (review notes or handoff
+    evidence), dependency reports, plan. The section order in the prompt does not depend on it."""
     head = [f'[crosstalk run] ROLE: {role}', f'Project: {st["project"]}', f'Goal: {st["goal"]}',
             f'Your role: {ROLE_TEXT[role].format(n=MAX_STEPS)}', RULES]
-    current, check = [], []
-    part = dict(note=[f'User note: {st["note"]}'] if st.get('note') else [], answer=[],
+    current, check, latest_qa, latest_answer = [], [], [], []
+    qa = [f'  Q: {clip(a.get("question") or "(not recorded)", 400)}\n  A: {a["answer"]}'
+          for a in st.get('answers') or [] if a.get('answer')]
+    if qa:
+        latest_qa, qa = qa[-1:], qa[:-1]
+    part = dict(answer=[], qa=qa[::-1], note=[f'User note: {st["note"]}'] if st.get('note') else [],
                 extra=extra.split('\n') if extra else [], deps=[], plan=[])
     label = dict(deps=['Results of the steps this one depends on:'], plan=['Plan so far:'])
     # A worker only needs its instructions and dependency reports. Lead handoffs retain the plan.
@@ -1027,8 +1035,12 @@ def prompt_meta(role, st, step=None, extra=''):
         byid = {s.get('id'): s for s in st['steps']}
         part['deps'] = [f'  [step {d["id"]}: {d["title"]}] {d.get("result") or d.get("summary") or "(no report)"}'
                         for d in (byid[i] for i in step.get('deps', []) if i in byid)]
-        if step.get('answer'):
-            part['answer'] = [f'Answer to your earlier BLOCKED question: {step["answer"]}']
+        pairs = step.get('answers') or ([dict(question='', answer=step['answer'])] if step.get('answer') else [])
+        lines = [f'Answer to your earlier BLOCKED question'
+                 + (f' ({clip(a["question"], 300)})' if a.get('question') else '') + f': {a["answer"]}'
+                 for a in pairs if a.get('answer')]
+        if lines:
+            latest_answer, part['answer'] = lines[-1:], lines[:-1][::-1]
         if role == 'executor' and st.get('check'):
             check = [f'After your reply, crosstalk runs the check the user selected: {check_text(st["check"])}. '
                      'The step completes only if it passes.']
@@ -1049,8 +1061,11 @@ def prompt_meta(role, st, step=None, extra=''):
             used, trimmed, omitted = used + _size(full[k]), trimmed + t, omitted + o
         notice = [_trim_notice(trimmed, omitted)]
         used = sum(map(_size, full.values())) + _size(notice)
-    text = '\n'.join(head + full['plan'] + full['note'] + current + full['deps'] + full['answer'] + check
-                     + full['extra'] + notice) + '\n'
+    answers = full['answer'][::-1] + latest_answer                     # shown oldest first
+    earlier = full['qa'][::-1] + latest_qa
+    qa_text = (["The user's answers to earlier questions, oldest first:"] + earlier) if earlier else []
+    text = '\n'.join(head + full['plan'] + full['note'] + qa_text + current + full['deps'] + answers
+                     + check + full['extra'] + notice) + '\n'
     return text, dict(prompt_chars=len(text), handoff_chars=used, budget=HANDOFF_MAX, trimmed=trimmed,
                       omitted=omitted)
 
@@ -1452,17 +1467,20 @@ class Coordinator:
     # --- entry points ---
     def start(self, goal, lead='auto', dry=False, direct=False, fresh=False, parallel=True,
               wake=False, wake_at=None, check=None, check_timeout=None, no_return=False, structured=False,
-              no_wake=False):
+              no_wake=False, note=None, run_token=None):
         """wake: arm a bounded local wake after a capacity pause (the CLI turns it on by default for
         coordinated runs; --no-wake turns it off). The Python API keeps wake=False unless asked."""
         guard()
         whole(goal, GOAL_MAX, 'goal')
+        whole(note, NOTE_MAX, 'note')
+        self.note = (note or '').strip() or None
+        self.run_token = str(run_token)[:64] if run_token else None      # the caller's id for this exact run
         self.check = parse_check(check, check_timeout) if check is not None else None
         self.no_return = bool(no_return)
         self.no_wake = bool(no_wake)
         wake = bool(wake) and not self.no_wake
         self.structured = bool(structured)
-        old = load_state(self.project)
+        old = self.expected_old = load_state(self.project)    # checked again under the project lock
         if old and old.get('status') != 'done' and not fresh:
             raise Refused(f'an unfinished run exists ({old.get("status")}: {clip(old.get("goal"), 80)}). '
                           'Use `crosstalk status`, `crosstalk resume`, or start over with --fresh.')
@@ -1489,6 +1507,7 @@ class Coordinator:
             self.arm_wake(st)
             return 2
         with Lock(self.project):
+            self.same_checkpoint(old, 'nothing started')
             if old and fresh:
                 self.archive()
             st = self.new_state(goal, lead, chosen, direct, parallel, wake)
@@ -1506,7 +1525,17 @@ class Coordinator:
                     running={}, status='planning', pause_reason='', next='plan the goal', steps=[], decisions=[],
                     transfers=0, blocks={}, created_at=time.time(), wake=bool(wake), wake_armed=False,
                     check=getattr(self, 'check', None), structured=getattr(self, 'structured', False),
+                    **({'note': self.note} if getattr(self, 'note', None) else {}),
+                    **({'run_token': self.run_token} if getattr(self, 'run_token', None) else {}),
                     **{'return': new_return(pref, getattr(self, 'no_return', False))})
+
+    def same_checkpoint(self, expected, what):
+        """Called with the project lock held: refuse when the checkpoint is no longer `expected` (None: none)."""
+        now = load_state(self.project)
+        dump = lambda x: json.dumps(x, sort_keys=True) if x is not None else None
+        if dump(now) != dump(expected):
+            raise Refused(f'the checkpoint changed while waiting for the project lock (another resume or run wrote '
+                          f'it); {what}: check `crosstalk status`')
 
     def archive(self):
         os.replace(self.rdir / 'state.json', self.rdir / f'state.{int(time.time())}.json')
@@ -1515,6 +1544,8 @@ class Coordinator:
         """A paused planning checkpoint for the goal; no agent is called. The lead is provisional and
         is chosen again (without a transfer) when planning really starts."""
         with Lock(self.project):
+            if hasattr(self, 'expected_old'):
+                self.same_checkpoint(self.expected_old, 'nothing saved')
             if archive:
                 self.archive()
             st = self.new_state(goal, pref, lead, direct, parallel, wake=not getattr(self, 'no_wake', False))
@@ -1570,11 +1601,18 @@ class Coordinator:
         except wk.Refused as e:
             self.out(f'wake: not armed: {e}')
             return False
-        st['wake_armed'] = True
-        st['wakes'] = (st.get('wakes') or 0) + 1
-        self.decide(st, 'wake: arming one local wake timer' + (f' for {at}' if at else ' for the capacity reset')
-                    + f' ({st["wakes"]}/{MAX_WAKES} this run)')
-        self.save(st)                  # saved before arming: the wake hashes this exact checkpoint
+        try:
+            with Lock(self.project):   # never save over a checkpoint another resume changed meanwhile
+                self.same_checkpoint(st, 'no wake armed')
+                st['wake_armed'] = True
+                st['wakes'] = (st.get('wakes') or 0) + 1
+                self.decide(st, 'wake: arming one local wake timer' + (f' for {at}' if at else
+                                                                       ' for the capacity reset')
+                            + f' ({st["wakes"]}/{MAX_WAKES} this run)')
+                self.save(st)          # saved before arming: the wake hashes this exact checkpoint
+        except Refused as e:
+            self.out(f'wake: not armed: {e}')
+            return False
         fn = self.wake_fn or (lambda project, at: wk.arm(project, at=at, background=True, out=self.out,
                                                          auto=True))
         try:
@@ -1583,21 +1621,29 @@ class Coordinator:
         except (wk.Refused, Refused) as e:
             err = str(e)
         if err:
-            st['wake_armed'] = False
-            st['wakes'] -= 1
-            self.decide(st, f'wake not armed: {clip(err, 200)}')
-            self.save(st)
+            try:
+                with Lock(self.project):
+                    self.same_checkpoint(st, 'the failed wake was not recorded')
+                    st['wake_armed'] = False
+                    st['wakes'] -= 1
+                    self.decide(st, f'wake not armed: {clip(err, 200)}')
+                    self.save(st)
+            except Refused as e:
+                self.out(f'wake: not armed ({clip(err, 200)}); {e}')
             self.out('  arm it yourself later with `crosstalk wake --at HH:MM` (or wait and `crosstalk resume`)')
             return False
         return True
 
-    def resume(self, dry=False, cont=False, answer=None, check=None, check_timeout=None):
+    def resume(self, dry=False, cont=False, answer=None, check=None, check_timeout=None, expect_run=None):
+        """expect_run: the created_at of the run the caller means (the ready queue passes it). Checked again
+        under the project lock, so a checkpoint replaced meanwhile is never resumed in its place."""
         guard()
         whole(answer, ANSWER_MAX, 'answer')
         chk = parse_check(check, check_timeout) if check is not None else None
         st = load_state(self.project)
         if not st:
             raise Refused('no run checkpoint for this project; start one with `crosstalk run "goal"`')
+        as_loaded = json.dumps(st, sort_keys=True)        # compared again under the project lock
         if chk and not dry:
             st['check'] = chk
             self.decide(st, f'check set by you for remaining write steps: {check_text(chk)}')
@@ -1627,7 +1673,13 @@ class Coordinator:
                 self.out(f'  step {nxt["id"]} is not verified: ' + (f'would re-run only your check: {check_text(chk)}'
                          if chk else 'needs --check "..." or --continue-interrupted'))
             return 0
+        if expect_run is not None and st.get('created_at') != expect_run:
+            raise Refused('the checkpoint is not the run you expected (it was replaced); nothing resumed')
         with Lock(self.project):
+            now_st = load_state(self.project)
+            if not now_st or json.dumps(now_st, sort_keys=True) != as_loaded:
+                raise Refused('the checkpoint changed while waiting for the project lock (another resume or run '
+                              'wrote it); nothing resumed: check `crosstalk status` and resume again')
             if st.get('pause_reason'):         # handoff evidence for the incoming agent
                 st['last_pause'] = dict(reason=clip(st['pause_reason'], 400), next=clip(st.get('next'), 200))
             st['status'] = 'running' if st['steps'] else 'planning'
@@ -1756,14 +1808,20 @@ class Coordinator:
             return 130
 
     def take_answer(self, st, answer):
-        """Save `--answer` on every blocked step, or as a note for every prompt when none is blocked."""
-        if not (answer or '').strip():
+        """Save `--answer` on every blocked step, or for every prompt when none is blocked. Answers are kept in
+        order with the question they answer, so a second answer never replaces the first."""
+        answer = (answer or '').strip()
+        if not answer:
             return
         blocked = [s for s in st['steps'] if s['state'] == 'blocked']
         for s in blocked:
-            s.update(state='pending', answer=answer.strip(), blocked='')
+            if 'answers' not in s and s.get('answer'):     # a checkpoint from before answers were kept in order
+                s['answers'] = [dict(question='', answer=s['answer'])]
+            s.setdefault('answers', []).append(dict(question=clip(s.get('blocked') or '', 400), answer=answer))
+            s.update(state='pending', answer=answer, blocked='')
         if not blocked:
-            st['note'] = answer.strip()
+            asked = (st.get('last_pause') or {}).get('reason') or st.get('pause_reason') or ''
+            st.setdefault('answers', []).append(dict(question=clip(asked, 400), answer=answer))
         self.save(st)
 
     def prepare(self, st, cont):
@@ -1984,7 +2042,8 @@ class Coordinator:
             return self.stop(f'{self.label(st, s)}: the saved check was not set with --check; not run (not verified)',
                              'resume with --check "<command>"')
         chk = dict(chk, timeout=min(float(chk.get('timeout') or CHECK_TIMEOUT), CHECK_TIMEOUT_MAX))
-        job = dict(kind='check', step=s, agent='check', write=True, t0=time.time(), files0=file_state(self.project))
+        job = dict(kind='check', step=s, agent='check', write=True, t0=time.time(), files0=file_state(self.project),
+                   argv=list(chk['argv']))
         s.update(state='checking', wait='')
         self.decide(st, f'{self.label(st, s)}: running your check: {check_text(chk)}')
         self.inflight['check'] = job
@@ -2013,7 +2072,7 @@ class Coordinator:
         if moved:
             s['touched'] = touched(job['files0'], after, s.get('touched'))
         ev = dict(status=r['status'], exit=r.get('exit'), secs=r.get('secs', 0.0), at=time.time(),
-                  files_changed=moved)
+                  files_changed=moved, argv=job.get('argv'))       # which command this step passed
         v = dict(s.get('verification') or {}, check=ev)
         v['level'] = 'independent' if r['status'] == 'pass' else 'agent-reported'
         s['verification'] = v
@@ -2182,7 +2241,8 @@ class Coordinator:
             self.record_session(st, st, 'plan', lead, r)
             if r['ok']:
                 if tag(r['out'], 'BLOCKED'):
-                    self.pause(st, f'{lead} blocked: {tag(r["out"], "BLOCKED")}', 'clarify the goal, then resume')
+                    self.pause(st, f'{lead} blocked: {tag(r["out"], "BLOCKED")}',
+                               'clarify the goal with `crosstalk resume --answer "..."`')
                 steps, err = parse_plan(r['out'])
                 if not steps:
                     self.pause(st, f'{lead} returned no usable plan ({err})', 'rephrase the goal or resume to re-plan')
@@ -2299,12 +2359,19 @@ def main(argv):
     r.add_argument('--structured', action='store_true',
                    help='opt-in: read provider JSON output (claude --output-format json, codex exec --json) and keep '
                         'validated session ids in the private checkpoint for follow-up; kept on resume')
+    r.add_argument('--run-token', metavar='TOKEN',
+                   help='an id saved in the checkpoint so a caller (the ready queue) can tell its own run apart')
+    r.add_argument('--note', help=f'context for every prompt of this run, kept apart from the goal (at most '
+                                  f'{NOTE_MAX} characters, refused when longer; a small prompt budget may shorten it '
+                                  'in a prompt, with a notice)')
     s = sub.add_parser('status', help='show the checkpoint for this project')
     z = sub.add_parser('resume', help='continue a paused run without redoing completed steps')
     z.add_argument('--dry-run', action='store_true')
     z.add_argument('--continue-interrupted', action='store_true',
                    help='after you inspected partial changes, let the executor finish an interrupted step')
     z.add_argument('--answer', help='answer for BLOCKED steps (otherwise a note added to every prompt)')
+    z.add_argument('--expect-run', type=float, metavar='CREATED_AT',
+                   help='resume only the run with this created_at (the ready queue passes it); refused otherwise')
     for p in (r, z):
         p.add_argument('--check', metavar='"ARGV"',
                        help='your own check command (e.g. "python3 -m pytest -q"), run in the project after each '
@@ -2325,8 +2392,10 @@ def main(argv):
         if a.cmd == 'run':
             return c.start(a.goal, a.lead, a.dry_run, a.direct, a.fresh, parallel=not a.no_parallel,
                            wake=not a.no_wake, wake_at=a.wake_at, check=a.check, check_timeout=a.check_timeout,
-                           no_return=a.no_return, structured=a.structured, no_wake=a.no_wake)
-        return c.resume(a.dry_run, a.continue_interrupted, a.answer, check=a.check, check_timeout=a.check_timeout)
+                           no_return=a.no_return, structured=a.structured, no_wake=a.no_wake, note=a.note,
+                           run_token=a.run_token)
+        return c.resume(a.dry_run, a.continue_interrupted, a.answer, check=a.check, check_timeout=a.check_timeout,
+                        expect_run=getattr(a, 'expect_run', None))
     except Refused as e:
         print(f'crosstalk: {e}', file=sys.stderr)
         return 1

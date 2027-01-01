@@ -205,9 +205,11 @@ class TestWorker(Base):
         self.assertEqual(argv[3:], ['--permission-mode', 'plan', '--tools', 'Read,Grep,Glob',
                                     '--allowedTools', 'Read', 'Grep', 'Glob', '--strict-mcp-config',
                                     '--mcp-config', str(self.q.mcp)])
-        self.assertEqual(json.loads(self.q.mcp.read_text()), {'mcpServers': {}})
         self.assertFalse(any('dangerous' in a for a in argv))
         self.assertEqual(self.jobs()['a']['status'], 'pending')              # dry run changes nothing
+        self.assertFalse(self.q.mcp.exists())                                # and writes no file
+        self.tick()
+        self.assertEqual(json.loads(self.q.mcp.read_text()), {'mcpServers': {}})
 
     def test_end_to_end_with_fake_claude(self):
         bindir = self.tmp / 'bin'
@@ -282,8 +284,8 @@ class EditBase(Base):
 
     def step(self, state='done', check='pass', kind='write'):
         s = {'id': 1, 'title': 'do it', 'state': state, 'kind': kind, 'size': 'small'}
-        if check:
-            s['verification'] = {'check': {'status': check}}
+        if check:               # the coordinator records which command each step passed
+            s['verification'] = {'check': {'status': check, 'argv': rq.parse_check_argv(CHECK)}}
         return s
 
     def user_check(self):
@@ -297,9 +299,12 @@ class EditBase(Base):
                 project = argv[i + 1]
                 goal = argv[4] if argv[3] == 'run' else o.load_state(project)['goal']
                 created = (o.load_state(project) or {}).get('created_at') if argv[3] == 'resume' else None
+                token = (argv[argv.index('--run-token') + 1] if '--run-token' in argv else
+                         (o.load_state(project) or {}).get('run_token'))       # as the coordinator saves it
+                extra = dict({'run_token': token} if token else {}, **more)
                 self.checkpoint(project, goal, status=status,
                                 steps=[self.step()] if steps is None else steps,
-                                check=self.user_check() if check == 'same' else check, created=created, **more)
+                                check=self.user_check() if check == 'same' else check, created=created, **extra)
             return {'code': code, 'out': 'coordinator out', 'err': '', 'timeout': timeout, 'error': error}
         return run
 
@@ -354,8 +359,10 @@ class TestEditArgv(EditBase):
         r = self.etick(dry_run=True)
         argv = r['argv']
         self.assertEqual(argv[:3], [sys.executable, '-c', rq.COORD_CODE])
-        self.assertEqual(argv[3:], ['run', 'edit e', '--project', str(self.work), '--lead', 'claude', '--direct',
-                                    '--no-parallel', '--no-wake', '--check', "python3 -c 'print(1)'"])
+        self.assertEqual(argv[3:-2], ['run', 'edit e', '--project', str(self.work), '--lead', 'claude', '--direct',
+                                      '--no-parallel', '--no-wake', '--check', "python3 -c 'print(1)'"])
+        self.assertEqual(argv[-2], '--run-token')                        # matches its checkpoint, never goal/time
+        self.assertRegex(argv[-1], r'^[0-9a-f]{16}$')
         self.assertFalse(any('dangerous' in a or a == '--fresh' for a in argv))
         self.assertEqual((self.jobs()['e']['status'], self.coord_calls), ('pending', []))
         self.assertNotIn('last_tick', self.q.load())                    # dry run changes nothing

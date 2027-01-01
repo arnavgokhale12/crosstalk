@@ -50,8 +50,12 @@ Rules:
   before the quota gate. The new status is saved first, with an undelivered notice; the notice is then
   sent by the next drain that has a `notify` callback (at most NOTICE_TRIES attempts, normally once).
 - A job that depends on a direct worker is a handoff. It is `offered` before launch and `acknowledged`
-  only by the exact line `ACK: <job id>` in a research reply, or by the coordinator's own checkpoint for
-  an edit job. A research reply without the ACK is `uncertain`.
+  only by the exact line `ACK: <job id>` in a research reply, or, for an edit job (told through `run --note`),
+  by the coordinator's checkpoint for that run once it holds a plan. A research reply without the ACK is
+  `uncertain`. `accept ID` lets the follow-ups of a failed or uncertain worker run, told how it ended.
+- `adopt ID`: a failed or uncertain edit job takes over its own run after the user finished it with
+  `crosstalk resume`, verified like any edit job; nothing is started or rerun.
+- `tick --dry-run` never changes the queue state.
 - No recursion: refuses inside a worker or a coordinated run; the worker env marks both.
 - `drain` runs ready jobs one after another, so a finished job starts the next one at once. It ends in a
   named state: `empty`, `waiting` (a direct worker still runs), `blocked`,
@@ -124,7 +128,8 @@ NOTE_MAX = 200                          # characters of a saved note shown in an
 RUN_GOAL = re.compile(r'(unfinished coordinated run \([^:()]*): .*?(\); finish it with `crosstalk resume` first)', re.S)
 # Edit-job notes whose tail can quote an agent, a step title or coordinator output. Alerts keep only the head.
 QUOTING_NOTE = re.compile(r'(paused, needs you|paused for capacity|coordinator started no run|'
-                          r'write steps without a passing independent check): ')
+                          r'write steps without a passing independent check|'
+                          r'write steps passed another check, or did not record which): ')
 UNSAFE_RUN = 'checkpoint is not safe to resume unattended'
 
 
@@ -204,8 +209,10 @@ class Queue:
         write_private(self.path, json.dumps(data, indent=2) + '\n')
 
     @contextlib.contextmanager
-    def lock(self):
-        private_dir(self.dir)
+    def lock(self, dry=False):
+        """`dry`: for `tick --dry-run`, the folder is used as it is (no mkdir or chmod)."""
+        if not dry:
+            private_dir(self.dir)
         fd = os.open(str(self.dir / 'queue.lock'), os.O_RDWR | os.O_CREAT, 0o600)
         try:
             try:
@@ -363,6 +370,24 @@ def direct_deps(job, data):
     return [d for d in data['jobs'] if d['id'] in job.get('deps', []) and job_type(d) == 'direct']
 
 
+def dep_met(dep):
+    """A dependency is met when it is `done`, or when it is a direct worker that failed or is uncertain and
+    whose outcome the user accepted explicitly (`accept ID`)."""
+    return bool(dep) and (dep['status'] == 'done' or (job_type(dep) == 'direct' and bool(dep.get('accepted_at'))
+                                                       and dep['status'] in ('failed', 'uncertain')))
+
+
+def handoff_text(d):
+    """How a follow-up is told about a direct worker it takes over from. The result is the worker's own claim."""
+    if d['status'] == 'done':
+        said = 'ended and reported DONE. That is its own claim, not a verified fact'
+    else:
+        word = re.search(r'reported (BLOCKED|FAILED)', str(d.get('note') or ''))
+        said = (f'ended and reported {word.group(1)}' if word else 'ended without a confirmed result') + \
+            '. The user inspected it and accepted that outcome; its changes may be partial or missing'
+    return f'Handoff: direct worker {d["id"]} {said}. Its goal was: {d["goal"]}\n'
+
+
 def route(data, jid, snap, now, min_left):
     """Where each job that depends on `jid` goes now: one line each, naming the agent or the action needed.
     Claude is the only agent the queue can start."""
@@ -372,8 +397,11 @@ def route(data, jid, snap, now, min_left):
         if jid not in j.get('deps', []) or j['status'] != 'pending':
             continue
         why = why_not.get(j['id'])
+        folder = Path(j['cwd'])
         if not j.get('ready'):
             why = f'not approved; `ready {j["id"]}` to allow it'
+        elif j['id'] in ready and (not folder.is_absolute() or not folder.is_dir()):
+            why = 'its folder is missing'
         elif j['id'] in ready:
             if job_type(j) == 'edit':
                 why = preflight_edit(j, now, data)[1]
@@ -437,16 +465,19 @@ def outcome(data, job, snap, now, min_left, with_note=True):
         text += f', {alert_note(job)}'
     if kind == 'edit':
         return (f'{text}. Inspect the project and `crosstalk status` first. If you finish it with `crosstalk '
-                f'resume`, `pause {jid}` instead of requeuing: `requeue {jid}` starts a new run and can repeat '
-                'completed edits')
+                f'resume` (add `--answer "..."` when it asked a question), `adopt {jid}` to verify that run and '
+                f'release its follow-ups, or `pause {jid}` instead of requeuing: `requeue {jid}` starts a new run '
+                'and can repeat completed edits')
     if kind != 'direct':
         return f'{text}. Inspect the report, then `requeue {jid}`'
-    text += f'. Inspect its result and the project, then `pause {jid}`'
     held = ', '.join(j['id'] for j in deps if j['status'] == 'pending')
+    if job.get('accepted_at'):
+        return text + ('. You accepted this outcome' + (f'; {held} may run, told how it ended' if held else ''))
     if held:
-        text += (f'. {held} blocked: {jid} {status}, and stays blocked after the pause; add the follow-up again '
-                 f'under a new id without `--dep {jid}`, and pause the old one')
-    return text
+        return (f'{text}. Inspect its result and the project. {held} blocked: {jid} {status}. `accept {jid}` '
+                f'records that you accept this outcome and lets {held} run, told how it ended; `pause {jid}` only '
+                'releases the project')
+    return text + f'. Inspect its result and the project, then `pause {jid}`'
 
 
 def next_step(data, snap, now, min_left):
@@ -457,6 +488,12 @@ def next_step(data, snap, now, min_left):
         state, detail, _at = idle_state(data, blocked, now)
         return None, (f'Queue empty: {detail}' if state == 'empty' else
                       f'No approved job can start: queue {state}; see `status`')
+    cwd = Path(job['cwd'])
+    if not cwd.is_absolute() or not cwd.is_dir():
+        return job['id'], f'Next approved job: {job["id"]} fails: its folder is missing ({cwd})'
+    if job_type(job) == 'edit' and preflight_edit(job, now, data)[0] == 'adopt':
+        return job['id'], (f'Next approved job: {job["id"]} is checked against a run finished outside the queue; '
+                           'nothing is rerun')
     floor = max(min_left, MIN_LEFT) if job_type(job) == 'edit' else min_left
     state, why, _at = quota_state(snap, now, floor)
     return job['id'], f'Next approved job: {job["id"]}' + ('' if state == 'ok' else f', waits: {why}')
@@ -485,6 +522,9 @@ def deliver(q, data, say, snap, now, min_left, tried):
         if sent:
             j['notice'] = 'sent'
             q.save(data)
+        elif j['notice_tries'] >= NOTICE_TRIES:   # the last attempt failed: say so now, not at a later drain
+            j['notice'] = 'undelivered'
+            q.save(data)
 
 
 # ---------- selection ----------
@@ -508,7 +548,7 @@ def candidates(data):
             dep = by_id.get(d)
             if dep is None:
                 why.append(f'{d} missing')
-            elif dep['status'] != 'done':
+            elif not dep_met(dep):
                 why.append(f'{d} {dep["status"]}')
         if why:
             blocked.append((j['id'], ', '.join(why)))
@@ -536,8 +576,7 @@ def acknowledged(job, text):
 
 
 def prompt_for(job, handoff=()):
-    took = ''.join(f'Handoff: direct worker {d["id"]} ended and reported DONE. That is its own claim, not a '
-                   f'verified fact. Its goal was: {d["goal"]}\n' for d in handoff)
+    took = ''.join(handoff_text(d) for d in handoff)
     if took:
         took += (f'If you take over this job, start your final reply with the exact line `{ack_line(job)}` on its '
                  'own line. Without it the handoff does not count. If you cannot, reply `BLOCKED: <reason>`.\n')
@@ -658,19 +697,26 @@ def run_coordinator(argv, cwd, timeout):
     return _run(argv, cwd, timeout, coord_env())
 
 
-def build_coord_argv(job, resume=False):
+def build_coord_argv(job, resume=False, note=None):
+    """`note`: handoff context for a new run (`--note`), kept apart from the goal so the goal stays exact."""
     check = shlex.join(parse_check_argv(job.get('check')))
     if resume:
-        tail = ['resume', '--project', job['cwd'], '--check', check]
+        tail = ['resume', '--project', job['cwd'], '--check', check] + run_identity(job)
     else:
         tail = ['run', job['goal'], '--project', job['cwd'], '--lead', 'claude', '--direct',
-                '--no-parallel', '--no-wake', '--check', check]
+                '--no-parallel', '--no-wake', '--check', check] + (['--note', note] if note else []) + \
+               (['--run-token', job['run_token']] if job.get('run_token') else [])
     argv = [sys.executable, '-c', COORD_CODE] + tail
-    verify_coord_argv(argv, job, resume)
+    verify_coord_argv(argv, job, resume, note)
     return argv
 
 
-def verify_coord_argv(argv, job, resume):
+def run_identity(job):
+    """`--expect-run`: the run a resume must continue, checked by the coordinator under its project lock."""
+    return ['--expect-run', repr(float(job['run_created_at']))] if job.get('run_created_at') else []
+
+
+def verify_coord_argv(argv, job, resume, note=None):
     """Independent check of the argv actually handed to the runner (not of how it was built)."""
     if argv[:3] != [sys.executable, '-c', COORD_CODE]:
         raise Refused('edit job argv must start the coordinated runner')
@@ -699,6 +745,17 @@ def verify_coord_argv(argv, job, resume):
     if not resume:
         if val('--lead') != 'claude' or '--direct' not in opts or '--no-wake' not in opts:
             raise Refused('edit job runs need --lead claude --direct --no-wake')
+    if note and (resume or val('--note') != note):
+        raise Refused('edit job argv note does not match the handoff')
+    if not note and '--note' in opts:
+        raise Refused('edit job argv carries a note the job does not have')
+    check = shlex.join(parse_check_argv(job.get('check')))
+    want = (['resume', '--project', job['cwd'], '--check', check] + run_identity(job) if resume else
+            ['run', job['goal'], '--project', job['cwd'], '--lead', 'claude', '--direct', '--no-parallel',
+             '--no-wake', '--check', check] + (['--note', note] if note else []) +
+            (['--run-token', job['run_token']] if job.get('run_token') else []))
+    if rest != want:                             # whole sequence: no `--flag=value` form can override a checked one
+        raise Refused('edit job argv has arguments the queue did not build')
     return True
 
 
@@ -774,11 +831,21 @@ def preflight_edit(job, now, data=None):
     return 'start', None
 
 
-def classify_edit(job, r, started):
-    """(status, note, extra fields) from the runner result and the checkpoint the coordinator left."""
-    st = orchestrate.load_state(job['cwd'])
-    ours = bool(st and (st.get('created_at') or 0) >= started - 1 and st.get('goal') == job['goal']) or \
-        bool(st and job.get('run_created_at') and st.get('created_at') == job['run_created_at'])
+def classify_edit(job, r, started, st=None, strict=False):
+    """(status, note, extra fields) from the runner result and the checkpoint the coordinator left.
+    `st`: a checkpoint already loaded (and identity-checked) by the caller. `strict`: a run finished outside
+    the queue, where --check may have changed between resumes, so every write step must record that it passed
+    the job's check; `strict` also demands the exact run identity (no timestamp fallback). Every `done` needs
+    each write step to record that it passed exactly the job's check."""
+    st = st if st is not None else orchestrate.load_state(job['cwd'])
+    exact = bool(st and job.get('run_created_at') and st.get('created_at') == job['run_created_at'])
+    if strict and not exact:
+        return 'uncertain', ('the checkpoint is no longer the run this job started; inspect it with `crosstalk '
+                             'status`'), {}
+    if job.get('run_token'):                     # a fresh launch: only the checkpoint carrying its token is its own
+        ours = exact or bool(st and st.get('run_token') == job['run_token'])
+    else:                                        # jobs launched before tokens existed
+        ours = exact or bool(st and (st.get('created_at') or 0) >= started - 1 and st.get('goal') == job['goal'])
     extra = {'run_created_at': st.get('created_at')} if ours else {}
     if r['timeout'] or r['error']:
         return 'uncertain', f'coordinator {r["error"]}; edits may be partial: inspect, then `requeue`', extra
@@ -797,6 +864,11 @@ def classify_edit(job, r, started):
                       if ((s.get('verification') or {}).get('check') or {}).get('status') != 'pass']
         if unverified:
             return 'uncertain', f'write steps without a passing independent check: {unverified[:3]}', extra
+        other = [s.get('title', '?') for s in writes      # --check can change between resumes: each step says
+                 if ((s.get('verification') or {}).get('check') or {}).get('argv') != list(job['check'])]
+        if other:
+                return 'uncertain', (f'write steps passed another check, or did not record which: '
+                                     f'{other[:3]}'), extra
         return 'done', f'{len(writes)} write step(s) passed the independent check', extra
     if st.get('status') == 'paused':
         try:
@@ -839,9 +911,10 @@ def tick(q, snapshot=read_snapshot, runner=run_worker, binary=None, timeout=TIME
          min_left=MIN_LEFT, now=None, dry_run=False, coord_runner=run_coordinator):
     """Run at most one ready job. Returns a result dict; raises Refused on unsafe setup."""
     guard()
-    with q.lock():
+    with q.lock(dry=dry_run):
         data = q.load()
-        res = _tick(q, data, snapshot, runner, binary, timeout, min_left, now, dry_run, coord_runner)
+        res = _tick(DryQueue(q) if dry_run else q, data, snapshot, runner, binary, timeout, min_left, now, dry_run,
+                    coord_runner)
         if not dry_run:
             data = q.load()
             data['last_tick'] = {'at': time.time(), 'ran': res.get('ran'), 'status': res.get('status'),
@@ -850,6 +923,19 @@ def tick(q, snapshot=read_snapshot, runner=run_worker, binary=None, timeout=TIME
                                  'next_eligible': res.get('next_eligible', '')}
             q.save(data)
         return res
+
+
+class DryQueue:
+    """A queue whose saves are dropped: `tick --dry-run` shows what would happen and changes nothing."""
+
+    def __init__(self, q):
+        self._q = q
+
+    def __getattr__(self, name):
+        return getattr(self._q, name)
+
+    def save(self, data):
+        pass
 
 
 def _tick(q, data, snapshot, runner, binary, timeout, min_left, now, dry_run, coord_runner):
@@ -869,6 +955,7 @@ def _tick(q, data, snapshot, runner, binary, timeout, min_left, now, dry_run, co
         cwd = Path(job['cwd'])
         if not cwd.is_absolute() or not cwd.is_dir():
             job.update(status='failed', note=f'cwd not a directory: {cwd}')
+            finished(data, job)
             q.save(data)
             res['failed'].append(job['id'])
             continue
@@ -882,10 +969,14 @@ def _tick(q, data, snapshot, runner, binary, timeout, min_left, now, dry_run, co
                 continue
             if action == 'adopt':                     # finished by someone else's resume: verify, never rerun
                 st_, note, extra = classify_edit(job, {'timeout': False, 'error': None, 'code': 0,
-                                                      'out': '', 'err': ''}, job.get('started_at') or 0)
+                                                      'out': '', 'err': ''}, job.get('started_at') or 0,
+                                                 st=orchestrate.load_state(job['cwd']), strict=True)
                 job.update(status=st_, note=note, **extra)
+                if st_ == 'done' and (job.get('handoff') or {}).get('state') == 'offered' and planned(job):
+                    job['handoff'].update(state='acknowledged', at=time.time())
+                finished(data, job)
                 q.save(data)
-                res.setdefault('adopted', []).append(job['id'])
+                res.setdefault('adopted' if st_ == 'done' else 'not_adopted', []).append(job['id'])
                 continue
         chosen = job
         break
@@ -918,13 +1009,13 @@ def _tick(q, data, snapshot, runner, binary, timeout, min_left, now, dry_run, co
     if job_type(job) == 'edit':
         return _run_edit(q, data, job, action, res, timeout, dry_run, coord_runner)
     binary = binary or claude_bin()
-    if not q.mcp.exists():
-        write_private(q.mcp, '{"mcpServers": {}}\n')
     handoff = direct_deps(job, data)
     argv = build_argv(binary, job, q.mcp, handoff)
     if dry_run:
         res.update(reason='dry run', would_run=job['id'], argv=argv)
         return res
+    if not q.mcp.exists():
+        write_private(q.mcp, '{"mcpServers": {}}\n')
     started = time.time()
     job.update(status='running', started_at=started, attempts=job.get('attempts', 0) + 1)
     offer(job, handoff)
@@ -944,6 +1035,7 @@ def _tick(q, data, snapshot, runner, binary, timeout, min_left, now, dry_run, co
     report = q.reports / f'{job["id"]}-{int(started)}.md'
     write_private(report, render_report(job, r, status, started))
     job.update(status=status, finished_at=time.time(), report=str(report), note=note)
+    finished(data, job)
     q.save(data)
     add_digest(q, data, job, r['out'])
     res.update(ran=job['id'], status=status, report=str(report))
@@ -956,9 +1048,30 @@ def offer(job, handoff):
         job['handoff'] = {'from': [d['id'] for d in handoff], 'to': 'claude', 'state': 'offered', 'at': time.time()}
 
 
+def planned(job):
+    """The coordinator's checkpoint holds a plan: the run took the job, not only saved a start."""
+    st = orchestrate.load_state(job['cwd']) if orchestrate else None
+    return bool(st and st.get('created_at') == job.get('run_created_at') and st.get('steps'))
+
+
 def _run_edit(q, data, job, action, res, timeout, dry_run, coord_runner):
     resume = action == 'resume'
-    argv = build_coord_argv(job, resume=resume)
+    handoff = [] if resume else direct_deps(job, data)
+    note = ''.join(handoff_text(d) for d in handoff).strip() or None
+    limit = getattr(orchestrate, 'NOTE_MAX', 0)
+    if note and len(note) > limit:
+        job.update(status='failed', note=f'handoff note is {len(note)} characters, over the coordinator limit '
+                                         f'of {limit}; add the follow-up again depending on fewer direct workers',
+                   finished_at=time.time())
+        finished(data, job)
+        if not dry_run:
+            q.save(data)
+        res.update(ran=job['id'], status='failed', report='', action=action, note=job['note'])
+        return res
+    if not resume:
+        job['run_token'] = os.urandom(8).hex()   # saved with `running` below, before the launch
+        job.pop('run_created_at', None)
+    argv = build_coord_argv(job, resume=resume, note=note)
     if dry_run:
         res.update(reason='dry run', would_run=job['id'], argv=argv, action=action)
         return res
@@ -966,16 +1079,18 @@ def _run_edit(q, data, job, action, res, timeout, dry_run, coord_runner):
     job.update(status='running', started_at=started if not resume else job.get('started_at', started),
                attempts=job.get('attempts', 0) + 1, not_before=None)
     if not resume:
-        offer(job, direct_deps(job, data))
+        offer(job, handoff)
     q.save(data)                                # committed before launch: no replay after a crash
-    verify_coord_argv(argv, job, resume)        # last check of the exact argv about to run
+    verify_coord_argv(argv, job, resume, note)  # last check of the exact argv about to run
     r = coord_runner(argv, q.dir, timeout)      # cwd: the private dir; the project comes from --project
-    status, note, extra = classify_edit(job, r, started if not resume else (job.get('started_at') or started))
-    if job.get('handoff') and extra.get('run_created_at'):      # the coordinator's checkpoint is the evidence
-        job['handoff'].update(state='acknowledged', at=time.time())
+    status, note, extra = classify_edit(job, r, started if not resume else (job.get('started_at') or started),
+                                        strict=resume)      # a resume continues one known run, nothing else
+    if job.get('handoff') and extra.get('run_created_at') and planned(dict(job, **extra)):
+        job['handoff'].update(state='acknowledged', at=time.time())     # a planned checkpoint is the evidence
     report = q.reports / f'{job["id"]}-{int(started)}.md'
     write_private(report, render_report(job, r, status, started, argv=argv, note=note))
     job.update(status=status, finished_at=time.time(), report=str(report), note=note, **extra)
+    finished(data, job)
     q.save(data)
     add_digest(q, data, job, r['out'])
     res.update(ran=job['id'], status=status, report=str(report), action=action, note=note)
@@ -1038,15 +1153,66 @@ def recover(q, snap, now):
                  note='Read-only quota retry after reset and fresh capacity')
         notes.append(f'{j["id"]} waits for the Claude reset. Retry eligible {hhmm(reset + RETRY_BUFFER)}')
         dirty = True
+    for n in notes:                              # saved with the change it reports, then sent by the drain
+        post(data, n)
     if dirty:
         q.save(data)
     return data, notes
+
+
+def finished(data, job):
+    """Record a job's end for the drain's alert, in the same write as the end itself (the caller saves)."""
+    ev = data.setdefault('events', [])
+    ev[:] = [e for e in ev if e['job'] != job['id']]     # a later end supersedes an earlier one not yet announced
+    ev.append({'job': job['id'], 'status': job['status']})
+    del ev[:-UNSENT_MAX]
+
+
+def post(data, text):
+    """Add an alert to the queue's outbox; the caller saves it together with the change it reports."""
+    box = data.setdefault('outbox', [])
+    box.append({'id': os.urandom(6).hex(), 'text': text, 'tries': 0, 'at': time.time()})
+    del box[:-UNSENT_MAX]
+
+
+def flush(q, data, say, attempted, since=None):
+    """Send outbox alerts. Called with the lock held, so two drains can't send the same one. Each attempt is
+    saved first and each alert is tried once per drain (`attempted` holds ids); after NOTICE_TRIES it moves to
+    `undelivered`, which `status` reports. A crash after sending and before saving can repeat one alert."""
+    if data.get('unsent'):                       # queues saved before the outbox existed
+        for text in data.pop('unsent'):
+            post(data, text)
+        q.save(data)
+    for e in list(data.get('outbox') or []):
+        if e['id'] in attempted:
+            continue
+        attempted.add(e['id'])
+        if e.get('tries', 0) >= NOTICE_TRIES:
+            data['outbox'].remove(e)
+            data['undelivered'] = ((data.get('undelivered') or []) + [e['text']])[-UNSENT_MAX:]
+            q.save(data)
+            continue
+        late = e.get('tries', 0) > 0 or (since is not None and e.get('at', 0) < since)
+        e['tries'] = e.get('tries', 0) + 1
+        q.save(data)
+        text = (f'Delayed alert from {time.strftime("%H:%M", time.localtime(e.get("at") or time.time()))} '
+                f'(it may be out of date; see `status`): ' + e['text']) if late else e['text']
+        if say(text):
+            data['outbox'] = [x for x in data['outbox'] if x['id'] != e['id']]
+            q.save(data)
+        elif e['tries'] >= NOTICE_TRIES:         # the last attempt failed: report it now, not at a later drain
+            data['outbox'] = [x for x in data['outbox'] if x['id'] != e['id']]
+            data['undelivered'] = ((data.get('undelivered') or []) + [e['text']])[-UNSENT_MAX:]
+            q.save(data)
 
 
 def peek(data, now):
     """(first job the next tick could act on or None, blocked), without changing anything."""
     ready, blocked = candidates(data)
     for j in ready:
+        folder = Path(j['cwd'])
+        if not folder.is_absolute() or not folder.is_dir():
+            return j, blocked                    # the tick fails it first, as it does (no preflight needed)
         if job_type(j) == 'edit':
             _action, why = preflight_edit(j, now, data)
             if why:
@@ -1086,7 +1252,7 @@ def idle_state(data, blocked, now):
     while grew:                                  # jobs whose unmet deps all wait are waiting too
         grew = False
         for jid, _why in blocked:
-            unmet = [d for d in by_id[jid].get('deps', []) if by_id.get(d, {}).get('status') != 'done']
+            unmet = [d for d in by_id[jid].get('deps', []) if not dep_met(by_id.get(d))]
             if jid not in held and unmet and all(d in held for d in unmet):
                 held.add(jid)
                 grew = True
@@ -1101,75 +1267,120 @@ def idle_state(data, blocked, now):
         return 'waiting', f'direct worker still running: {watching}', at
     if waits:
         return 'quota', f'{", ".join(sorted(waits))} waiting for capacity until {hhmm(at)}', at
-    off = [j['id'] for j in data['jobs'] if j['status'] == 'pending' and not j.get('ready')]
+    off = [j['id'] for j in data['jobs'] if not j.get('ready') and (
+        j['status'] == 'pending' or (j['status'] == 'paused' and job_type(j) == 'edit'))]
     return 'empty', 'no approved jobs left' + (f'; not approved yet: {", ".join(off)}' if off else ''), None
+
+
+UNSENT_MAX = 50                         # undelivered alerts kept for a later drain (oldest dropped first)
+RECHECK_SPINS = 3                       # times one drain goes on because a job became startable while settling
 
 
 def drain(q, snapshot=read_snapshot, refresh=None, notify=None, min_left=MIN_LEFT, timeout=TIMEOUT,
           max_jobs=DRAIN_MAX, now=None, **tick_kw):
     """Run ready jobs one at a time until none can start. Returns {'state', 'detail', 'ran', 'next_at'}.
-    `refresh()` is called only when a startable job is waiting on stale or unknown usage."""
+    `refresh()` is called only when a startable job is waiting on stale or unknown usage. Another holder of the
+    queue lock makes the drain end `busy`. Every alert is saved in the queue's outbox together with the change it
+    reports, and sent under the lock by a drain that has a `notify` callback (see flush)."""
     guard()
-    say = notify or (lambda _msg: None)
     clock = (lambda: now) if now else time.time
-    ran, tried = [], set()
+    ran, tried, attempted, rejected = [], set(), set(), []
+    began = time.time()
+    env = {'t': clock(), 'snap': None, 'spins': 0}
 
-    def settle(state, detail, at=None):
-        res = {'state': state, 'detail': detail, 'ran': ran, 'next_at': at}
+    def say(msg):
+        """True when the alert went out; a callback error never stops the drain."""
+        try:
+            return notify(msg) is not False
+        except Exception:
+            return False
+
+    def settle(state, detail, at=None, idle=False):
+        """Save and announce the state the drain ends in. `idle`: recomputed under the lock, and None when a
+        job became startable meanwhile (approved or added), so the drain goes on instead of calling it empty."""
+        t, snap = env['t'], env['snap']
         with q.lock():
             data = q.load()
+            if idle:
+                job_, blocked_ = peek(data, t)
+                if job_ is not None and env['spins'] < RECHECK_SPINS:
+                    env['spins'] += 1
+                    return None
+                if job_ is None:
+                    state, detail, at = idle_state(data, blocked_, t)
+                else:                            # still changing after the rechecks: say so, never `empty`
+                    state, detail, at = 'ready', f'{job_["id"]} is next; drain again (it became startable ' \
+                                                 'while the drain was ending)', None
             key = f'{state}: {detail}'
             repeat = (data.get('dispatch') or {}).get('key') == key
             data['dispatch'] = dict(at=time.time(), state=state, detail=detail, next_at=at, key=key)
+            events = data.pop('events', None) or []      # job ends saved with the ends, also by a drain that died
+            if events or not repeat:             # one alert per change, not one per timer firing
+                head = ', '.join(f'{e["job"]} {e["status"]}' for e in events)
+                parts = ([head] if head else []) + [f'Queue {state}: {detail}']
+                by_id = {j['id']: j for j in data['jobs']}
+                for jid in dict.fromkeys(e['job'] for e in events):
+                    j = by_id.get(jid)
+                    if j and j['status'] in ('failed', 'uncertain'):
+                        told = bool(j.get('note')) and j['note'] in detail      # don't print the same note twice
+                        parts.append(f'{jid} {outcome(data, j, snap, t, min_left, with_note=not told)}')
+                nxt, line = next_step(data, snap, t, min_left)
+                if nxt and not detail.startswith((f'{nxt} ', f'{nxt}: ')):
+                    parts.append(line)
+                post(data, alert_text('. '.join(parts), data))      # saved with the state it reports
             q.save(data)
-        if ran or not repeat:                    # one alert per change, not one per timer firing
-            head = ', '.join(f'{jid} {st}' for jid, st in ran)
-            parts = ([head] if head else []) + [f'Queue {state}: {detail}']
-            by_id = {j['id']: j for j in data['jobs']}
-            for jid in dict.fromkeys(jid for jid, _st in ran):
-                j = by_id.get(jid)
-                if j and j['status'] in ('failed', 'uncertain'):
-                    told = bool(j.get('note')) and j['note'] in detail      # don't print the same note twice
-                    parts.append(f'{jid} {outcome(data, j, snap, t, min_left, with_note=not told)}')
-            nxt, line = next_step(data, snap, t, min_left)
-            if nxt and not detail.startswith((f'{nxt} ', f'{nxt}: ')):
-                parts.append(line)
-            say(alert_text('. '.join(parts), data))
-        return res
+            if notify:
+                flush(q, data, say, attempted, began)
+        return {'state': state, 'detail': detail, 'ran': ran, 'next_at': at, 'not_adopted': rejected}
 
-    while True:
-        t = clock()
-        snap = snapshot()
-        try:
+    def needs_claude(job, data, t):
+        """False for what the next tick does without a provider call: fail a job whose folder is missing, or
+        check an edit job's run that was finished outside the queue."""
+        folder = Path(job['cwd'])
+        if not folder.is_absolute() or not folder.is_dir():
+            return False
+        return not (job_type(job) == 'edit' and preflight_edit(job, t, data)[0] == 'adopt')
+
+    def loop():
+        while True:
+            t = env['t'] = clock()
+            snap = env['snap'] = snapshot()
             with q.lock():
-                data, notes = recover(q, snap, t)
-                if notify:                       # without a callback the notice stays saved for one that has it
+                data, _notes = recover(q, snap, t)      # its notes are in the outbox, saved with the change
+                if notify:                       # without a callback alerts stay saved for a drain that has one
                     deliver(q, data, notify, snap, t, min_left, tried)
-        except Refused as e:
-            if 'locked' not in str(e):
-                raise
-            return {'state': 'busy', 'detail': str(e), 'ran': ran, 'next_at': None}
-        for n in notes:
-            say(n)
-        job, blocked = peek(data, t)
-        if job is None:
-            return settle(*idle_state(data, blocked, t))
-        if len(ran) >= max_jobs:
-            return settle('ready', f'{job["id"]} starts at the next drain')
-        floor = max(min_left, MIN_LEFT) if job_type(job) == 'edit' else min_left
-        state, why, at = quota_state(snap, t, floor)
-        if state == 'quota_unknown' and refresh:
-            refresh()
-            snap = snapshot()
-            t = clock()
-            state, why, at = quota_state(snap, t, floor)
-        if state != 'ok':
-            return settle(state, f'{job["id"]} waits: {why}', at)
-        r = tick(q, snapshot=snapshot, timeout=timeout, min_left=min_left, now=now, **tick_kw)
-        if r['ran']:
-            ran.append((r['ran'], r['status']))
-        elif not (r.get('adopted') or r['failed']):
-            return settle('blocked', f'{job["id"]}: {r.get("reason")}', r.get('next_eligible_at'))
+                    flush(q, data, say, attempted, began)
+            job, blocked = peek(data, t)
+            if job is None:
+                res = settle(*idle_state(data, blocked, t), idle=True)
+                if res is not None:
+                    return res
+                continue
+            if len(ran) >= max_jobs:
+                return settle('ready', f'{job["id"]} is next; drain again (job limit reached)')
+            if needs_claude(job, data, t):
+                floor = max(min_left, MIN_LEFT) if job_type(job) == 'edit' else min_left
+                state, why, at = quota_state(snap, t, floor)
+                if state == 'quota_unknown' and refresh:
+                    refresh()
+                    snap = env['snap'] = snapshot()
+                    t = env['t'] = clock()
+                    state, why, at = quota_state(snap, t, floor)
+                if state != 'ok':
+                    return settle(state, f'{job["id"]} waits: {why}', at)
+            r = tick(q, snapshot=snapshot, timeout=timeout, min_left=min_left, now=now, **tick_kw)
+            rejected.extend(r.get('not_adopted', []))
+            if r['ran']:
+                ran.append((r['ran'], r['status']))
+            elif not (r.get('adopted') or r.get('not_adopted') or r['failed']):
+                return settle('blocked', f'{job["id"]}: {r.get("reason")}', r.get('next_eligible_at'))
+
+    try:
+        return loop()
+    except Refused as e:
+        if 'locked' not in str(e):
+            raise
+        return {'state': 'busy', 'detail': str(e), 'ran': ran, 'next_at': None, 'not_adopted': rejected}
 
 
 def render_report(job, r, status, started, argv=None, note=''):
@@ -1231,6 +1442,14 @@ def add_job(q, jid, goal, cwd, deps=(), ready=False, type='research', check=None
         deps = list(dict.fromkeys(deps))
         if jid in deps:
             raise Refused('a job cannot depend on itself')
+        if type == 'edit':
+            workers = [d for d in data['jobs'] if d['id'] in deps and job_type(d) == 'direct']
+            longest = sum(len(handoff_text(dict(w, status='failed', note=''))) for w in workers)
+            limit = getattr(orchestrate, 'NOTE_MAX', 0)
+            if workers and longest > limit:
+                raise Refused(f'the handoff from {", ".join(w["id"] for w in workers)} can reach {longest} '
+                              f'characters, over the coordinator limit of {limit}; depend on fewer direct workers, '
+                              'or add workers with shorter goals')
         job = {'id': jid, 'type': type, 'goal': goal, 'cwd': str(cwd), 'ready': bool(ready),
                'deps': deps, 'status': 'pending', 'added_at': time.time()}
         if type == 'edit':
@@ -1254,10 +1473,62 @@ def set_field(q, jid, **kw):
                 raise Refused(f'{jid} is {j["status"]}; only failed or uncertain jobs can be requeued')
             j.pop('note', None)
             j.pop('run_created_at', None)       # a requeued edit job starts a new run, never adopts the old one
+            j.pop('run_token', None)
             j.pop('not_before', None)
             j.pop('recheck_at', None)
             j.pop('quota_retry', None)
         j.update(kw)
+        q.save(data)
+
+
+def adopt(q, jid):
+    """(status, note). A stopped edit job takes over the run it started, finished outside the queue with
+    `crosstalk resume`: only when the checkpoint is that run (same created_at) and it is done, and only through
+    the same verification as any edit job. Nothing is started, resumed or replayed."""
+    if orchestrate is None:
+        raise Refused('coordinator not importable')
+    with q.lock():
+        data = q.load()
+        j = find(data, jid)
+        if job_type(j) != 'edit':
+            raise Refused(f'{jid} is a {job_type(j)} job; only edit jobs adopt a coordinated run')
+        if j['status'] not in ('failed', 'uncertain'):
+            raise Refused(f'{jid} is {j["status"]}; only a failed or uncertain edit job adopts its run')
+        held = project_lock(j['cwd'])
+        if held:
+            raise Refused(f'{"a coordinated run" if held[0] == "lock" else "an armed wake"} holds this project '
+                          f'(pid {held[1]}); adopt it after that ends')
+        st = orchestrate.load_state(j['cwd'])
+        if st and not j.get('run_created_at') and j.get('run_token') and st.get('run_token') == j['run_token']:
+            j['run_created_at'] = st.get('created_at')   # died before recording its run: its exact token names it
+        if not (st and j.get('run_created_at') and st.get('created_at') == j['run_created_at']):
+            raise Refused(f'the project checkpoint is not the run this job started; nothing adopted. Check '
+                          '`crosstalk status`')
+        if st.get('status') != 'done':
+            raise Refused(f'that run is {st.get("status")!r}, not done; finish it with `crosstalk resume` '
+                          '(add `--answer "..."` when it asked a question) first')
+        status, note, extra = classify_edit(j, {'timeout': False, 'error': None, 'code': 0, 'out': '', 'err': ''},
+                                            j.get('started_at') or 0, st=st, strict=True)
+        now = time.time()
+        j.update(status=status, note=note, adopted_at=now, finished_at=now, **extra)
+        if status == 'done' and (j.get('handoff') or {}).get('state') == 'offered' and st.get('steps'):
+            j['handoff'].update(state='acknowledged', at=now)
+        finished(data, j)                        # replaces its earlier unannounced end
+        q.save(data)
+        return status, note
+
+
+def accept(q, jid):
+    """Record that the user accepts a failed or uncertain direct worker's outcome: its follow-ups may run,
+    told how it ended, and its hold on edits in the project is released. The worker is never started again."""
+    with q.lock():
+        data = q.load()
+        j = find(data, jid)
+        if job_type(j) != 'direct':
+            raise Refused(f'{jid} is a {job_type(j)} job; `accept` is for direct workers')
+        if j['status'] not in ('failed', 'uncertain'):
+            raise Refused(f'{jid} is {j["status"]}; only a failed or uncertain worker needs its outcome accepted')
+        j.update(accepted_at=time.time(), ready=False)
         q.save(data)
 
 
@@ -1280,13 +1551,17 @@ def job_action(job, data, now=None):
             return f'worker running (pid {job["pid"]}); its result goes to {job["result"]}'
         if st == 'done':
             return f'done -> {job["result"]}{told}'
-        return f'{job.get("note")}; inspect {job["result"]} and the project, then `pause {jid}`{told}'
+        if job.get('accepted_at'):
+            return f'{job.get("note")}; outcome accepted, its follow-ups may run{told}'
+        return (f'{job.get("note")}; inspect {job["result"]} and the project, then `accept {jid}` to let its '
+                f'follow-ups run, or `pause {jid}`{told}')
     if st == 'done':
         return 'done' + (f' -> {job["report"]}' if job.get('report') else '')
     if st == 'running':
         return 'running now (or crashed: the next tick marks it uncertain, never replays it)'
     if st in ('failed', 'uncertain'):
-        other = (f'; if you finished its run with `crosstalk resume`, `pause {jid}` instead'
+        other = (f'; if you finish its run with `crosstalk resume` (add `--answer "..."` when it asked a question), '
+                 f'`adopt {jid}` to verify it and release its follow-ups, or `pause {jid}` instead'
                  if job_type(job) == 'edit' else '')
         return f'{job.get("note") or st}; inspect, then `requeue {jid}`{other}'
     if st == 'quota_wait':
@@ -1302,6 +1577,9 @@ def job_action(job, data, now=None):
         if why:
             return f'blocked: {why}'
     if st == 'paused':
+        if job_type(job) == 'edit' and preflight_edit(job, now, data)[0] == 'adopt':
+            return ('its run was finished outside the queue; the next tick checks that run (no Claude call) and '
+                    'reruns nothing')
         return 'eligible to resume its own safe capacity pause at the next tick (quota permitting)'
     return 'eligible at the next tick (quota permitting)'
 
@@ -1327,6 +1605,11 @@ def print_status(q, out=print, now=None):
     d = data.get('dispatch')
     if d:
         out(f'dispatch {hhmm(d["at"])}: {d["state"]}: {d["detail"]}')
+    waiting, lost = data.get('outbox') or [], data.get('undelivered') or []
+    if waiting:
+        out(f'{len(waiting)} alert(s) waiting for a drain with a notify callback')
+    if lost:
+        out(f'{len(lost)} alert(s) could not be delivered; latest: {brief(lost[-1])}')
     return 0
 
 
@@ -1352,6 +1635,10 @@ def main(argv=None):
     a.add_argument('--ready', action='store_true')
     for name in ('ready', 'pause', 'requeue'):
         sub.add_parser(name).add_argument('id')
+    sub.add_parser('adopt', help='a stopped edit job takes over its run after you finished it with `crosstalk '
+                                 'resume`; verified from the checkpoint, never rerun').add_argument('id')
+    sub.add_parser('accept', help='accept a failed or uncertain direct worker\'s outcome, so its follow-ups may run'
+                   ).add_argument('id')
     sub.add_parser('list')
     sub.add_parser('status', help='one actionable line per job, last tick and next eligible time')
     t = sub.add_parser('tick', help='run at most one ready job, then exit')
@@ -1376,6 +1663,13 @@ def main(argv=None):
         elif args.cmd == 'requeue':
             set_field(q, args.id, status='pending')
             print(f'{args.id}: pending')
+        elif args.cmd == 'adopt':
+            status, note = adopt(q, args.id)
+            print(f'{args.id}: {status} ({note})')
+            return 0 if status == 'done' else 1
+        elif args.cmd == 'accept':
+            accept(q, args.id)
+            print(f'{args.id}: outcome accepted; its follow-ups may run')
         elif args.cmd == 'list':
             for j in q.load()['jobs']:
                 deps = f' deps={",".join(j["deps"])}' if j.get('deps') else ''
@@ -1387,18 +1681,26 @@ def main(argv=None):
             r = drain(q, timeout=args.timeout, min_left=args.min_left)
             for jid, st in r['ran']:
                 print(f'ran {jid}: {st}')
+            for jid in r.get('not_adopted', []):
+                print(f'not adopted: {jid} (its run was finished outside the queue but failed verification; see '
+                      '`status`)')
             print(f'{r["state"]}: {r["detail"]}')
-            return 0 if all(st in ('done', 'paused') for _j, st in r['ran']) else 1
+            return 0 if all(st in ('done', 'paused') for _j, st in r['ran']) and not r.get('not_adopted') else 1
         elif args.cmd == 'tick':
             r = tick(q, timeout=args.timeout, min_left=args.min_left, dry_run=args.dry_run)
             for jid in r['recovered']:
-                print(f'uncertain: {jid} (was running; not replayed — `requeue {jid}` after review)')
+                print(f'{"would mark uncertain" if args.dry_run else "uncertain"}: {jid} (was running; not replayed'
+                      f' — `requeue {jid}` after review)')
             for jid in r.get('settled', []):
                 print(f'direct worker ended: {jid} (see `status`)')
             for jid in r.get('failed', []):
-                print(f'failed: {jid} (cwd is not a directory)')
+                print(f'{"would fail" if args.dry_run else "failed"}: {jid} (cwd is not a directory)')
             for jid in r.get('adopted', []):
-                print(f'adopted: {jid} (its run was finished outside the queue; verified from the checkpoint)')
+                print(f'{"would adopt" if args.dry_run else "adopted"}: {jid} (its run was finished outside the '
+                      f'queue; {"passes verification" if args.dry_run else "verified from the checkpoint"})')
+            for jid in r.get('not_adopted', []):
+                print(f'{"would not adopt" if args.dry_run else "not adopted"}: {jid} (its run was finished outside the queue but failed verification; see '
+                      '`status`)')
             for jid, why in r['blocked']:
                 print(f'blocked: {jid} ({why})')
             if r.get('ran'):
@@ -1410,7 +1712,7 @@ def main(argv=None):
             if r.get('next_eligible') or r.get('next_eligible_at'):
                 print('next eligible: ' + (hhmm(r['next_eligible_at']) if r.get('next_eligible_at') else 'unknown')
                       + (f' ({r["next_eligible"]})' if r.get('next_eligible') else ''))
-            return 0 if r.get('status') in (None, 'done', 'paused') else 1
+            return 0 if r.get('status') in (None, 'done', 'paused') and not r.get('not_adopted') else 1
     except Refused as e:
         print(f'BLOCKED: {e}', file=sys.stderr)
         return 2

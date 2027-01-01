@@ -231,9 +231,14 @@ def _queue(data, jobs, now, problems):
         else:
             out.append(_entry(kind, t, now, 'claude', jid, why))      # the queue starts Claude only
 
+    def met(d):
+        """Like the queue's dep_met: done, or a failed or uncertain direct worker whose outcome was accepted."""
+        dep = jobs.get(d) if isinstance(d, str) else None
+        return bool(dep) and (dep.get('status') == 'done' or (
+            dep.get('type') == 'direct' and bool(dep.get('accepted_at')) and dep.get('status') in ('failed', 'uncertain')))
+
     def may_run(j):
-        return j.get('ready') is True and all(
-            isinstance(d, str) and jobs.get(d, {}).get('status') == 'done' for d in j.get('deps', []))
+        return j.get('ready') is True and all(met(d) for d in j.get('deps', []))
 
     for jid, j in jobs.items():
         if not may_run(j):

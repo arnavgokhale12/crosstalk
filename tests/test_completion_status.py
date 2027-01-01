@@ -143,10 +143,10 @@ class UnfinishedWorker(Case):
                 self.ended(result)
                 text = self.about(w)
                 self.assertTrue(text.startswith(f'{w} {status}: {words}'), text)
-                self.assertIn(f'Inspect its result and the project, then `pause {w}`', text)
+                self.assertIn('Inspect its result and the project.', text)
                 self.assertIn(f'{r} blocked: {w} {status}', text)
-                self.assertIn('stays blocked after the pause; add the follow-up again under a new id', text)
-                self.assertIn(f'without `--dep {w}`', text)
+                self.assertIn(f'`accept {w}` records that you accept this outcome and lets {r} run', text)
+                self.assertIn(f'`pause {w}` only releases the project', text)
                 self.assertNotIn('requeue', text)
                 rq.set_field(self.q, w, ready=False)
                 self.drain()
@@ -173,7 +173,8 @@ class OrdinaryJobs(Case):
         self.assertIn('stalled, result not confirmed', text)
         self.assertIn('Inspect the project and `crosstalk status` first', text)
         self.assertIn('`requeue e` starts a new run', text)
-        self.assertIn('If you finish it with `crosstalk resume`, `pause e` instead', text)
+        self.assertIn('If you finish it with `crosstalk resume` (add `--answer "..."` when it asked a question), '
+                      '`adopt e` to verify that run and release its follow-ups, or `pause e` instead', text)
         data = self.q.load()
         self.assertIn('`pause e` instead', rq.job_action(rq.find(data, 'e'), data, t.NOW))
         self.assertEqual(text.count(self.jobs()['e']['note']), 1)
@@ -224,15 +225,24 @@ class OrdinaryJobs(Case):
             self.assertNotIn('stalled', text)
 
     def test_job_approved_meanwhile_is_named(self):
+        """Alerts are sent with the queue lock held (no two drains send one alert), so an approval that arrives
+        while one is sent is refused to its caller, leaves the queue intact, and the next drain runs it."""
         self.free('old')
         self.patch_job('old', status='running')
+        refused = []
 
         def notify(text):
             self.said.append(text)
-            if 'late' not in self.jobs():
+            try:
                 self.free('late')
+            except rq.Refused as e:
+                refused.append(str(e))
         self.drain(notify=notify)
-        self.assertTrue(self.said[-1].endswith('. Next approved job: late'), self.said)
+        self.assertTrue(refused and 'locked' in refused[0], refused)
+        self.assertNotIn('late', self.jobs())
+        self.free('late')
+        r = self.drain()
+        self.assertIn(('late', 'done'), r['ran'])
 
 
 class Safety(Case):

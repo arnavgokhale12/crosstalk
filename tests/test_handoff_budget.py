@@ -68,8 +68,8 @@ class Budget(unittest.TestCase):
 
     def fixed(self, role, st, cur):
         """The same prompt without any variable part, from the old builder."""
-        bare = dict(st, note='', steps=[])
-        return old_prompt(role, bare, dict(cur, deps=[], answer='') if role in STEP_ROLES else None)
+        bare = dict(st, note='', steps=[])      # the newest answer is fixed text too: never trimmed or counted
+        return old_prompt(role, bare, dict(cur, deps=[]) if role in STEP_ROLES else None)
 
     def test_within_budget_equals_the_old_prompt(self):
         multi = 'Reason: low.\nHandoff:  two  spaces\n\n  indented line\n' + 'e' * 3500

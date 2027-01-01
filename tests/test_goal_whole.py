@@ -71,10 +71,52 @@ class RefusedBeforeStart(t.Base):
                        'reviewer': [{'out': 'VERDICT: pass\nNOTES: ok'}]})
         self.assertEqual(self.coord().start('build it', lead='claude', direct=True), 2)
         self.assertEqual(self.coord().resume(answer='use sqlite\nversion 3'), 2)
-        self.assertEqual(o.load_state(self.project)['note'], 'use sqlite\nversion 3')     # kept by the new pause
+        self.assertEqual(o.load_state(self.project)['answers'][0]['answer'], 'use sqlite\nversion 3')  # kept
         prompts = [c['text'] for c in self.calls(role='planner')]
         self.assertNotIn('use sqlite', prompts[0])
-        self.assertIn('User note: use sqlite\nversion 3\n', prompts[1])
+        self.assertIn('use sqlite\nversion 3\n', prompts[1])
+
+    def test_a_second_planner_answer_keeps_the_first_and_both_questions(self):
+        self.scenario({'planner': [{'out': 'BLOCKED: which database?'}, {'out': 'BLOCKED: which version?'},
+                                   {'out': t.PLAN}],
+                       'reviewer': [{'out': 'VERDICT: pass\nNOTES: ok'}]})
+        self.assertEqual(self.coord().start('build it', lead='claude', direct=True), 2)
+        self.assertEqual(self.coord().resume(answer='use sqlite'), 2)
+        self.coord().resume(answer='version 3')
+        prompts = [c['text'] for c in self.calls(role='planner')]
+        for text in ('which database?', 'use sqlite', 'which version?', 'version 3'):
+            self.assertIn(text, prompts[2])
+        self.assertLess(prompts[2].index('use sqlite'), prompts[2].index('version 3'))
+        answers = o.load_state(self.project)['answers']
+        self.assertEqual([a['answer'] for a in answers], ['use sqlite', 'version 3'])
+
+    def test_a_second_step_answer_keeps_the_first(self):
+        steps = [dict(o.new_step(1, 'b', deps=[]), state='blocked', blocked='which table?')]
+        o.save_state(dict(version=2, project=str(Path(self.project).resolve()), goal='g', status='paused', steps=steps,
+                          lead='claude', preferred='claude', direct=True, parallel=False, created_at=1, decisions=[],
+                          blocks={}, transfers=0, running={}, owner=None, pause_reason='q', next='n'))
+        self.coord().take_answer(o.load_state(self.project), 'users')
+        st = o.load_state(self.project)
+        st['steps'][0].update(state='blocked', blocked='which column?')
+        self.coord().take_answer(st, 'email')
+        step = o.load_state(self.project)['steps'][0]
+        text = o.prompt('executor', o.load_state(self.project), step)
+        for part in ('which table?', 'users', 'which column?', 'email'):
+            self.assertIn(part, text)
+
+    def test_planner_pause_names_answer(self):
+        self.scenario({'planner': [{'out': 'BLOCKED: which database?'}]})
+        self.coord().start('build it', lead='claude', direct=True)
+        self.assertIn('crosstalk resume --answer', o.load_state(self.project)['next'])
+
+    def test_run_note_reaches_every_prompt_and_the_goal_is_unchanged(self):
+        self.scenario({'planner': [{'out': t.PLAN}], 'reviewer': [{'out': 'VERDICT: pass\nNOTES: ok'}]})
+        self.coord().start('build it', lead='claude', direct=True, note='Handoff: worker w reported DONE')
+        st = o.load_state(self.project)
+        self.assertEqual((st['goal'], st['note']), ('build it', 'Handoff: worker w reported DONE'))
+        self.assertIn('Handoff: worker w reported DONE', self.calls(role='planner')[0]['text'])
+        with self.assertRaises(o.Refused):
+            self.coordinator().start('g', lead='claude', note='n' * (o.NOTE_MAX + 1))
 
     def test_answer_survives_a_pause_on_an_earlier_interrupted_step(self):
         steps = [dict(o.new_step(1, 'a', deps=[]), state='interrupted'),
