@@ -33,7 +33,7 @@ class ScoutResultsTest(unittest.TestCase):
         self.cache = self.root / "cache" / "crosstalk"
         self.hist = self.cache / scout.HISTORY_FILE
         for target, value in (("crosstalk.scout.shutil.which", "/bin/agy"),
-                              ("crosstalk.scout.subprocess.run", None)):
+                              ("crosstalk.scout.procs.run", None)):
             p = patch(target, return_value=value)
             setattr(self, target.rsplit(".", 1)[1], p.start())
             self.addCleanup(p.stop)

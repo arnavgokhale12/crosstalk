@@ -26,7 +26,7 @@ class ScoutTest(unittest.TestCase):
         self.addCleanup(env.stop)
         for key, result in [("which", "/bin/agy"), ("run", None)]:
             p = patch(
-                "crosstalk.scout." + ("shutil." if key == "which" else "subprocess.") + key,
+                "crosstalk.scout." + ("shutil." if key == "which" else "procs.") + key,
                 return_value=result,
             )
             setattr(self, key, p.start())

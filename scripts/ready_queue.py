@@ -616,10 +616,11 @@ def worker_env():
     return env
 
 
-def stop_group(p, grace=10):
-    """Stop a child and everything in its process group. SIGINT first, so the coordinator can stop the
-    user's check and release its lock; then SIGKILL, so no agent keeps editing after a timeout."""
-    for sig, wait in ((signal.SIGINT, grace), (signal.SIGKILL, 5)):
+def stop_group(p, grace=30):
+    """Stop a child and everything in its process group. SIGTERM first (never ignored by an inherited
+    disposition, unlike SIGINT), so the coordinator can stop the user's check and its agents (each in its
+    own process group) and release its lock; then SIGKILL."""
+    for sig, wait in ((signal.SIGTERM, grace), (signal.SIGKILL, 5)):
         with contextlib.suppress(OSError):
             os.killpg(p.pid, sig)
         with contextlib.suppress(subprocess.TimeoutExpired):

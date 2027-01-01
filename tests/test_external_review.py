@@ -247,5 +247,580 @@ class SecondPass(unittest.TestCase):
         self.assertEqual(seen['env']['XDG_STATE_HOME'], want_xdg)
 
 
+
+def _alive(pid):
+    import os
+    try:
+        os.kill(pid, 0)
+    except ProcessLookupError:
+        return False
+    except PermissionError:
+        return True
+    try:                                  # a zombie awaiting its parent counts as gone
+        import subprocess as sp
+        st = sp.run(['ps', '-o', 'stat=', '-p', str(pid)], capture_output=True, text=True).stdout.strip()
+        return bool(st) and not st.startswith('Z')
+    except OSError:
+        return True
+
+
+GRANDCHILD = ("import os, subprocess, sys, time\n"
+              "p = subprocess.Popen([sys.executable, '-c', 'import time; time.sleep(60)'])\n"
+              "open(sys.argv[1], 'w').write(str(p.pid))\n"
+              "sys.stdout.write('started'); sys.stdout.flush()\n"
+              "time.sleep(float(sys.argv[2]))\n")
+
+
+class ProcessGroups(unittest.TestCase):
+    """P5: an agent call never leaves its process tree running after a timeout, an interrupt or its exit."""
+
+    def setUp(self):
+        import tempfile
+        self.dir = Path(tempfile.mkdtemp())
+        self.addCleanup(shutil.rmtree, self.dir, True)
+
+    def grandchild(self):
+        import time
+        pidf = self.dir / 'pid'
+        for _ in range(100):
+            if pidf.exists() and pidf.read_text():
+                return int(pidf.read_text())
+            time.sleep(0.05)
+        self.fail('grandchild never started')
+
+    def gone(self, pid):
+        import time
+        for _ in range(100):
+            if not _alive(pid):
+                return True
+            time.sleep(0.05)
+        return False
+
+    def test_timeout_kills_the_grandchild(self):
+        import sys
+        from crosstalk import procs
+        with self.assertRaises(subprocess.TimeoutExpired) as e:
+            procs.run([sys.executable, '-c', GRANDCHILD, str(self.dir / 'pid'), '30'], input='x', timeout=1.5)
+        self.assertIn('started', e.exception.stdout)
+        self.assertTrue(self.gone(self.grandchild()))
+        self.assertEqual(procs.live(), 0)
+
+    def test_exit_stops_what_it_left_running(self):
+        import sys
+        from crosstalk import procs
+        r = procs.run([sys.executable, '-c', GRANDCHILD, str(self.dir / 'pid'), '0'], timeout=30)
+        self.assertEqual((r.returncode, r.stdout), (0, 'started'))
+        self.assertTrue(self.gone(self.grandchild()))
+
+    def test_kill_all_stops_a_running_call(self):
+        import sys
+        import threading
+        from crosstalk import procs
+        box = {}
+
+        def call():
+            try:
+                box['r'] = procs.run([sys.executable, '-c', GRANDCHILD, str(self.dir / 'pid'), '30'], timeout=60)
+            except BaseException as e:      # pragma: no cover
+                box['e'] = e
+        t = threading.Thread(target=call)
+        t.start()
+        pid = self.grandchild()
+        self.addCleanup(procs.reset)
+        self.assertEqual(procs.kill_all(), 1)
+        t.join(10)
+        self.assertFalse(t.is_alive())
+        self.assertTrue(self.gone(pid))
+        self.assertLess(box['r'].returncode, 0)             # killed by a signal
+
+    def test_interrupt_in_the_caller_kills_the_group(self):
+        import sys
+        import signal
+        import threading
+        import os
+        from crosstalk import procs
+        old = signal.signal(signal.SIGINT, signal.default_int_handler)   # another test may have replaced it
+        self.addCleanup(signal.signal, signal.SIGINT, old)
+        threading.Timer(1.0, lambda: os.kill(os.getpid(), signal.SIGINT)).start()
+        with self.assertRaises(KeyboardInterrupt):
+            procs.run([sys.executable, '-c', GRANDCHILD, str(self.dir / 'pid'), '30'], timeout=60)
+        self.assertTrue(self.gone(self.grandchild()))
+        self.assertEqual(procs.live(), 0)
+
+    def test_coordinator_interrupt_kills_agents_before_saving(self):
+        from crosstalk import orchestrate as o
+        from unittest import mock
+        order = []
+        c = o.Coordinator.__new__(o.Coordinator)
+        c.out = lambda s: None
+        c.save = lambda st: order.append('save')
+        c.workers = []
+        st = dict(steps=[dict(id=1, state='running', kind='write')], decisions=[], status='running')
+        c.take_answer = lambda st, answer: None
+        with mock.patch.object(o.procs, 'kill_all', lambda: order.append('kill')), \
+                mock.patch.object(o, 'normalize', lambda st: None), \
+                mock.patch.object(o.Coordinator, 'prepare', side_effect=KeyboardInterrupt):
+            rc = c.loop(st, cont=False)
+        self.assertEqual(rc, 130)
+        self.assertEqual(order, ['kill', 'save'])              # agents stopped before the checkpoint says so
+        self.assertEqual(st['steps'][0]['state'], 'interrupted')
+
+
+class OutputDecoding(unittest.TestCase):
+    """P12: a stray byte never crashes a finished call; huge output is bounded; temp files always go."""
+
+    def test_invalid_utf8_is_replaced(self):
+        import sys
+        from crosstalk import procs
+        r = procs.run([sys.executable, '-c', 'import sys; sys.stdout.buffer.write(b"ok \\xff\\xfe end")'],
+                      timeout=30)
+        self.assertEqual(r.stdout, 'ok \ufffd\ufffd end')
+
+    def test_output_is_bounded(self):
+        import sys
+        from crosstalk import procs
+        r = procs.run([sys.executable, '-c', 'import sys; sys.stdout.write("a" * 1000 + "b" * 100000 + "z" * 3000)'],
+                      timeout=30, limit=4000)
+        self.assertTrue(r.stdout.startswith('a' * 1000))
+        self.assertTrue(r.stdout.endswith('z' * 3000))
+        self.assertIn('output cut', r.stdout)
+        self.assertLess(len(r.stdout), 4200)
+
+    def test_codex_outfile_removed_on_any_error(self):
+        import tempfile
+        from crosstalk import orchestrate as o
+        from unittest import mock
+        with tempfile.TemporaryDirectory() as d:
+            rdir, proj = Path(d) / 'run', Path(d) / 'p'
+            rdir.mkdir()
+            proj.mkdir()
+            with mock.patch.object(o.procs, 'run', side_effect=RuntimeError('boom')):
+                with self.assertRaises(RuntimeError):
+                    o.call('codex', '/bin/codex', 'researcher', 'prompt', str(proj), rdir)
+            self.assertEqual(list(rdir.glob('.codex-last.*')), [])
+
+    def test_codex_outfile_with_invalid_utf8(self):
+        import tempfile
+        from crosstalk import orchestrate as o
+        from unittest import mock
+        with tempfile.TemporaryDirectory() as d:
+            rdir, proj = Path(d) / 'run', Path(d) / 'p'
+            rdir.mkdir()
+            proj.mkdir()
+
+            def fake(argv, **kw):
+                Path(argv[argv.index('-o') + 1]).write_bytes(b'final \xff answer')
+                return subprocess.CompletedProcess(argv, 0, '', '')
+            with mock.patch.object(o.procs, 'run', fake):
+                r = o.call('codex', '/bin/codex', 'researcher', 'prompt', str(proj), rdir)
+            self.assertIn('final \ufffd answer', r['out'])
+            self.assertEqual(list(rdir.glob('.codex-last.*')), [])
+
+
+
+class TermSignal(unittest.TestCase):
+    """P5: SIGTERM to `crosstalk run` kills the agent's whole tree and saves the run as interrupted."""
+
+    def test_sigterm_during_an_agent_call(self):
+        import os
+        import signal
+        import sys
+        import tempfile
+        import textwrap
+        import time
+        with tempfile.TemporaryDirectory() as d:
+            d = Path(d)
+            proj, bin_ = d / 'proj', d / 'bin'
+            proj.mkdir()
+            bin_.mkdir()
+            pidf = d / 'grandchild'
+            for name in ('claude', 'codex'):
+                f = bin_ / name
+                f.write_text(textwrap.dedent(f"""\
+                    #!{sys.executable}
+                    import subprocess, sys, time
+                    if '--version' in sys.argv:
+                        print('1.0'); sys.exit(0)
+                    sys.stdin.read()
+                    p = subprocess.Popen([sys.executable, '-c', 'import time; time.sleep(120)'])
+                    open({str(pidf)!r}, 'w').write(str(p.pid))
+                    time.sleep(120)
+                    """))
+                f.chmod(0o755)
+            env = dict(os.environ, PATH=f'{bin_}{os.pathsep}{os.environ["PATH"]}', CROSSTALK_STATE_DIR=str(d / 'st'),
+                       PYTHONPATH=str(SRC.parent), HOME=str(d), XDG_CACHE_HOME=str(d / 'cache'))
+            for k in ('CROSSTALK_RUN_DEPTH', 'READY_QUEUE_WORKER', 'CROSSTALK_CLAUDE_SKIP_PERMISSIONS'):
+                env.pop(k, None)
+            p = subprocess.Popen([sys.executable, '-c', 'import sys; from crosstalk import orchestrate as o; '
+                                  'sys.exit(o.main(sys.argv[1:]))', 'run', 'goal', '--project', str(proj),
+                                  '--lead', 'claude', '--direct', '--no-wake'],
+                                 env=env, cwd=str(d), stdout=subprocess.PIPE, stderr=subprocess.STDOUT, text=True)
+            for _ in range(300):
+                if pidf.exists() and pidf.read_text() or p.poll() is not None:
+                    break
+                time.sleep(0.05)
+            if p.poll() is not None:
+                self.skipTest('coordinator did not reach an agent call here: ' + p.stdout.read()[-400:])
+            gc = int(pidf.read_text())
+            p.send_signal(signal.SIGTERM)
+            out, _ = p.communicate(timeout=30)
+            self.assertEqual(p.returncode, 130, out)
+            for _ in range(100):
+                if not _alive(gc):
+                    break
+                time.sleep(0.05)
+            self.assertFalse(_alive(gc), 'the agent\'s child outlived the run')
+            from crosstalk import orchestrate as o
+            from unittest import mock
+            with mock.patch.dict(os.environ, CROSSTALK_STATE_DIR=str(d / 'st')):
+                st = o.load_state(proj)
+            self.assertEqual((st['status'], st['pause_reason']), ('paused', 'interrupted by user'))
+
+
+
+class SecondReviewP5(unittest.TestCase):
+    """Codex review of P5/P12: stop flag, every exit path, detached pipes, cut events, UTF-8 boundary."""
+
+    def test_no_start_after_stop(self):
+        import sys
+        from crosstalk import procs
+        self.addCleanup(procs.reset)
+        procs.kill_all()
+        with self.assertRaises(procs.Stopped):
+            procs.run([sys.executable, '-c', 'pass'], timeout=10)
+        procs.reset()
+        self.assertEqual(procs.run([sys.executable, '-c', 'pass'], timeout=10).returncode, 0)
+
+    def test_check_is_refused_after_stop(self):
+        import sys
+        from crosstalk import orchestrate as o, procs
+        self.addCleanup(procs.reset)
+        procs.kill_all()
+        r = o.run_check(dict(argv=[sys.executable, '-c', 'pass'], timeout=10), '.')
+        self.assertEqual((r['status'], r.get('err')), ('error', 'stopped'))
+
+    def test_detached_descendant_holding_the_pipe(self):
+        import sys
+        import time
+        from crosstalk import procs
+        code = ("import subprocess, sys; subprocess.Popen([sys.executable, '-c', 'import time; time.sleep(20)'], "
+                "start_new_session=True); print('reply', flush=True)")
+        t0 = time.monotonic()
+        r = procs.run([sys.executable, '-c', code], timeout=30)
+        self.assertLess(time.monotonic() - t0, 10)
+        self.assertEqual(r.stdout.strip(), 'reply')
+        self.assertTrue(r.output_incomplete)
+        self.assertIn('may be incomplete', r.stderr)
+
+    def test_short_reply_before_exit_is_read(self):
+        import sys
+        from crosstalk import procs
+        r = procs.run([sys.executable, '-c', 'import sys, time; print("hi", flush=True); time.sleep(0.5)'],
+                      timeout=10)
+        self.assertEqual((r.stdout, r.output_incomplete), ('hi\n', False))
+
+    def test_large_stdin(self):
+        import sys
+        from crosstalk import procs
+        data = 'x' * 3_000_000
+        r = procs.run([sys.executable, '-c', 'import sys; print(len(sys.stdin.read()))'], input=data, timeout=60)
+        self.assertEqual(r.stdout.strip(), str(len(data)))
+
+    def test_utf8_across_the_head_boundary(self):
+        from crosstalk import procs
+        b = procs._Bounded(8)                           # head holds 2 bytes
+        b.add('aé'.encode())                           # é's bytes straddle the head/tail split
+        self.assertEqual(b.text(), 'aé')
+
+    def test_cut_codex_events_fail_closed(self):
+        import tempfile
+        from crosstalk import orchestrate as o
+        from unittest import mock
+        with tempfile.TemporaryDirectory() as d:
+            rdir, proj = Path(d) / 'run', Path(d) / 'p'
+            rdir.mkdir()
+            proj.mkdir()
+
+            def fake(argv, **kw):
+                Path(argv[argv.index('-o') + 1]).write_text('looks fine')
+                r = subprocess.CompletedProcess(argv, 0, '{"type":"thread.started","thread_id":"t"}\n', '')
+                r.output_cut, r.output_incomplete = True, False
+                return r
+            with mock.patch.object(o.procs, 'run', fake):
+                r = o.call('codex', '/bin/codex', 'executor', 'p', str(proj), rdir, structured=True)
+        self.assertFalse(r['ok'])
+        self.assertIn('events incomplete', r.get('err', '') + r.get('structured', ''))
+
+    def test_any_loop_failure_stops_agents(self):
+        from crosstalk import orchestrate as o
+        from unittest import mock
+        order = []
+        c = o.Coordinator.__new__(o.Coordinator)
+        c.out = lambda s: None
+        c.save = lambda st: order.append('save')
+        c.workers = []
+        c.take_answer = lambda st, answer: None
+        st = dict(steps=[dict(id=1, state='running', kind='write')], decisions=[], status='running')
+        with mock.patch.object(o.procs, 'kill_all', lambda: order.append('kill')), \
+                mock.patch.object(o, 'normalize', lambda st: None), \
+                mock.patch.object(o.Coordinator, 'prepare', side_effect=OSError('disk full')):
+            with self.assertRaises(OSError):
+                c.loop(st, cont=False)
+        self.assertEqual(order, ['kill'])
+
+    def test_unstarted_worker_does_not_block_the_save(self):
+        import threading
+        from crosstalk import orchestrate as o
+        from unittest import mock
+        c = o.Coordinator.__new__(o.Coordinator)
+        c.workers = [threading.Thread(target=lambda: None)]      # appended, never started
+        with mock.patch.object(o.procs, 'kill_all', lambda: 0):
+            c.stop_all()
+
+    def test_scout_handles_sigterm(self):
+        import inspect
+        from crosstalk import scout
+        self.assertIn('procs.term_as_interrupt()', inspect.getsource(scout._main))
+
+
+
+class ThirdReviewP5(unittest.TestCase):
+    """Codex second review of P5: closed pipes, check leftovers, read errors, signals during start."""
+
+    def test_closed_pipes_still_time_out(self):
+        import sys
+        import time
+        from crosstalk import procs
+        code = "import os, time; os.close(1); os.close(2); time.sleep(30)"
+        t0 = time.monotonic()
+        with self.assertRaises(subprocess.TimeoutExpired):
+            procs.run([sys.executable, '-c', code], timeout=1.5)
+        self.assertLess(time.monotonic() - t0, 10)
+        self.assertEqual(procs.live(), 0)
+
+    def test_background_writer_after_closing_pipes_is_killed(self):
+        import sys
+        import tempfile
+        import time
+        from crosstalk import procs
+        with tempfile.TemporaryDirectory() as d:
+            pidf = Path(d) / 'pid'
+            code = ("import subprocess, sys; p = subprocess.Popen([sys.executable, '-c', 'import time; time.sleep(60)'],"
+                    " stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL); open(%r, 'w').write(str(p.pid))" % str(pidf))
+            procs.run([sys.executable, '-c', code], timeout=30)
+            pid = int(pidf.read_text())
+            for _ in range(100):
+                if not _alive(pid):
+                    break
+                time.sleep(0.05)
+            self.assertFalse(_alive(pid))
+
+    def test_finished_check_leaves_nothing_running(self):
+        import sys
+        import tempfile
+        import time
+        from crosstalk import orchestrate as o
+        with tempfile.TemporaryDirectory() as d:
+            pidf = Path(d) / 'pid'
+            code = ("import subprocess, sys; p = subprocess.Popen([sys.executable, '-c', 'import time; time.sleep(60)'])"
+                    "; open(%r, 'w').write(str(p.pid))" % str(pidf))
+            r = o.run_check(dict(argv=[sys.executable, '-c', code], timeout=30), d)
+            self.assertEqual(r['status'], 'pass')
+            pid = int(pidf.read_text())
+            for _ in range(100):
+                if not _alive(pid):
+                    break
+                time.sleep(0.05)
+            self.assertFalse(_alive(pid))
+
+    def test_read_error_marks_output_incomplete(self):
+        import sys
+        from unittest import mock
+        from crosstalk import procs
+        real = procs.os.read
+        calls = {'n': 0}
+
+        def flaky(fd, n):
+            if n == procs.CHUNK:                       # only the agent's output, not subprocess's own pipe
+                calls['n'] += 1
+                if calls['n'] == 1:
+                    raise OSError(5, 'EIO')
+            return real(fd, n)
+        with mock.patch.object(procs.os, 'read', flaky):
+            r = procs.run([sys.executable, '-c', 'print("x")'], timeout=10)
+        self.assertTrue(r.output_incomplete)
+
+    def test_interrupt_during_start_is_delivered_after_registration(self):
+        import signal
+        import sys
+        from unittest import mock
+        from crosstalk import procs
+        old = signal.signal(signal.SIGINT, signal.default_int_handler)
+        self.addCleanup(signal.signal, signal.SIGINT, old)
+        real = subprocess.Popen
+        seen = {}
+
+        def popen(*a, **kw):
+            p = real(*a, **kw)
+            import os
+            os.kill(os.getpid(), signal.SIGINT)        # lands while the child is being started
+            seen['p'] = p
+            return p
+        with mock.patch.object(procs.subprocess, 'Popen', popen):
+            with self.assertRaises(KeyboardInterrupt):
+                procs.run([sys.executable, '-c', 'import time; time.sleep(30)'], timeout=60)
+        p = seen['p']
+        self.assertIsNotNone(p.poll() if p.poll() is not None else p.wait(timeout=10))
+        self.assertEqual(procs.live(), 0)
+
+
+
+class FourthReviewP5(unittest.TestCase):
+    """Codex third review of P5: stop signal the queue sends, terminal hangup, incomplete plain replies."""
+
+    def partial(self, argv, out, cut=False, incomplete=True):
+        r = subprocess.CompletedProcess(argv, 0, out, '')
+        r.output_cut, r.output_incomplete = cut, incomplete
+        return r
+
+    def test_queue_stops_with_sigterm_first(self):
+        import sys
+        sys.path.insert(0, str(SRC.parents[1] / 'scripts'))
+        import ready_queue as rq
+        import signal
+        from unittest import mock
+        sent = []
+
+        class P:
+            pid = 99999999
+
+            def wait(self, timeout=None):
+                return 0
+        with mock.patch.object(rq.os, 'killpg', lambda pid, sig: sent.append(sig)):
+            rq.stop_group(P(), grace=0)
+        self.assertEqual(sent, [signal.SIGTERM, signal.SIGKILL])
+
+    def test_sighup_takes_the_interrupt_path_unless_ignored(self):
+        import signal
+        from crosstalk import procs
+        old = {s: signal.getsignal(s) for s in (signal.SIGHUP, signal.SIGTERM)}
+        self.addCleanup(lambda: [signal.signal(s, h) for s, h in old.items()])
+        signal.signal(signal.SIGHUP, signal.SIG_DFL)
+        procs.term_as_interrupt()
+        self.assertIs(signal.getsignal(signal.SIGHUP), procs._on_term)
+        signal.signal(signal.SIGHUP, signal.SIG_IGN)          # nohup: respected
+        procs.term_as_interrupt()
+        self.assertEqual(signal.getsignal(signal.SIGHUP), signal.SIG_IGN)
+        with self.assertRaises(KeyboardInterrupt):
+            procs._on_term(signal.SIGHUP, None)
+
+    def test_incomplete_plain_claude_reply_is_not_trusted(self):
+        import tempfile
+        from crosstalk import orchestrate as o
+        from unittest import mock
+        with tempfile.TemporaryDirectory() as d:
+            with mock.patch.object(o.procs, 'run', lambda argv, **kw: self.partial(
+                    argv, 'SUMMARY: done\nVERIFIED: pass - tests ok\n')):
+                r = o.call('claude', '/bin/claude', 'executor', 'p', d, Path(d))
+        self.assertFalse(r['ok'])
+        self.assertIn('reply incomplete', r['err'])
+
+    def test_codex_plain_reply_from_its_file_is_kept(self):
+        import tempfile
+        from crosstalk import orchestrate as o
+        from unittest import mock
+        with tempfile.TemporaryDirectory() as d:
+            def fake(argv, **kw):
+                Path(argv[argv.index('-o') + 1]).write_text('final answer')
+                return self.partial(argv, 'noise')
+            with mock.patch.object(o.procs, 'run', fake):
+                r = o.call('codex', '/bin/codex', 'researcher', 'p', d, Path(d))
+        self.assertTrue(r['ok'], r)
+        self.assertEqual(r['out'], 'final answer')
+
+    def test_cascade_and_scout_refuse_incomplete_replies(self):
+        from crosstalk import cascade, scout
+        from unittest import mock
+        with mock.patch.object(cascade.procs, 'run', lambda argv, **kw: self.partial(argv, 'answer')):
+            with self.assertRaises(RuntimeError):
+                cascade._run_text('claude', '/bin/claude', 'prompt', 30)
+        with mock.patch.object(scout.shutil, 'which', lambda n: '/bin/agy'), \
+                mock.patch.object(scout.procs, 'run', lambda argv, **kw: self.partial(argv, 'answer')):
+            with self.assertRaises(RuntimeError):
+                scout._workspace('task', 30)
+
+
+
+class FifthReviewP5(unittest.TestCase):
+    """Codex fourth review of P5: SIGHUP during start, a second interrupt during shutdown, bare CR."""
+
+    def test_sighup_during_start_is_held(self):
+        import os
+        import signal
+        import sys
+        from unittest import mock
+        from crosstalk import procs
+        old = signal.getsignal(signal.SIGHUP)
+        self.addCleanup(signal.signal, signal.SIGHUP, old)
+        signal.signal(signal.SIGHUP, procs._on_term)
+        real, seen = subprocess.Popen, {}
+
+        def popen(*a, **kw):
+            seen['p'] = p = real(*a, **kw)
+            os.kill(os.getpid(), signal.SIGHUP)
+            return p
+        with mock.patch.object(procs.subprocess, 'Popen', popen):
+            with self.assertRaises(KeyboardInterrupt):
+                procs.run([sys.executable, '-c', 'import time; time.sleep(30)'], timeout=60)
+        self.assertIsNotNone(seen['p'].wait(timeout=10))
+        self.assertEqual(procs.live(), 0)
+
+    def test_second_interrupt_does_not_cut_the_shutdown_short(self):
+        import os
+        import signal
+        from crosstalk import orchestrate as o
+        from unittest import mock
+        old = signal.signal(signal.SIGINT, signal.default_int_handler)
+        self.addCleanup(signal.signal, signal.SIGINT, old)
+        killed = []
+
+        def kill_all():
+            os.kill(os.getpid(), signal.SIGINT)          # a second Ctrl-C while stopping
+            killed.append('all')
+            return 0
+        c = o.Coordinator.__new__(o.Coordinator)
+        c.workers = []
+        with mock.patch.object(o.procs, 'kill_all', kill_all):
+            c.stop_all()                                # no KeyboardInterrupt escapes
+        self.assertEqual(killed, ['all'])
+
+    def test_bare_carriage_return_is_a_line_break(self):
+        import sys
+        from crosstalk import procs
+        r = procs.run([sys.executable, '-c',
+                       'import sys; sys.stdout.write("SUMMARY: done\\rBLOCKED: unsafe\\r\\nVERIFIED: pass\\n")'],
+                      timeout=10)
+        self.assertEqual(r.stdout, 'SUMMARY: done\nBLOCKED: unsafe\nVERIFIED: pass\n')
+
+
+
+class SixthReviewP5(unittest.TestCase):
+    """Codex fifth review of P5: a flood of stderr never discards a complete reply."""
+
+    def test_stderr_flood_keeps_the_reply(self):
+        import sys
+        from crosstalk import procs
+        r = procs.run([sys.executable, '-c', 'import sys; sys.stderr.write("e" * 20000); print("reply")'],
+                      timeout=30, limit=4000)
+        self.assertEqual(r.stdout, 'reply\n')
+        self.assertEqual((r.output_cut, r.stderr_cut, r.output_incomplete), (False, True, False))
+
+    def test_stdout_flood_is_still_flagged(self):
+        import sys
+        from crosstalk import procs
+        r = procs.run([sys.executable, '-c', 'print("o" * 20000)'], timeout=30, limit=4000)
+        self.assertTrue(r.output_cut)
+
+
 if __name__ == '__main__':
     unittest.main()

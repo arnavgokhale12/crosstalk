@@ -53,7 +53,7 @@ import time
 from datetime import datetime, timedelta
 from pathlib import Path
 
-from . import usage
+from . import procs, usage
 from .safetext import strip_controls
 
 try:
@@ -329,8 +329,10 @@ def run_check(chk, project, on_start=None):
     t0 = time.time()
     env = child_env()
     try:
-        p = subprocess.Popen(chk['argv'], cwd=str(project), stdin=subprocess.DEVNULL, stdout=subprocess.DEVNULL,
-                             stderr=subprocess.DEVNULL, env=env, shell=False, start_new_session=True)
+        p = procs.spawn(chk['argv'], cwd=str(project), stdin=subprocess.DEVNULL, stdout=subprocess.DEVNULL,
+                        stderr=subprocess.DEVNULL, env=env, shell=False)   # registered: a stop kills it too
+    except procs.Stopped:
+        return dict(status='error', exit=None, secs=0.0, err='stopped')
     except FileNotFoundError:
         return dict(status='missing', exit=None, secs=0.0)
     except OSError as e:
@@ -338,11 +340,18 @@ def run_check(chk, project, on_start=None):
     if on_start:
         on_start(p)
     try:
-        code = p.wait(timeout=chk['timeout'])
-    except subprocess.TimeoutExpired:
-        kill_group(p)
-        return dict(status='timeout', exit=None, secs=round(time.time() - t0, 1))
-    return dict(status='pass' if code == 0 else 'fail', exit=code, secs=round(time.time() - t0, 1))
+        try:
+            code = p.wait(timeout=chk['timeout'])
+        except subprocess.TimeoutExpired:
+            kill_group(p)
+            return dict(status='timeout', exit=None, secs=round(time.time() - t0, 1))
+        except BaseException:
+            kill_group(p)
+            raise
+        return dict(status='pass' if code == 0 else 'fail', exit=code, secs=round(time.time() - t0, 1))
+    finally:
+        kill_group(p)                     # a check that exited can still have left a writer in its group
+        procs.release(p)
 
 
 def verification_text(v):
@@ -1084,30 +1093,34 @@ def call(agent, path, role, text, project, rdir, timeout=None, structured=False,
     if agent == 'codex':
         fd, outfile = tempfile.mkstemp(prefix='.codex-last.', suffix='.txt', dir=str(rdir))
         os.close(fd)
-    env = child_env()
-    argv = build_argv(agent, path, role, project, outfile, structured,
-                      skip_permissions=skip_permissions and agent == 'claude' and role == 'executor')
     try:
-        p = subprocess.run(argv, input=text, capture_output=True, text=True, cwd=str(project),
-                           env=env, timeout=TIMEOUT if timeout is None else timeout)
-        code, out, err, timeout = p.returncode, p.stdout, p.stderr, False
-    except subprocess.TimeoutExpired as e:
-        code, out, err, timeout = -1, e.stdout or '', e.stderr or '', True
-        out = out.decode(errors='replace') if isinstance(out, bytes) else out
-        err = err.decode(errors='replace') if isinstance(err, bytes) else err
-    except OSError as e:
-        code, out, err, timeout = -1, '', str(e), False
-    raw, last = out, ''
-    if outfile:
-        try:
-            last = Path(outfile).read_text()
-            out = last if last.strip() else out
-        except OSError:
-            pass
-        try:
-            os.unlink(outfile)
-        except OSError:
-            pass
+        env = child_env()
+        argv = build_argv(agent, path, role, project, outfile, structured,
+                          skip_permissions=skip_permissions and agent == 'claude' and role == 'executor')
+        try:                               # its own process group: a timeout or Ctrl-C stops all of it
+            p = procs.run(argv, input=text, cwd=str(project), env=env,
+                          timeout=TIMEOUT if timeout is None else timeout)
+            code, out, err, timeout = p.returncode, p.stdout, p.stderr, False
+            partial = getattr(p, 'output_cut', False) or getattr(p, 'output_incomplete', False)
+        except subprocess.TimeoutExpired as e:
+            code, out, err, timeout, partial = -1, e.stdout or '', e.stderr or '', True, True
+            out = out.decode(errors='replace') if isinstance(out, bytes) else out
+            err = err.decode(errors='replace') if isinstance(err, bytes) else err
+        except (OSError, procs.Stopped) as e:
+            code, out, err, timeout, partial = -1, '', str(e), False, False
+        raw, last = out, ''
+        if outfile:
+            try:
+                last = Path(outfile).read_text(encoding='utf-8', errors='replace')
+                out = last if last.strip() else out
+            except OSError:
+                pass
+    finally:
+        if outfile:
+            try:
+                os.unlink(outfile)
+            except OSError:
+                pass
     sid, problem, failed = None, '', False
     if structured and agent == 'codex':
         sid, errs, problem, turn_failed = parse_codex_events(raw)
@@ -1118,6 +1131,9 @@ def call(agent, path, role, text, project, rdir, timeout=None, structured=False,
             failed = True
             if not errs:
                 err = '\n'.join(x for x in (err, 'codex reported turn.failed') if x)
+        elif partial:                          # events were cut or not all read: a turn.failed may be missing
+            failed = True
+            err = '\n'.join(x for x in (err, 'codex events incomplete (output cut or left open); not trusted') if x)
     elif structured and agent == 'claude':
         reply, sid, is_error, problem = parse_claude_json(raw)
         if reply is None:                      # fail safe: no trusted reply (a plain-text limit notice still counts)
@@ -1131,6 +1147,9 @@ def call(agent, path, role, text, project, rdir, timeout=None, structured=False,
             if is_error:
                 failed = True
                 err = '\n'.join(x for x in (err, reply) if x)
+    if partial and not timeout and not failed and not (agent == 'codex' and last.strip()):
+        failed = True                          # the reply came from output that was cut or not all read
+        err = '\n'.join(x for x in (err, 'reply incomplete (output cut or left open); not trusted') if x)
     limit = '' if timeout else provider_limit(code, out, err)
     return dict(ok=code == 0 and bool(out.strip()) and not limit and not failed, code=code, out=out,
                 err=clip(err, 300), quota=bool(limit), limit=limit, timeout=timeout, failed=failed,
@@ -1763,7 +1782,22 @@ class Coordinator:
     # to a queue. At most one call per agent, at most one writing step at a time; with
     # parallel off (or --direct) at most one call overall.
 
+    def stop_all(self):
+        """Kill the user's check and every agent group, refuse new starts, and wait (bounded) for workers.
+        A second interrupt meanwhile is absorbed: it can never cut this short."""
+        with procs.shielded():
+            p = getattr(self, 'check_proc', None)
+            if p is not None and p.poll() is None:
+                kill_group(p)             # never leave the user's check running unattended
+            procs.kill_all()              # nor any agent: no writer outlives the run that says it stopped
+            for t in list(getattr(self, 'workers', [])):
+                try:
+                    t.join(procs.JOIN_SECS)    # bounded: their results are discarded
+                except RuntimeError:      # never started
+                    pass
+
     def loop(self, st, cont, answer=None):
+        procs.reset()                     # a new run in this process may start agents again
         self.inflight, self.results, self.halt = {}, queue.Queue(), None
         self.max_inflight = len(AGENTS) if st.get('parallel') and not st.get('direct') else 1
         self.take_answer(st, answer)     # before planning or any pause, so it is never lost
@@ -1794,9 +1828,7 @@ class Coordinator:
             self.out(f'checkpoint saved. Next: {st["next"]}. Continue with `crosstalk resume`.')
             return 2
         except KeyboardInterrupt:
-            p = getattr(self, 'check_proc', None)
-            if p is not None and p.poll() is None:
-                kill_group(p)             # never leave the user's check running unattended
+            self.stop_all()               # before the checkpoint says stopped and the lock is released
             for s in st['steps']:
                 if s['state'] == 'running':
                     s['state'] = 'interrupted' if s['kind'] == 'write' else 'pending'
@@ -1809,6 +1841,9 @@ class Coordinator:
             self.save(st)
             self.out('interrupted; checkpoint saved')
             return 130
+        except BaseException:
+            self.stop_all()               # any other failure: no agent keeps writing after the lock is released
+            raise
 
     def take_answer(self, st, answer):
         """Save `--answer` on every blocked step, or for every prompt when none is blocked. Answers are kept in
@@ -2034,7 +2069,12 @@ class Coordinator:
             except BaseException as e:      # never lose a result: the coordinator waits for it
                 r = dict(ok=False, code=-1, out='', err=clip(str(e), 300), quota=False, timeout=False)
             self.results.put((job, r))
-        threading.Thread(target=work, daemon=True).start()
+        self.start_worker(work)
+
+    def start_worker(self, work):
+        t = threading.Thread(target=work, daemon=True)
+        self.workers = [w for w in getattr(self, 'workers', []) if w.is_alive()] + [t]
+        t.start()
 
     def launch_check(self, st, s):
         """Run the user's check (never agent text) as the only writer-class job: no write overlaps it."""
@@ -2061,7 +2101,7 @@ class Coordinator:
             except BaseException as e:
                 r = dict(status='error', exit=None, secs=0.0, err=type(e).__name__)
             self.results.put((job, r))
-        threading.Thread(target=work, daemon=True).start()
+        self.start_worker(work)
 
     def complete_write(self, st, s, agent):
         """A verified write: delegated work goes to the lead's review; the lead's own work is done."""
@@ -2338,6 +2378,9 @@ def status(project, out=print, snap_fn=None):
     return 0
 
 
+term_as_interrupt = procs.term_as_interrupt      # SIGTERM takes the Ctrl-C path (see Coordinator.loop)
+
+
 def main(argv):
     ap = argparse.ArgumentParser(prog='crosstalk', description='Opt-in coordination of local Codex and Claude CLIs.')
     sub = ap.add_subparsers(dest='cmd', required=True)
@@ -2388,6 +2431,8 @@ def main(argv):
     for p in (r, s, z):
         p.add_argument('--project', default='.', help='project directory (default: current)')
     a = ap.parse_args(argv)
+    if a.cmd in ('run', 'resume'):
+        term_as_interrupt()
     try:
         if a.cmd == 'status':
             return status(a.project)

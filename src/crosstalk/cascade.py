@@ -7,7 +7,7 @@ import tempfile
 import time
 from pathlib import Path
 
-from . import orchestrate as coord, scout, usage
+from . import orchestrate as coord, procs, scout, usage
 
 
 def _run_text(agent, path, prompt, timeout):
@@ -15,10 +15,12 @@ def _run_text(agent, path, prompt, timeout):
         argv = coord.build_argv(agent, str(Path(path).absolute()), 'researcher', folder)
         if agent == 'codex':
             argv.insert(2, '--skip-git-repo-check')
-        proc = subprocess.run(argv, input=prompt, text=True, capture_output=True, timeout=timeout,
-                              cwd=folder, env=dict(os.environ, **{coord.DEPTH_ENV: '1'}))
+        proc = procs.run(argv, input=prompt, timeout=timeout, cwd=folder,
+                         env=dict(os.environ, **{coord.DEPTH_ENV: '1'}))
     if proc.returncode and coord.provider_limit(proc.returncode, proc.stdout, proc.stderr):
         return None
+    if getattr(proc, 'output_cut', False) or getattr(proc, 'output_incomplete', False):
+        raise RuntimeError(f'{agent} reply incomplete (output cut or left open); not trusted')
     if proc.returncode or not proc.stdout.strip():
         raise RuntimeError(f'{agent} failed or returned no text')
     return ''.join(c for c in proc.stdout.strip() if c.isprintable() or c in ('\n', '\t'))

@@ -44,7 +44,7 @@ class NoAgy(unittest.TestCase):
 
     def setUp(self):
         for target in ('crosstalk.agy_usage.subprocess.run', 'crosstalk.agy_usage.shutil.which',
-                       'crosstalk.scout.subprocess.run'):
+                       'crosstalk.scout.procs.run'):
             p = mock.patch(target, side_effect=no_agy)
             p.start()
             self.addCleanup(p.stop)

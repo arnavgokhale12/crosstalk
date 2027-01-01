@@ -4,7 +4,7 @@ import argparse, json, math, os, re, shutil, stat, subprocess, sys, tempfile, ti
 from datetime import datetime, timezone
 from pathlib import Path
 
-from . import usage
+from . import procs, usage
 
 MAX_BYTES = 32 * 1024
 HISTORY_FILE = "scout-history.json"
@@ -334,16 +334,12 @@ def _run_agy(prompt, timeout):
         raise RuntimeError("agy not found on PATH")
     payload = json.dumps({"event": "user", "message": {"content": prompt}}) + chr(10)
     with tempfile.TemporaryDirectory(prefix="crosstalk-scout-") as tmp:
-        res = subprocess.run(
-            _agy_cmd(str(Path(agy).absolute()), timeout),
-            input=payload,
-            cwd=tmp,
-            capture_output=True,
-            text=True,
-            timeout=timeout + 5,
-        )
+        res = procs.run(_agy_cmd(str(Path(agy).absolute()), timeout), input=payload, cwd=tmp,
+                        timeout=timeout + 5)   # own process group: a timeout stops all of it
     if res.returncode:
         raise RuntimeError(f"agy exited {res.returncode}")
+    if getattr(res, "output_cut", False) or getattr(res, "output_incomplete", False):
+        raise RuntimeError("Antigravity output incomplete (cut or left open); not trusted")
     events = [json.loads(line) for line in res.stdout.splitlines() if line.strip()]
     if not events or any(not isinstance(e, dict) for e in events):
         raise RuntimeError("invalid Antigravity stream")
@@ -368,10 +364,11 @@ def _workspace(task, timeout):
     agy = shutil.which("agy")
     if not agy:
         raise RuntimeError("agy not found on PATH")
-    proc = subprocess.run(_workspace_cmd(agy, timeout) + [task], text=True,
-                          capture_output=True, timeout=timeout + 10)
+    proc = procs.run(_workspace_cmd(agy, timeout) + [task], timeout=timeout + 10)
     if proc.returncode or not proc.stdout.strip():
         raise RuntimeError("Antigravity workspace job failed")
+    if getattr(proc, "output_cut", False) or getattr(proc, "output_incomplete", False):
+        raise RuntimeError("Antigravity workspace output incomplete (cut or left open); not trusted")
     return _ANSI.sub("", proc.stdout).strip()
 
 
@@ -386,6 +383,7 @@ def _claim(path, started, cascade=False):
 
 
 def _main(argv: list[str] | None = None) -> int:
+    procs.term_as_interrupt()   # SIGTERM kills the agent's own process group too (procs.run), not only us
     ap = argparse.ArgumentParser(prog="crosstalk scout")
     ap.add_argument("task", nargs="?")
     ap.add_argument("--file", dest="file_path", metavar="RELATIVE")

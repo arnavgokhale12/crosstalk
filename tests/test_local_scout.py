@@ -69,7 +69,8 @@ class LocalScoutTest(unittest.TestCase):
         for p in (patch.dict(os.environ, {'XDG_CACHE_HOME': str(self.root / 'cache'), 'CROSSTALK_RUN_DEPTH': '',
                                           local.PORT_ENV: str(self.srv.server_port), 'OLLAMA_HOST': '192.0.2.1:80',
                                           'http_proxy': dead, 'HTTP_PROXY': dead, 'ALL_PROXY': dead}),
-                  patch('subprocess.run', side_effect=AssertionError('no process may start')),
+                  patch('subprocess.run', side_effect=AssertionError('no process may start')), \
+                  patch('crosstalk.procs.run', side_effect=AssertionError('no process may start')),
                   patch('subprocess.Popen', side_effect=AssertionError('no process may start'))):
             p.start()
             self.addCleanup(p.stop)

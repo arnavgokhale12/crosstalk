@@ -43,7 +43,8 @@ class AutoBase(unittest.TestCase):
         for p in (patch.dict(os.environ, {'XDG_CACHE_HOME': str(self.root / 'cache'), autolocal.DEPTH_ENV: '',
                                           queue_tests.rq.WORKER_ENV: '',
                                           local.PORT_ENV: str(self.srv.server_port), autolocal.ENV: '1'}),
-                  patch('subprocess.run', side_effect=AssertionError('no process may start')),
+                  patch('subprocess.run', side_effect=AssertionError('no process may start')), \
+                  patch('crosstalk.procs.run', side_effect=AssertionError('no process may start')),
                   patch('subprocess.Popen', side_effect=AssertionError('no process may start'))):
             p.start()
             self.addCleanup(p.stop)
