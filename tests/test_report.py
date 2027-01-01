@@ -349,13 +349,16 @@ class TestReport(Base):
 
     def test_lock_and_archive_metadata(self):
         d = self.write(full_state(self.project))
-        (d / 'lock').write_text(json.dumps({'pid': os.getpid(), 'at': 1}))
+        from crosstalk import locks
+        lock = locks.FileLock(d / 'lock').acquire()
+        self.addCleanup(lock.release)
         (d / 'state.1700000000.json').write_text('{}')
         r = json.loads(self.run_report('--json')[1])
         self.assertEqual(r['lock'], 'held')
         self.assertEqual(r['archived_runs'], 1)
-        (d / 'lock').write_text('garbage')
-        self.assertEqual(json.loads(self.run_report('--json')[1])['lock'], 'unknown')
+        lock.release()
+        (d / 'lock').write_text('garbage')                      # content never decides: the kernel lock does
+        self.assertEqual(json.loads(self.run_report('--json')[1])['lock'], 'none')
 
     def test_cli_routes_report(self):
         self.write(full_state(self.project))

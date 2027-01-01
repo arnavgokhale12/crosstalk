@@ -488,13 +488,21 @@ class TestEditRun(EditBase):
         self.assertIn('checkpoint changed', dict(r['blocked'])['e'])
 
 
+def hold(test, path):
+    """Hold the kernel lock at `path` for the rest of `test`, as a live run or wake would."""
+    from crosstalk import locks
+    lock = locks.FileLock(path).acquire()
+    test.addCleanup(lock.release)
+    return lock
+
+
 class TestEditScheduling(EditBase):
     def test_locked_project_is_skipped_and_other_project_advances(self):
         self.add_edit('a', cwd=self.work)
         self.add_edit('b', cwd=self.other)
         d = o.run_dir(self.work)
         o._private_dir(d)
-        (d / 'lock').write_text(json.dumps({'pid': os.getpid(), 'at': time.time()}))
+        hold(self, d / 'lock')
         r = self.etick()
         self.assertEqual(r['ran'], 'b')
         self.assertIn('coordinated run holds this project', dict(r['blocked'])['a'])
@@ -504,7 +512,7 @@ class TestEditScheduling(EditBase):
         self.add_edit('a')
         d = o.run_dir(self.work)
         o._private_dir(d)
-        (d / 'wake.lock').write_text(json.dumps({'pid': os.getpid()}))
+        hold(self, d / 'wake.lock')
         r = self.etick()
         self.assertIsNone(r['ran'])
         self.assertIn('armed wake', dict(r['blocked'])['a'])

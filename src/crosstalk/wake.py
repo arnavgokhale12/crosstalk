@@ -39,11 +39,12 @@ import time
 from datetime import datetime, timedelta
 from pathlib import Path
 
-from . import usage
+from . import locks, usage
 
 AGENTS = ('codex', 'claude')
 WAKE_ENV = 'CROSSTALK_WAKE'           # set inside a wake job: no nested wake
 JOB_ENV = 'CROSSTALK_WAKE_JOB'        # background child finds its job file here (not argv)
+LOCK_FD_ENV = 'CROSSTALK_WAKE_LOCK_FD'  # the inherited wake-lock file descriptor of the background child
 DEPTH_ENV = 'CROSSTALK_RUN_DEPTH'     # set by `crosstalk run` for its agents
 TICK = float(os.environ.get('CROSSTALK_WAKE_TICK', 10))   # seconds between clock checks
 BLOCK_BELOW = usage.PROTECT_LEFT      # % left in a window that counts as "out" until its reset
@@ -149,43 +150,34 @@ def lock_pid(path):
 
 
 class WakeLock:
-    """One wake per project. A lock whose pid is gone is taken over. Can be handed to a child pid."""
+    """One wake per project: a kernel lock (locks.FileLock) that can be handed to the background child,
+    which inherits the open file (pass_fds). A dead holder never blocks; a reused pid never looks alive."""
 
     def __init__(self, path):
-        self.path, self.owned = Path(path), False
+        self.path, self.lock = Path(path), locks.FileLock(path)
+
+    @property
+    def owned(self):
+        return self.lock.owned
+
+    @property
+    def fd(self):
+        return self.lock.fd
 
     def acquire(self):
         private_dir(self.path.parent)
-        for _ in range(2):
-            try:
-                fd = os.open(str(self.path), os.O_CREAT | os.O_EXCL | os.O_WRONLY, 0o600)
-            except FileExistsError:
-                pid = lock_pid(self.path)
-                if pid and alive(pid):
-                    raise Refused(f'a wake is already armed for this project (pid {pid}); '
-                                  'see `crosstalk wake status` or `crosstalk wake cancel`')
-                try:
-                    self.path.unlink()
-                except FileNotFoundError:
-                    pass
-                continue
-            with os.fdopen(fd, 'w') as fh:
-                json.dump({'pid': os.getpid(), 'at': time.time()}, fh)
-            self.owned = True
-            return self
-        raise Refused('could not take the wake lock')
+        try:
+            self.lock.acquire()
+        except locks.Busy as e:
+            raise Refused(f'a wake is already armed for this project (pid {e.pid or "unknown"}); '
+                          'see `crosstalk wake status` or `crosstalk wake cancel`')
+        return self
 
     def handoff(self, pid):
-        write_json(self.path, {'pid': pid, 'at': time.time()})
-        self.owned = False
+        self.lock.handoff(pid)
 
     def release(self):
-        if lock_pid(self.path) == os.getpid():
-            try:
-                self.path.unlink()
-            except FileNotFoundError:
-                pass
-        self.owned = False
+        self.lock.release()
 
     def __enter__(self):
         return self.acquire()
@@ -194,14 +186,13 @@ class WakeLock:
         self.release()
 
 
-def adopt(path, timeout=5.0):
-    """Child side of a handoff: wait until the lock names this pid."""
-    end = time.time() + timeout
-    while time.time() < end:
-        if lock_pid(path) == os.getpid():
-            return
-        time.sleep(0.05)
-    raise Refused('wake lock was not handed to this process')
+def adopt(path, fd=None):
+    """Child side of a handoff: the lock file descriptor it inherited (LOCK_FD_ENV) must hold that lock."""
+    fd = fd if fd is not None else os.environ.get(LOCK_FD_ENV)
+    try:
+        return locks.adopt(path, int(fd))
+    except (TypeError, ValueError, locks.Busy):
+        raise Refused('wake lock was not handed to this process')
 
 
 def guard():
@@ -537,7 +528,8 @@ def arm(project='.', at=None, in_=None, background=False, dry=False, expire_hour
         write_json(p['job'], job)
         if not background:
             return execute_job(project, out=out, clock=clock, snap_fn=snap_fn, **run_kw)
-        pid = (spawn or spawn_child)(project, p)
+        lock.lock.share()                    # from here on this process only closes its copy, never unlocks
+        pid = (spawn or spawn_child)(project, dict(p, lock_fd=lock.fd))   # the child inherits the lock
         lock.handoff(pid)
     finally:
         if lock.owned:
@@ -556,6 +548,9 @@ def arm(project='.', at=None, in_=None, background=False, dry=False, expire_hour
 
 def spawn_child(project, p):
     env = dict(os.environ, **{JOB_ENV: str(p['job']), WAKE_ENV: '1'})
+    fds = (p['lock_fd'],) if p.get('lock_fd') is not None else ()
+    if fds:
+        env[LOCK_FD_ENV] = str(p['lock_fd'])
     env.pop('CROSSTALK_CLAUDE_SKIP_PERMISSIONS', None)    # an opt-in never outlives its invocation
     # The child runs in another folder: hand it the state paths as the parent resolves them (symlinks, `..`).
     if env.get('CROSSTALK_STATE_DIR'):
@@ -568,7 +563,7 @@ def spawn_child(project, p):
     try:
         proc = subprocess.Popen([sys.executable, '-m', 'crosstalk.wake', '--child'], stdin=subprocess.DEVNULL,
                                 stdout=fd, stderr=subprocess.STDOUT, cwd=str(Path(p['job']).parent), env=env,
-                                start_new_session=True, close_fds=True)
+                                start_new_session=True, close_fds=True, pass_fds=fds)
     finally:
         os.close(fd)
     _detached.append(proc)                   # detached on purpose; keep the handle so it is not reaped noisily
@@ -600,7 +595,11 @@ def child_main():
     signal.signal(signal.SIGHUP, signal.SIG_IGN)
     say(f'[{when(time.time())}] wake job {job.get("id")} started (pid {os.getpid()})')
     try:
-        adopt(p['lock'])
+        lock = adopt(p['lock'])
+    except Refused as e:                     # without the lock this process may not touch the job at all
+        say(f'crosstalk wake: {e}')
+        return 1
+    try:
         return execute_job(project)
     except Refused as e:
         j = read_json(p['job']) or job
@@ -609,7 +608,7 @@ def child_main():
         say(f'crosstalk wake: {e}')
         return 1
     finally:
-        WakeLock(p['lock']).release()
+        lock.release()
 
 
 def status(project='.', out=say, clock=time.time):
@@ -619,8 +618,8 @@ def status(project='.', out=say, clock=time.time):
     if not job:
         out(f'no wake job for {project}')
         return 1
-    pid = lock_pid(p['lock'])
-    live = job.get('status') in ACTIVE + ('fired',) and pid and alive(pid)
+    pid = locks.holder(p['lock'])
+    live = job.get('status') in ACTIVE + ('fired',) and pid is not None
     out(f'wake:     {job.get("status")}' + (f' ({job["note"]})' if job.get('note') else ''))
     out(f'target:   {when(job.get("target"))} ({job.get("source")}); expires {when(job.get("expires"))}')
     if job.get('status') in ACTIVE:
@@ -646,8 +645,8 @@ def cancel(project='.', out=say, wait=None):
     if not job or job.get('status') not in ACTIVE:
         out(f'nothing to cancel (status {job and job.get("status")})')
         return 1
-    pid = lock_pid(p['lock'])
-    if not (pid and alive(pid)):
+    pid = locks.holder(p['lock'])
+    if pid is None:                          # nobody holds the wake lock: nothing would read the cancel file
         finish(p, job, 'cancelled', 'cancelled; its process was already gone')
         out('wake cancelled (its process was not running)')
         return 0

@@ -316,7 +316,9 @@ class AdoptStrict(AdoptFinishedOutside):
     def test_live_run_in_the_project_refuses(self):
         self.blocked_then_finished()
         d = o.run_dir(str(self.work))
-        (d / 'lock').write_text(json.dumps({'pid': __import__('os').getpid()}))
+        from crosstalk import locks
+        lock = locks.FileLock(d / 'lock').acquire()
+        self.addCleanup(lock.release)
         with self.assertRaises(rq.Refused) as e:
             rq.adopt(self.q, 'a')
         self.assertIn('holds this project', str(e.exception))

@@ -53,7 +53,7 @@ import time
 from datetime import datetime, timedelta
 from pathlib import Path
 
-from . import procs, usage
+from . import locks, procs, usage
 from .safetext import strip_controls
 
 try:
@@ -432,38 +432,24 @@ def save_state(st):
 
 
 class Lock:
-    """One coordinated run per project. A lock whose pid is gone is taken over."""
+    """One coordinated run per project: a kernel lock (locks.FileLock) on a file that stays on disk, so a
+    crashed run never blocks the project and a reused pid never looks like a holder."""
 
     def __init__(self, project):
         self.path = run_dir(project) / 'lock'
+        self.lock = locks.FileLock(self.path)
 
     def __enter__(self):
         _private_dir(self.path.parent)
-        for _ in range(2):
-            try:
-                fd = os.open(str(self.path), os.O_CREAT | os.O_EXCL | os.O_WRONLY, 0o600)
-            except FileExistsError:
-                try:
-                    pid = int(json.loads(self.path.read_text()).get('pid', 0))
-                except (OSError, ValueError, AttributeError):
-                    pid = 0
-                if pid and _alive(pid):
-                    raise Refused(f'another crosstalk run (pid {pid}) holds this project; wait for it or stop it')
-                try:
-                    self.path.unlink()
-                except FileNotFoundError:
-                    pass
-                continue
-            with os.fdopen(fd, 'w') as fh:
-                json.dump({'pid': os.getpid(), 'at': time.time()}, fh)
-            return self
-        raise Refused('could not take the project lock')
+        try:
+            self.lock.acquire()
+        except locks.Busy as e:
+            raise Refused(f'another crosstalk run (pid {e.pid or "unknown"}) holds this project; wait for it or '
+                          'stop it')
+        return self
 
     def __exit__(self, *exc):
-        try:
-            self.path.unlink()
-        except FileNotFoundError:
-            pass
+        self.lock.release()
 
 
 def _alive(pid):
@@ -1610,8 +1596,8 @@ class Coordinator:
             return False
         p = wk.paths(self.project)
         job = wk.read_json(p['job']) or {}
-        pid = wk.lock_pid(p['lock'])
-        if job.get('status') in wk.ACTIVE and pid and wk.alive(pid):   # one timer per project, never two
+        pid = locks.holder(p['lock'])
+        if job.get('status') in wk.ACTIVE and pid is not None:        # one timer per project, never two
             self.out(f'wake: already armed for this project (pid {pid}); not arming a second timer. It refuses '
                      'at fire time if this checkpoint changed; see `crosstalk wake status`')
             return False

@@ -260,17 +260,12 @@ def blocker_and_next(status, steps, pause_reason):
 
 def lock_state(path):
     """'held' when a live process holds the run lock, 'none' when absent, else unknown. Read-only."""
-    from . import orchestrate
+    from . import locks
     lock = Path(path).parent / 'lock'
     try:
-        if not lock.exists():
-            return 'none'
-        pid = json.loads(lock.read_text()).get('pid')
-        if isinstance(pid, int) and pid > 0:
-            return 'held' if orchestrate._alive(pid) else 'stale'
-    except (OSError, ValueError, AttributeError):
-        pass
-    return UNKNOWN
+        return 'none' if locks.holder(lock) is None else 'held'     # the kernel lock, never a pid guess
+    except OSError:
+        return UNKNOWN
 
 
 def build(st, now=None, archived=None, lock=None):

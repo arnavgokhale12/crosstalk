@@ -15,7 +15,7 @@ from pathlib import Path
 
 ROOT = Path(__file__).resolve().parents[1]
 sys.path.insert(0, str(ROOT / 'src'))
-from crosstalk import cli, wake as w  # noqa: E402
+from crosstalk import cli, locks, wake as w  # noqa: E402
 from crosstalk import orchestrate as o  # noqa: E402
 
 NOW = 1_800_000_000.0
@@ -207,7 +207,7 @@ class Arming(Base):
         self.state()
         self.assertEqual(self.arm(dry=True), 0)
         self.assertFalse(self.P()['job'].exists())
-        self.assertFalse(self.P()['lock'].exists())
+        self.assertIsNone(locks.holder(self.P()['lock']))
         self.assertEqual(self.fired, [])
         self.assertTrue(any('dry run' in s for s in self.out))
         self.assertTrue(any('never --continue-interrupted' in s for s in self.out))
@@ -261,7 +261,7 @@ class Arming(Base):
         d.mkdir(parents=True, exist_ok=True)
         self.P()['lock'].write_text(json.dumps({'pid': 999_999_9}))
         self.assertEqual(self.arm(), 0)
-        self.assertFalse(self.P()['lock'].exists())
+        self.assertIsNone(locks.holder(self.P()['lock']))
 
 
 class Firing(Base):
@@ -279,7 +279,7 @@ class Firing(Base):
         self.assertEqual((j['status'], j['result_code']), ('finished', 0))
         self.assertNotIn('secret goal', self.P()['job'].read_text())
         self.assertEqual(oct(self.P()['job'].stat().st_mode & 0o777), '0o600')
-        self.assertFalse(self.P()['lock'].exists())
+        self.assertIsNone(locks.holder(self.P()['lock']))
         with self.assertRaises(w.Refused):               # fires only once
             w.execute_job(self.project, out=self.out.append, clock=clock, sleep=clock.sleep, fire=self.fire)
         self.assertEqual(len(self.fired), 1)
@@ -443,9 +443,9 @@ class Background(Base):
         self.assertEqual(oct(self.P()['log'].stat().st_mode & 0o777), '0o600')
         self.assertEqual(json.loads(self.P()['state'].read_text())['status'], 'paused')
         end = time.time() + 5
-        while self.P()['lock'].exists() and time.time() < end:
+        while locks.holder(self.P()['lock']) is not None and time.time() < end:
             time.sleep(0.05)
-        self.assertFalse(self.P()['lock'].exists())
+        self.assertIsNone(locks.holder(self.P()['lock']))
 
     def test_background_status_cancel_and_duplicate(self):
         self.assertEqual(w.arm(self.project, in_='1h', background=True, out=self.out.append,

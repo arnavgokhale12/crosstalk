@@ -468,11 +468,19 @@ class Resume(Base):
         self.assertEqual(len(self.calls()), n)
 
 
+def hold(test, path):
+    """Hold the kernel lock at `path` for the rest of `test`, as a live run or wake would."""
+    from crosstalk import locks
+    lock = locks.FileLock(path).acquire()
+    test.addCleanup(lock.release)
+    return lock
+
+
 class LocksAndRecursion(Base):
     def test_live_lock_refuses(self):
         d = o.run_dir(self.project)
         d.mkdir(parents=True)
-        (d / 'lock').write_text(json.dumps({'pid': os.getpid()}))
+        hold(self, d / 'lock')
         with self.assertRaises(o.Refused):
             self.coord().start('goal')
         self.assertEqual(self.calls(), [])
@@ -482,9 +490,10 @@ class LocksAndRecursion(Base):
         d.mkdir(parents=True)
         p = subprocess.Popen([sys.executable, '-c', 'pass'])
         p.wait()
-        (d / 'lock').write_text(json.dumps({'pid': p.pid}))
+        (d / 'lock').write_text(json.dumps({'pid': p.pid}))      # a dead holder's file, lock not held
         self.assertEqual(self.coord().start('goal'), 0)
-        self.assertFalse((d / 'lock').exists())
+        from crosstalk import locks
+        self.assertIsNone(locks.holder(d / 'lock'))              # released (the file stays)
 
     def test_recursion_refused(self):
         os.environ['CROSSTALK_RUN_DEPTH'] = '1'
@@ -791,6 +800,9 @@ class FakeWake:
             j = json.loads(p['job'].read_text())
             j['status'] = 'waiting'
             w.write_json(p['job'], j)
+            if p.get('lock_fd') is not None:     # as the child's inherited copy: the wake lock stays held
+                keep = os.dup(p['lock_fd'])
+                self.t.addCleanup(os.close, keep)
             return os.getpid()
         return w.arm(project, at=at, background=True, out=self.t.lines.append,
                      snap_fn=lambda: self.snap or self.t.snap, spawn=spawn)

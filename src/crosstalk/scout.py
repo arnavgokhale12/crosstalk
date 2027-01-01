@@ -95,9 +95,23 @@ def _read_state(path: Path) -> dict:
         data = _sanitize(json.loads(path.read_text(encoding="utf-8")))
     except (OSError, ValueError):
         return {}
-    if data.get("state") == "running" and not _alive(data.get("pid")):
+    if data.get("state") == "running" and not _ours(data.get("pid"), data.get("started")):
         data["state"], data["finished"] = "failed", _now()
     return data
+
+
+def _ours(pid, started):
+    """The pid is alive and is the process that wrote the record: one that started after the record was
+    written is a reused pid (after a reboot pids restart low), not the scout."""
+    if not _alive(pid):
+        return False
+    from . import locks
+    began = locks.started_at(pid)
+    try:
+        claimed = datetime.strptime(started, "%Y-%m-%dT%H:%M:%SZ").replace(tzinfo=timezone.utc).timestamp()
+    except (TypeError, ValueError):
+        return True
+    return began is None or began <= claimed + 2      # unknown start time: keep the old answer (alive)
 
 
 def status() -> dict:

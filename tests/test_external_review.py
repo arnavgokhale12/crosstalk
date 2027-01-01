@@ -961,5 +961,291 @@ class WakeArmTargetsItsOwnCheckpoint(unittest.TestCase):
             self.assertEqual(len(calls), 1)
 
 
+
+class KernelLocks(unittest.TestCase):
+    """P6: locks the kernel keeps honest (flock on a lock file that stays on disk)."""
+
+    def setUp(self):
+        import tempfile
+        self.dir = Path(tempfile.mkdtemp())
+        self.addCleanup(shutil.rmtree, self.dir, True)
+        self.path = self.dir / 'lock'
+
+    def holder_process(self, extra=''):
+        import sys
+        code = ("import sys, time; sys.path.insert(0, %r); from crosstalk import locks; "
+                "l = locks.FileLock(%r).acquire(); print('held', flush=True); %s time.sleep(60)"
+                % (str(SRC.parent), str(self.path), extra))
+        p = subprocess.Popen([sys.executable, '-c', code], stdout=subprocess.PIPE, text=True)
+        self.addCleanup(lambda: (p.kill(), p.wait()))
+        self.assertEqual(p.stdout.readline().strip(), 'held')
+        return p
+
+    def test_crashed_holder_never_blocks(self):
+        from crosstalk import locks
+        p = self.holder_process()
+        self.assertEqual(locks.holder(self.path), p.pid)
+        with self.assertRaises(locks.Busy) as e:
+            locks.FileLock(self.path).acquire()
+        self.assertEqual(e.exception.pid, p.pid)
+        p.kill()
+        p.wait()                                         # SIGKILL: no cleanup ran, the file still names it
+        self.assertIsNone(locks.holder(self.path))
+        with locks.FileLock(self.path):
+            self.assertEqual(locks.holder(self.path), __import__('os').getpid())
+
+    def test_live_pid_in_the_file_is_not_a_holder(self):
+        import os
+        from crosstalk import locks
+        self.path.write_text(json.dumps({'pid': os.getpid()}))       # e.g. a reused pid after a reboot
+        self.assertIsNone(locks.holder(self.path))
+        locks.FileLock(self.path).acquire().release()
+
+    def test_only_one_of_many_takers_wins(self):
+        import threading
+        from crosstalk import locks
+        won, lost, go = [], [], threading.Event()
+
+        def take():
+            go.wait()
+            try:
+                won.append(locks.FileLock(self.path).acquire())
+            except locks.Busy:
+                lost.append(1)
+        ts = [threading.Thread(target=take) for _ in range(12)]
+        for t in ts:
+            t.start()
+        go.set()
+        for t in ts:
+            t.join(10)
+        self.assertEqual((len(won), len(lost)), (1, 11))
+        won[0].release()
+
+    def test_release_is_only_for_the_owner(self):
+        from crosstalk import locks
+        p = self.holder_process()
+        other = locks.FileLock(self.path)
+        other.release()                                  # never acquired: must not unlock or remove anything
+        self.assertEqual(locks.holder(self.path), p.pid)
+
+    def test_run_lock_survives_a_crash(self):
+        import os
+        import tempfile
+        from unittest import mock
+        from crosstalk import orchestrate as o
+        with tempfile.TemporaryDirectory() as d, mock.patch.dict(os.environ, CROSSTALK_STATE_DIR=d + '/st'):
+            proj = Path(d) / 'p'
+            proj.mkdir()
+            lock = o.Lock(str(proj))
+            self.path = lock.path
+            o._private_dir(self.path.parent)
+            p = self.holder_process()
+            with self.assertRaises(o.Refused) as e:
+                o.Lock(str(proj)).__enter__()
+            self.assertIn(f'pid {p.pid}', str(e.exception))
+            p.kill()
+            p.wait()
+            with o.Lock(str(proj)):
+                pass
+
+    def test_wake_lock_is_handed_to_a_real_child(self):
+        import os
+        import sys
+        from crosstalk import locks, wake
+        lock = wake.WakeLock(self.path).acquire()
+        code = ("import os, sys, time; sys.path.insert(0, %r); from crosstalk import wake; "
+                "l = wake.adopt(%r); print('adopted', flush=True); time.sleep(60)" % (str(SRC.parent), str(self.path)))
+        env = dict(os.environ, **{wake.LOCK_FD_ENV: str(lock.fd)})
+        p = subprocess.Popen([sys.executable, '-c', code], stdout=subprocess.PIPE, text=True, env=env,
+                             pass_fds=(lock.fd,))
+        self.addCleanup(lambda: (p.kill(), p.wait()))
+        lock.handoff(p.pid)                              # the parent's copy is closed, never unlocked
+        self.assertEqual(p.stdout.readline().strip(), 'adopted')
+        self.assertEqual(locks.holder(self.path), p.pid)
+        with self.assertRaises(wake.Refused):
+            wake.WakeLock(self.path).acquire()
+        p.kill()
+        p.wait()
+        self.assertIsNone(locks.holder(self.path))
+
+    def test_child_without_the_lock_refuses(self):
+        import os
+        from crosstalk import wake
+        self.path.write_text('{}')
+        fd = os.open(str(self.dir / 'other'), os.O_CREAT | os.O_RDWR, 0o600)
+        self.addCleanup(os.close, fd)
+        with self.assertRaises(wake.Refused):
+            wake.adopt(self.path, fd)                    # not the lock file
+        with self.assertRaises(wake.Refused):
+            wake.adopt(self.path, None)
+
+
+class ScoutPidReuse(unittest.TestCase):
+    """P6: a scout record whose pid now belongs to a newer process is not 'already running'."""
+
+    def test_reused_pid(self):
+        import os
+        from crosstalk import scout
+        from unittest import mock
+        now = __import__('time').time()
+        with mock.patch('crosstalk.locks.started_at', lambda pid: now):
+            self.assertFalse(scout._ours(os.getpid(), '2020-01-01T00:00:00Z'))
+            self.assertTrue(scout._ours(os.getpid(), '2999-01-01T00:00:00Z'))
+        with mock.patch('crosstalk.locks.started_at', lambda pid: None):
+            self.assertTrue(scout._ours(os.getpid(), '2020-01-01T00:00:00Z'))     # unknown: as before
+        self.assertFalse(scout._ours(999999999, '2999-01-01T00:00:00Z'))
+
+    def test_started_at_reads_this_process(self):
+        import os
+        import time
+        from crosstalk import locks
+        t = locks.started_at(os.getpid())
+        self.assertIsNotNone(t)
+        self.assertLessEqual(t, time.time() + 1)
+        self.assertIsNone(locks.started_at(999999999))
+
+
+
+class KernelLocksReview(unittest.TestCase):
+    """Codex review of P6: older-version holders, an interrupted handoff, a child without the lock."""
+
+    def setUp(self):
+        import tempfile
+        self.dir = Path(tempfile.mkdtemp())
+        self.addCleanup(shutil.rmtree, self.dir, True)
+        self.path = self.dir / 'lock'
+
+    def sleeper(self):
+        import sys
+        p = subprocess.Popen([sys.executable, '-c', 'import time; time.sleep(60)'])
+        self.addCleanup(lambda: (p.kill(), p.wait()))
+        return p
+
+    def test_older_version_holder_is_respected(self):
+        from crosstalk import locks
+        old = self.sleeper()
+        self.path.write_text(json.dumps({'pid': old.pid, 'at': __import__('time').time()}))   # an older crosstalk's way
+        self.assertEqual(locks.holder(self.path), old.pid)
+        with self.assertRaises(locks.Busy) as e:
+            locks.FileLock(self.path).acquire()
+        self.assertEqual(e.exception.pid, old.pid)
+        self.assertEqual(json.loads(self.path.read_text())['pid'], old.pid)   # its file is left as it was
+        old.kill()
+        old.wait()
+        self.assertIsNone(locks.holder(self.path))
+        locks.FileLock(self.path).acquire().release()
+
+    def test_our_own_file_with_a_live_pid_is_not_a_holder(self):
+        import os
+        from crosstalk import locks
+        p = self.sleeper()
+        self.path.write_text(json.dumps({'pid': p.pid, 'at': 1, 'flock': 1}))   # written by this version
+        self.assertIsNone(locks.holder(self.path))
+        with locks.FileLock(self.path):
+            self.assertEqual(locks.holder(self.path), os.getpid())
+
+    def test_interrupted_handoff_never_unlocks_the_child(self):
+        import os
+        import sys
+        from crosstalk import locks, wake
+        lock = wake.WakeLock(self.path).acquire()
+        lock.lock.share()
+        code = ("import sys, time; sys.path.insert(0, %r); from crosstalk import wake; "
+                "l = wake.adopt(%r); print('adopted', flush=True); time.sleep(60)" % (str(SRC.parent), str(self.path)))
+        p = subprocess.Popen([sys.executable, '-c', code], stdout=subprocess.PIPE, text=True,
+                             env=dict(os.environ, **{wake.LOCK_FD_ENV: str(lock.fd)}), pass_fds=(lock.fd,))
+        self.addCleanup(lambda: (p.kill(), p.wait()))
+        self.assertEqual(p.stdout.readline().strip(), 'adopted')
+        lock.release()                               # the arm's `finally` after an interrupt, before handoff
+        self.assertIsNotNone(locks.holder(self.path))
+        with self.assertRaises(wake.Refused):
+            wake.WakeLock(self.path).acquire()
+
+    def test_child_without_the_lock_leaves_the_job_alone(self):
+        import os
+        import tempfile
+        from unittest import mock
+        from crosstalk import wake
+        with tempfile.TemporaryDirectory() as d, mock.patch.dict(os.environ, CROSSTALK_STATE_DIR=d + '/st'):
+            os.environ.pop('CROSSTALK_RUN_DEPTH', None)
+            proj = Path(d) / 'p'
+            proj.mkdir()
+            p = wake.paths(proj)
+            p['dir'].mkdir(parents=True)
+            job = dict(id='j1', project=str(proj.resolve()), status='waiting', pid=1)
+            wake.write_json(p['job'], job)
+            p['cancel'].touch()
+            with mock.patch.dict(os.environ, {wake.JOB_ENV: str(p['job']), wake.LOCK_FD_ENV: '987'}), \
+                    mock.patch.object(wake.signal, 'signal', lambda *a: None):
+                self.assertEqual(wake.child_main(), 1)
+            self.assertEqual(wake.read_json(p['job'])['status'], 'waiting')
+            self.assertTrue(p['cancel'].exists())
+
+
+
+class LegacyLocksReview(unittest.TestCase):
+    """Codex second review of P6: legacy holders mid-write, replaced files, reused legacy pids."""
+
+    def setUp(self):
+        import tempfile
+        self.dir = Path(tempfile.mkdtemp())
+        self.addCleanup(shutil.rmtree, self.dir, True)
+        self.path = self.dir / 'lock'
+
+    def test_empty_file_being_written_by_an_older_version_is_held(self):
+        import os
+        import time
+        from crosstalk import locks
+        self.path.write_text('')                         # created, pid not written yet
+        self.assertEqual(locks.holder(self.path), 0)
+        with self.assertRaises(locks.Busy):
+            locks.FileLock(self.path).acquire()
+        old = time.time() - 60
+        os.utime(self.path, (old, old))                  # left empty long ago: a crash, not a holder
+        self.assertIsNone(locks.holder(self.path))
+        locks.FileLock(self.path).acquire().release()
+
+    def test_released_file_is_never_mistaken_for_a_legacy_holder(self):
+        from crosstalk import locks
+        locks.FileLock(self.path).acquire().release()
+        self.assertTrue(json.loads(self.path.read_text())['flock'])
+        self.assertIsNone(locks.holder(self.path))
+        locks.FileLock(self.path).acquire().release()    # at once, not after LEGACY_WRITE_SECS
+
+    def test_reused_legacy_pid_does_not_block(self):
+        import sys
+        import time
+        from unittest import mock
+        from crosstalk import locks
+        p = subprocess.Popen([sys.executable, '-c', 'import time; time.sleep(60)'])
+        self.addCleanup(lambda: (p.kill(), p.wait()))
+        self.path.write_text(json.dumps({'pid': p.pid, 'at': time.time() - 3600}))   # dead holder, pid reused
+        with mock.patch.object(locks, 'started_at', lambda pid: time.time()):
+            self.assertIsNone(locks.holder(self.path))
+            locks.FileLock(self.path).acquire().release()
+        self.path.write_text(json.dumps({'pid': p.pid, 'at': time.time() + 3600}))   # started before: a holder
+        self.assertEqual(locks.holder(self.path), p.pid)
+
+    def test_file_replaced_during_acquire_is_not_the_one_locked(self):
+        import os
+        from unittest import mock
+        from crosstalk import locks
+        self.path.write_text('{"flock": 1}')
+        real, state = locks.fcntl.flock, {'n': 0}
+
+        def flock(fd, op):
+            r = real(fd, op)
+            if op & locks.fcntl.LOCK_EX and state['n'] == 0:
+                state['n'] = 1
+                self.path.unlink()                       # an older holder removes its file meanwhile
+                self.path.write_text('{"flock": 1}')
+            return r
+        with mock.patch.object(locks.fcntl, 'flock', flock):
+            lock = locks.FileLock(self.path).acquire()
+        self.addCleanup(lock.release)
+        self.assertEqual(os.fstat(lock.fd).st_ino, os.stat(str(self.path)).st_ino)
+        self.assertEqual(locks.holder(self.path), os.getpid())
+
+
 if __name__ == '__main__':
     unittest.main()

@@ -31,6 +31,8 @@ pipx install https://github.com/arnavgokhale12/crosstalk/archive/refs/heads/main
 
 Python 3.9+, no dependencies. macOS and Linux.
 
+Before upgrading, stop any running Crosstalk process: coordinated runs and resumes, background wakes (`crosstalk wake cancel`) and the ready queue. Project locks changed to kernel locks, and an older and a newer version running at the same moment are not supported.
+
 ## Use
 
 ```sh

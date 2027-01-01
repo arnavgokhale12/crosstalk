@@ -769,13 +769,11 @@ def project_lock(cwd):
         d = orchestrate.run_dir(cwd)
     except orchestrate.Refused:
         return None
+    from crosstalk import locks
     for name in ('lock', 'wake.lock'):
-        try:
-            pid = int(json.loads((d / name).read_text()).get('pid', 0))
-        except (OSError, ValueError, AttributeError, TypeError):
-            continue
-        if pid and orchestrate._alive(pid):
-            return (name, pid)
+        pid = locks.holder(d / name)                 # held per the kernel; the pid is for the message
+        if pid is not None:
+            return (name, pid or 'unknown')
     return None
 
 
