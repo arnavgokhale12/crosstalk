@@ -139,9 +139,15 @@ class SkipPermissions(Base):
 
     def test_opt_in_value_is_exact_and_not_nested(self):
         E, D = o.SKIP_PERMISSIONS_ENV, o.DEPTH_ENV
-        self.assertTrue(o.claude_skip_permissions({E: '1'}))
-        for env in ({}, {E: ''}, {E: '0'}, {E: 'true'}, {E: 'yes'}, {E: ' 1'}, {E: '1', D: '1'}):
-            self.assertFalse(o.claude_skip_permissions(env), env)
+        for env in ({}, {E: ''}, {E: '0'}, {E: 'true'}, {E: 'yes'}, {E: ' 1'}, {E: '1'}, {E: '1', D: '1'}):
+            self.assertFalse(o.claude_skip_permissions(env), env)                  # no project: never
+            self.assertFalse(o.claude_skip_permissions(env, project=self.project), env)   # untrusted: never
+        from unittest import mock
+        with mock.patch('crosstalk.permissions.trusted_project', lambda p: True):
+            self.assertTrue(o.claude_skip_permissions({}, project=self.project))
+            self.assertTrue(o.claude_skip_permissions({E: '1'}, project=self.project))
+            for env in ({E: '0'}, {D: '1'}):
+                self.assertFalse(o.claude_skip_permissions(env, project=self.project), env)
 
     def test_build_argv_flags(self):
         a = o.build_argv('claude', 'claude', 'executor', '/p', skip_permissions=True)
@@ -166,8 +172,14 @@ class SkipPermissions(Base):
     def dangerous(self, c):
         return '--dangerously-skip-permissions' in c['argv']
 
+    def trusted(self):
+        from unittest import mock
+        m = mock.patch('crosstalk.permissions.trusted_project', lambda p: True)
+        m.start()
+        self.addCleanup(m.stop)
+
     def test_run_with_opt_in_only_claude_executor(self):
-        os.environ[o.SKIP_PERMISSIONS_ENV] = '1'
+        self.trusted()
         self.assertEqual(self.coord().start('goal'), 0, self.lines)
         ex = self.calls(agent='claude', role='executor')
         self.assertTrue(ex and all(self.dangerous(c) and '--permission-mode' not in c['argv'] for c in ex))
@@ -177,7 +189,7 @@ class SkipPermissions(Base):
                          .replace(o.SKIP_PERMISSIONS_ENV + '=1', ''))
 
     def test_claude_lead_read_and_review_never_skip(self):
-        os.environ[o.SKIP_PERMISSIONS_ENV] = '1'
+        self.trusted()
         import json
         plan = json.dumps({'steps': [{'title': 'Look', 'size': 'small', 'kind': 'read', 'deps': []},
                                      {'title': 'Edit', 'size': 'small', 'deps': [1]}]})

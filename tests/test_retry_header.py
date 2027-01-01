@@ -738,7 +738,7 @@ class Main(unittest.TestCase):
 
 # ---------- browser: GET /retry and the page ----------
 
-PAGE = (Path(web.__file__).parent / 'index.html').read_text()
+PAGE = (Path(web.__file__).parent / 'index.html').read_text() + (Path(__file__).resolve().parents[1] / 'src/crosstalk/app.js').read_text()   # the page and its script
 
 
 class Server(unittest.TestCase):

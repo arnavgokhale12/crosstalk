@@ -9,10 +9,11 @@ Codex:  the newest `token_count` event in ~/.codex/sessions rollouts carries
 Claude: Claude Code does not write its quota to disk, but it hands it to a status line
         command on stdin: rate_limits.five_hour and rate_limits.seven_day,
         each {used_percentage, resets_at}; either may be absent.
-        `python -m crosstalk.usage statusline` saves just those two blocks to a small cache:
+        `python -I -m crosstalk.usage statusline` saves just those two blocks to a small cache:
             $CROSSTALK_CLAUDE_USAGE, else ${XDG_CACHE_HOME:-~/.cache}/crosstalk/claude-usage.json
         Point Claude Code at it in ~/.claude/settings.json:
-            "statusLine": {"type": "command", "command": "<crosstalk python> -m crosstalk.usage statusline"}
+            "statusLine": {"type": "command", "command": "<crosstalk python> -I -m crosstalk.usage statusline"}
+        (-I: never import code from the project folder the hook runs in)
         It also accepts a headless `rate_limit_event` (rateLimitType five_hour / seven_day) piped in.
         A window missing from one payload keeps its last cached value until that value resets.
         Older caches holding only five_hour still load; weekly then shows as unavailable.

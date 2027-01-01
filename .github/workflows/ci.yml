@@ -1,0 +1,27 @@
+name: tests
+
+on:
+  push:
+  pull_request:
+
+permissions:
+  contents: read
+
+jobs:
+  test:
+    strategy:
+      fail-fast: false
+      matrix:
+        os: [ubuntu-latest, macos-latest]
+        python: ["3.9", "3.11", "3.13"]
+    runs-on: ${{ matrix.os }}
+    timeout-minutes: 20
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-python@v5
+        with:
+          python-version: ${{ matrix.python }}
+      - name: Tests
+        run: PYTHONPATH=src python -m unittest discover -s tests
+      - name: Tests as a queue worker inside a coordinated run
+        run: READY_QUEUE_WORKER=1 CROSSTALK_RUN_DEPTH=1 PYTHONPATH=src python -m unittest discover -s tests

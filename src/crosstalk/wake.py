@@ -546,12 +546,18 @@ def arm(project='.', at=None, in_=None, background=False, dry=False, expire_hour
 
 def spawn_child(project, p):
     env = dict(os.environ, **{JOB_ENV: str(p['job']), WAKE_ENV: '1'})
+    env.pop('CROSSTALK_CLAUDE_SKIP_PERMISSIONS', None)    # an opt-in never outlives its invocation
+    # The child runs in another folder: hand it the state paths as the parent resolves them (symlinks, `..`).
+    if env.get('CROSSTALK_STATE_DIR'):
+        env['CROSSTALK_STATE_DIR'] = str(Path(env['CROSSTALK_STATE_DIR']).expanduser().resolve())
+    if env.get('XDG_STATE_HOME'):
+        env['XDG_STATE_HOME'] = str(Path(env['XDG_STATE_HOME']).resolve())
     src = str(Path(__file__).resolve().parents[1])
     env['PYTHONPATH'] = src + (os.pathsep + env['PYTHONPATH'] if env.get('PYTHONPATH') else '')
     fd = os.open(str(p['log']), os.O_WRONLY | os.O_CREAT | os.O_APPEND, 0o600)
     try:
         proc = subprocess.Popen([sys.executable, '-m', 'crosstalk.wake', '--child'], stdin=subprocess.DEVNULL,
-                                stdout=fd, stderr=subprocess.STDOUT, cwd=str(project), env=env,
+                                stdout=fd, stderr=subprocess.STDOUT, cwd=str(Path(p['job']).parent), env=env,
                                 start_new_session=True, close_fds=True)
     finally:
         os.close(fd)

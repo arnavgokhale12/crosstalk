@@ -217,7 +217,7 @@ class Terminal(unittest.TestCase):
 
 class Browser(unittest.TestCase):
     def test_page_defaults_to_compact_and_expands(self):
-        page = (Path(__file__).resolve().parents[1] / 'src/crosstalk/index.html').read_text()
+        page = (Path(__file__).resolve().parents[1] / 'src/crosstalk/index.html').read_text() + (Path(__file__).resolve().parents[1] / 'src/crosstalk/app.js').read_text()   # the page and its script
         self.assertRegex(page, r'id=compact checked')
         self.assertIn('class=orig hidden', page)
         self.assertIn('aria-expanded', page)

@@ -27,7 +27,7 @@ def trusted_project(project):
 
 
 def skip_claude_permissions(project):
-    override = os.environ.get('CROSSTALK_CLAUDE_SKIP_PERMISSIONS')
-    if override is not None:
-        return override == '1'
+    """The trust file enables; the environment can only turn it off (=0), never on."""
+    if os.environ.get('CROSSTALK_CLAUDE_SKIP_PERMISSIONS') == '0':
+        return False
     return trusted_project(project)

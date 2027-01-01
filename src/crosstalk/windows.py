@@ -34,6 +34,8 @@ import time
 from datetime import datetime
 from pathlib import Path
 
+from .safetext import strip_controls
+
 AGENTS = ('codex', 'claude')
 ANCHOR = 'codex'
 NATIVE_5H = {'codex', 'claude'}          # agy reports a weekly bucket only
@@ -184,7 +186,7 @@ def _num(v):
 
 
 def clean(text):
-    t = CTRL.sub(' ', str(text or ''))
+    t = CTRL.sub(' ', strip_controls(text or '').replace('\n', ' ').replace('\t', ' '))
     t = ' '.join(t.split())
     return t[:TEXT_MAX - 1] + '…' if len(t) > TEXT_MAX else t
 

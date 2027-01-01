@@ -27,10 +27,11 @@ Agents are the real local CLIs, started with argv + stdin and normal permissions
   claude -p --permission-mode plan|acceptEdits --output-format text      (prompt on stdin)
   codex exec --sandbox read-only|workspace-write -C <project> ... -       (prompt on stdin)
 No bypass flags by default, no trust/config changes, no network setup, no credential access.
-Explicit opt-in, per invocation: CROSSTALK_CLAUDE_SKIP_PERMISSIONS=1 in the environment of this crosstalk
-command makes only Claude *executor* jobs (write steps) of this project's run use
+Explicit opt-in, per project: a project listed in the owner-only trust file
+(~/.config/crosstalk/trusted-executors) makes only Claude *executor* jobs (write steps) of its runs use
 `claude -p --dangerously-skip-permissions` (instead of --permission-mode). Planner, research, review and
-transfer calls never get it; it is never saved in the checkpoint and is ignored inside a nested run.
+transfer calls never get it. CROSSTALK_CLAUDE_SKIP_PERMISSIONS=0 turns it off for one invocation; the
+variable can never turn it on, is never saved in the checkpoint and is never passed to agents or wakes.
 
 State is a small private checkpoint outside the repo (atomic writes, 0600):
   $CROSSTALK_STATE_DIR, else ${XDG_STATE_HOME:-~/.local/state}/crosstalk, then runs/<project-id>/
@@ -53,6 +54,7 @@ from datetime import datetime, timedelta
 from pathlib import Path
 
 from . import usage
+from .safetext import strip_controls
 
 try:
     from zoneinfo import ZoneInfo
@@ -148,7 +150,7 @@ def other(agent):
 
 
 def clip(text, n=SUMMARY_LEN):
-    s = ' '.join(str(text or '').split())
+    s = ' '.join(strip_controls(text or '').split())
     return s if len(s) <= n else s[:n - 1] + '…'
 
 
@@ -271,14 +273,14 @@ SKIP_PERMISSIONS_ENV = 'CROSSTALK_CLAUDE_SKIP_PERMISSIONS'
 
 
 def claude_skip_permissions(env=None, project=None):
-    """The explicit per-invocation opt-in: exactly "1", and never inside a run started by crosstalk."""
+    """Only the owner-only trust file enables bypass, for exactly that project, and never inside a run
+    started by crosstalk. The environment can only narrow: CROSSTALK_CLAUDE_SKIP_PERMISSIONS=0 turns it off
+    for one invocation; any other value (including "1") enables nothing by itself."""
     env = os.environ if env is None else env
-    if env.get(DEPTH_ENV):
+    if env.get(DEPTH_ENV) or env.get(SKIP_PERMISSIONS_ENV) == '0' or project is None:
         return False
-    if SKIP_PERMISSIONS_ENV in env or project is None:
-        return env.get(SKIP_PERMISSIONS_ENV) == '1'
-    from .permissions import skip_claude_permissions
-    return skip_claude_permissions(project)
+    from .permissions import trusted_project
+    return trusted_project(project)
 
 
 def child_env():
@@ -1246,7 +1248,7 @@ class Coordinator:
     def __init__(self, project, out=None, snap_fn=None, which=shutil.which, wake_fn=None):
         self.project = Path(project).resolve()
         self.rdir = run_dir(self.project)
-        self.out = out or (lambda s: print(s, flush=True))
+        self.out = out or (lambda s: print(strip_controls(s), flush=True))
         self.snap_fn = snap_fn or (lambda: usage.snapshot(time.time()))
         self.which = which
         self.wake_fn = wake_fn          # (project, at|None) -> exit code; default: wake.arm in the background
@@ -1285,6 +1287,7 @@ class Coordinator:
                 self.decide(st, f'warning: {a} ({role}) {what} ({H[a]["note"]})')
 
     def decide(self, st, msg):
+        msg = strip_controls(msg)              # agent text inside a decision never reaches a terminal raw
         st['decisions'].append(f'{datetime.now().strftime("%H:%M")} {msg}')
         self.out(f'• {msg}')
 
@@ -2277,6 +2280,8 @@ def guard():
 # ---------- status + CLI ----------
 
 def status(project, out=print, snap_fn=None):
+    raw_out = out
+    out = lambda s: raw_out(strip_controls(s))   # a checkpoint saved before sanitizing can still hold escapes
     st = load_state(project)
     if not st:
         out(f'no coordinated run for {Path(project).resolve()}')

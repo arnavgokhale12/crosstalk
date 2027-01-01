@@ -654,7 +654,8 @@ def run_worker(argv, cwd, timeout):
 
 # ---------- edit jobs: trusted project, coordinated runner ----------
 
-COORD_CODE = 'import sys; from crosstalk import orchestrate; sys.exit(orchestrate.main(sys.argv[1:]))'
+COORD_CODE = ("import sys; sys.path[:] = [p for p in sys.path if p not in ('', '.')]; "   # never the project's code
+              "from crosstalk import orchestrate; sys.exit(orchestrate.main(sys.argv[1:]))")
 COORD_FORBIDDEN = ('--dangerously-skip-permissions', '--allow-dangerously-skip-permissions', 'bypassPermissions',
                    '--fresh', '--continue-interrupted', '--wake', '--wake-at', '--answer')
 

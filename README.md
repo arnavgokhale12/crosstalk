@@ -97,8 +97,10 @@ A subtle highlight moves across active turns and scouts. Finished rows stay stil
 For Claude usage, configure a Claude Code status line command using the Python interpreter that has Crosstalk installed. If you already have a status line, preserve it and pass a copy of its JSON input to the hook.
 
 ```sh
-python -m crosstalk.usage statusline
+python -I -m crosstalk.usage statusline
 ```
+
+`-I` keeps Python from importing code from the folder the hook runs in.
 
 The hook caches quota metadata locally. Headless jobs can consume usage without refreshing it. Set `CROSSTALK_LEAD=claude` in the viewer environment if Claude usually leads your manual sessions.
 
@@ -286,7 +288,7 @@ Other useful goals include summarizing project notes, checking a local price his
 
 The coordinator supplies prompts over standard input in the project directory. Codex uses its workspace sandbox. Claude uses plan mode for reading and accepts file edits during execution. Check the permissions of your local tools before unattended work.
 
-For trusted local write jobs, setting `CROSSTALK_CLAUDE_SKIP_PERMISSIONS=1` on a run or resume replaces Claude’s edit mode with `--dangerously-skip-permissions`. This allows commands without confirmation, including commands outside the checkout. For persistent opt-in, list exact absolute project roots, one per line, in a user-owned `~/.config/crosstalk/trusted-executors` file with mode 0600. Child directories do not inherit trust. Remove a line to revoke it for future calls, or set the variable to 0 to disable it. Planning and review remain read-only. Keep untrusted projects off this list.
+For trusted local write jobs, Claude’s edit mode can be replaced with `--dangerously-skip-permissions`. This allows commands without confirmation, including commands outside the checkout. Only the trust file turns it on: list exact absolute project roots, one per line, in a user-owned `~/.config/crosstalk/trusted-executors` file with mode 0600. Child directories do not inherit trust. Remove a line to revoke it for future calls. Setting `CROSSTALK_CLAUDE_SKIP_PERMISSIONS=0` turns it off for one run or resume; the variable can never turn it on, and it is never passed to agents or to a background wake. Planning and review remain read-only. Keep untrusted projects off this list.
 
 ```
 claude -p --permission-mode plan|acceptEdits --output-format text

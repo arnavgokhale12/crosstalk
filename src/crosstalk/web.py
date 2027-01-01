@@ -214,7 +214,15 @@ def _local_host(host):
     return h in LOCAL_HOSTS
 
 
-def make_handler(page, hours):
+CSP = ("default-src 'none'; script-src 'self'; connect-src 'self'; style-src 'self' 'unsafe-inline'; "
+       "img-src 'self' data:; base-uri 'none'; form-action 'none'; frame-ancestors 'none'")
+
+
+def make_handler(page, hours, script=None):
+    """`script`: the page's JavaScript (app.js), served at /app.js. No inline script runs under the CSP."""
+    if script is None:
+        script = files('crosstalk').joinpath('app.js').read_bytes()
+
     class Handler(BaseHTTPRequestHandler):
         def log_message(self, *a):
             pass
@@ -234,6 +242,8 @@ def make_handler(page, hours):
                 body, ctype = json.dumps(windows_payload(), allow_nan=False).encode(), 'application/json'
             elif path.split('?')[0] == '/retry':
                 body, ctype = json.dumps(retry_payload(), allow_nan=False).encode(), 'application/json'
+            elif path.split('?')[0] == '/app.js':
+                body, ctype = script, 'text/javascript; charset=utf-8'
             elif path.split('?')[0] in ('/', '/index.html'):
                 body, ctype = page, 'text/html; charset=utf-8'
             else:
@@ -244,6 +254,8 @@ def make_handler(page, hours):
             self.send_header('Content-Type', ctype)
             self.send_header('Cache-Control', 'no-store')
             self.send_header('X-Content-Type-Options', 'nosniff')
+            self.send_header('Content-Security-Policy', CSP)
+            self.send_header('Referrer-Policy', 'no-referrer')
             self.end_headers()
             self.wfile.write(body)
 

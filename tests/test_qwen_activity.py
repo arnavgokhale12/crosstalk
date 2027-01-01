@@ -17,7 +17,7 @@ import test_local_scout as mock_ollama
 from test_local_auto import NOTE, TASK, AutoBase
 from crosstalk import autolocal, compact, feed, local, qwen, scout, tui, web
 
-HTML = (Path(__file__).resolve().parents[1] / 'src/crosstalk/index.html').read_text()
+HTML = (Path(__file__).resolve().parents[1] / 'src/crosstalk/index.html').read_text() + (Path(__file__).resolve().parents[1] / 'src/crosstalk/app.js').read_text()   # the page and its script
 NOW = 1_800_000_000.0
 
 

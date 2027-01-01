@@ -20,6 +20,7 @@ from datetime import datetime
 from pathlib import Path
 
 from . import qwen
+from .safetext import strip_controls
 
 HOME = Path.home()
 CODEX_HOME = Path(os.environ.get('CODEX_HOME', HOME / '.codex'))
@@ -411,7 +412,8 @@ def _timeline(hours=36, limit=None, now=None):
             codex_tokens = tok
         for turn in _codex_state[p]['turns'].values():
             if _live(turn['since'], mtime, now):
-                tasks['codex'].append(dict(since=turn['since'], doing=turn['doing'], kind=turn['kind']))
+                tasks['codex'].append(dict(since=turn['since'], doing=strip_controls(turn['doing']) if turn['doing'] else turn['doing'],
+                                            kind=turn['kind']))
     _prune(_codex_state, seen)
     claude_turns = []
     seen = set()
@@ -439,9 +441,9 @@ def _timeline(hours=36, limit=None, now=None):
             e['to'] = starter.get(e.get('sid'), 'script')
     for sid, turn in claude_turns:
         kind = 'delegated' if starter.get(sid) == 'codex' else 'turn'
-        tasks['claude'].append(dict(since=turn['since'], doing=turn['doing'], kind=kind))
-    events = [dict(e, kind='work' if e['kind'] == 'call' else e['kind'],
-                   text=('started a Claude task: ' + e['text']) if e['kind'] == 'call' else e['text'])
+        tasks['claude'].append(dict(since=turn['since'], doing=strip_controls(turn['doing']) if turn['doing'] else turn['doing'], kind=kind))
+    events = [dict(e, kind='work' if e['kind'] == 'call' else e['kind'],     # log text is data: no escapes
+                   text=strip_controls(('started a Claude task: ' + e['text']) if e['kind'] == 'call' else e['text']))
               for e in events]
     for e in events:
         e.pop('headless', None)

@@ -11,7 +11,7 @@ from crosstalk import tui  # noqa: E402
 
 NOW = 1_800_000_000.0
 ANSI = re.compile(r'\x1b\[[0-9;?]*[A-Za-z]')
-HTML = (Path(__file__).resolve().parents[1] / 'src/crosstalk/index.html').read_text()
+HTML = (Path(__file__).resolve().parents[1] / 'src/crosstalk/index.html').read_text() + (Path(__file__).resolve().parents[1] / 'src/crosstalk/app.js').read_text()   # the page and its script
 BANNED = re.compile(r'cost|\$|price|cheap|expens|reset|cleared|wiped|new session', re.I)
 
 

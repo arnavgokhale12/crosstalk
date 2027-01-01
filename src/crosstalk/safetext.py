@@ -1,0 +1,20 @@
+"""Text from logs, agents and checkpoints as it may reach a terminal: no escape sequences or control bytes.
+
+Agent output and log lines are data. An ESC sequence in them could move the cursor, rewrite the screen,
+set the window title or (in some terminals) write the clipboard, so every such sequence and every other
+C0/C1 control character except newline and tab is removed before the text is shown or saved."""
+import re
+
+_SEQ = re.compile(r'\x1b(?:\[[0-?]*[ -/]*[@-~]'            # CSI ... final byte
+                  r'|[\]PX^_][^\x07\x1b]*(?:\x07|\x1b\\|$)'   # OSC / DCS / SOS / PM / APC ... BEL or ST
+                  r'|[ -/]*[0-~])?')                          # other two-byte escapes; a lone ESC
+_C1_SEQ = re.compile(r'\x9b[0-?]*[ -/]*[@-~]|[\x9d\x90\x98\x9e\x9f][^\x07\x9c]*(?:\x07|\x9c|$)')
+_CTL = re.compile(r'[\x00-\x08\x0b-\x1f\x7f-\x9f]')
+
+
+def strip_controls(text):
+    """`text` without terminal escape sequences and control characters (newline and tab are kept)."""
+    s = str(text if text is not None else '')
+    if s.isprintable() or not _CTL.search(s):
+        return s
+    return _CTL.sub('', _C1_SEQ.sub('', _SEQ.sub('', s)))
