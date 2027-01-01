@@ -822,5 +822,31 @@ class SixthReviewP5(unittest.TestCase):
         self.assertTrue(r.output_cut)
 
 
+
+class UsageCacheTick(unittest.TestCase):
+    """CI on Ubuntu: two writes of the Claude usage file within one mtime tick and of the same size."""
+
+    def test_rewrite_with_same_mtime_and_size_is_seen(self):
+        import os
+        import tempfile
+        import time
+        from crosstalk import usage
+        with tempfile.TemporaryDirectory() as d:
+            f = Path(d) / 'claude-usage.json'
+            t = time.time()
+
+            def write(pct):
+                f.write_text(json.dumps({'version': 2, 'captured_at': t, **{
+                    k: dict(used_percentage=pct, resets_at=t + 7200, captured_at=t) for k in ('five_hour', 'seven_day')}}))
+                os.utime(f, ns=(int(t * 1e9), int(t * 1e9)))    # same timestamp both times
+            from unittest import mock
+            with mock.patch.object(usage.time, 'time', lambda: t):   # no pause on a slow runner can matter
+                write(10)
+                first = usage.claude_windows(now=t, path=f)
+                write(90)                                         # same size: 10 -> 90
+                second = usage.claude_windows(now=t, path=f)
+        self.assertNotEqual(first, second)
+
+
 if __name__ == '__main__':
     unittest.main()

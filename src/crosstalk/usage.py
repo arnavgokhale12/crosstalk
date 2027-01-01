@@ -273,12 +273,15 @@ def claude_windows(now=None, path=None):
         st = path.stat()
     except OSError:
         return {'five_hour': None, 'seven_day': None}
+    key = (st.st_ino, st.st_mtime_ns, st.st_size)
     hit = _file_cache.get(str(path))
-    if hit and hit[0] == (st.st_mtime, st.st_size):
+    # A file changed in the last moments may have been rewritten within one timestamp tick (same size):
+    # it is tiny, so read it again rather than risk a stale reading.
+    if hit and hit[0] == key and time.time() - st.st_mtime > 2:
         raw = hit[1]
     else:
         raw = _read_claude_cache(path)
-        _file_cache[str(path)] = ((st.st_mtime, st.st_size), raw)
+        _file_cache[str(path)] = (key, raw)
     return {name: _valid(raw.get(name), now) for name in ('five_hour', 'seven_day')}
 
 
