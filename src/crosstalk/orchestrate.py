@@ -54,7 +54,7 @@ from datetime import datetime, timedelta
 from pathlib import Path
 
 from . import locks, procs, usage
-from .safetext import strip_controls
+from .safetext import blocker, strip_controls
 
 try:
     from zoneinfo import ZoneInfo
@@ -169,6 +169,15 @@ def tag(text, name):
     return found[-1].strip().strip('*_` ') if found else ''
 
 
+def blocked_tag(text):
+    """The last `BLOCKED:` value as the agent wrote it (markdown kept, so `BLOCKED: **` is not read as empty),
+    or '' when it says nothing is blocking."""
+    found = re.findall(r'^[\s>*_`-]*BLOCKED[*_`]*\s*:\s*(.+)$', text or '', re.I | re.M)   # as tag(): the value
+                                                                                            # may start below
+    v = blocker(found[-1]).strip() if found else ''
+    return v.strip('*_` ') or v                         # markdown trimmed for display, never to nothing
+
+
 _ACK_LINE = re.compile(r'^[\s>*_`-]*ACK[*_`]*\s*:(.*)$', re.I | re.M)
 _ACK_OK = re.compile(r'lead\.?(?:\s+taking over\.?)?', re.I)
 _NEGATIVE = re.compile(r"\b(?:NACK|declin\w*|refus\w*|reject\w*|cannot|can't|can\s+not|unable|"
@@ -235,7 +244,8 @@ VERIFY_HEAD_RE = re.compile(r'\s*(pass(?:ed)?|ok|fail(?:ed|ure|s)?|unclear|unkno
                             re.I | re.S)
 VERIFY_NEG_RE = re.compile(r"\b(?:fail\w*|errors?|not (?:run|pass\w*|verified|tested)|did ?n[o'’]t|could ?n[o'’]t|"
                            r"unable|skipp\w*|unclear|unknown|partial\w*|broken|todo|denied|not (?:permitted|allowed)|"
-                           r"permission (?:denied|required))\b", re.I)
+                           r"permission (?:denied|required)|cannot|can[o'’]?t|no tests? (?:were |was )?(?:run|ran)|"
+                           r"nothing (?:was )?(?:run|tested)|untested)(?!\w)|(?<![\w/.])n/a(?![\w/]|\.\w)", re.I)
 VERIFY_ZERO_RE = re.compile(r'\b(?:0|no|zero) (?:fail\w*|errors?)\b', re.I)
 
 
@@ -244,6 +254,9 @@ def checkable_unclear(value):
     includes a `pass` that adds that something was not run: the user's check decides."""
     m = VERIFY_HEAD_RE.match((value or '').strip())
     if not m:
+        return False
+    head = m.group(1).lower()
+    if head.startswith('fail') or head == 'partial':      # a reported failure stays one, whatever else it says
         return False
     denied = re.search(r"\b(denied|not permitted|not allowed)\b", m.group(2), re.I)
     if not denied and m.group(1).lower() not in ('unclear', 'unknown', 'not run', 'skipped', 'pass', 'passed', 'ok'):
@@ -1863,7 +1876,8 @@ class Coordinator:
             if 'answers' not in s and s.get('answer'):     # a checkpoint from before answers were kept in order
                 s['answers'] = [dict(question='', answer=s['answer'])]
             s.setdefault('answers', []).append(dict(question=clip(s.get('blocked') or '', 400), answer=answer))
-            s.update(state='pending', answer=answer, blocked='')
+            again = 'rework' if s.get('run_kind') == 'rework' and s.get('notes') else 'pending'
+            s.update(state=again, answer=answer, blocked='')       # a blocked rework keeps its review notes
         if not blocked:
             asked = (st.get('last_pause') or {}).get('reason') or st.get('pause_reason') or ''
             st.setdefault('answers', []).append(dict(question=clip(asked, 400), answer=answer))
@@ -1878,7 +1892,8 @@ class Coordinator:
                     s['state'] = 'interrupted'
                     self.pause(st, f'{label} was interrupted mid-write; it may have left partial changes',
                                'inspect the working tree, then `crosstalk resume --continue-interrupted`')
-                s.update(state='pending', resume_note=True)
+                again = 'rework' if s.get('run_kind') == 'rework' and s.get('notes') else 'pending'
+                s.update(state=again, resume_note=True)     # a rework keeps its review notes
             elif s['state'] in ('running', 'interrupted'):
                 s['state'] = 'pending'            # read-only: safe to run again
             elif s['state'] == 'reviewing':
@@ -1971,18 +1986,19 @@ class Coordinator:
                     progressed = True
                     break
                 if s['state'] == 'review':
+                    # a step waiting for review was delegated work; if its executor has since become the lead
+                    # (a capacity handover), the other CLI reviews it: nobody reviews their own write
                     lead = st['lead']
-                    if s['owner'] == lead:
-                        s['state'] = 'done'
-                        progressed = True
-                        break
-                    if lead in self.inflight:
-                        s['wait'] = f'review queued: lead {lead} is busy'
+                    rev = lead if s['owner'] != lead else other(s['owner'])
+                    role = 'lead' if rev == lead else 'former lead'
+                    if rev in self.inflight:
+                        s['wait'] = f'review queued: {role} {rev} is busy'
                         continue
-                    if not unprotected(H[lead]):
-                        s['wait'] = f'review waits: lead {lead} is {H[lead]["status"]} (protected)'
+                    if not unprotected(H[rev]):
+                        s['wait'] = f'review waits: {role} {rev} is {H[rev]["status"]} (protected)'
                         continue
-                    self.launch(st, 'review', s, lead, H, f'{lead} reviews (read-only)')
+                    self.launch(st, 'review', s, rev, H, f'{rev} reviews (read-only)'
+                                + ('' if rev == lead else f'; {s["owner"]} executed it and now leads'))
                     progressed = True
                     break
                 if s['kind'] == 'write' and writer:
@@ -2042,6 +2058,9 @@ class Coordinator:
                      f'Verification evidence: {verification_text(s.get("verification") or {})}')
         elif kind == 'rework':
             extra = f'Review notes to address: {s.get("notes", "")}'
+            if s.get('resume_note'):
+                extra += ('\nA previous rework attempt was interrupted and may have left partial changes. '
+                          'Inspect the working tree first; address the notes without redoing completed parts.')
         elif s.get('resume_note'):
             extra = '\n'.join(['A previous attempt at this step was interrupted and may have left partial changes. '
                                'Inspect the working tree first and finish the step; do not redo completed parts.']
@@ -2054,7 +2073,12 @@ class Coordinator:
         if kind == 'review':
             s['state'] = 'reviewing'
         else:
-            s.update(state='running', owner=agent, attempts=s['attempts'] + 1)
+            # who reviews is fixed when the work is handed out: delegated work (and every rework, which follows a
+            # review) needs one, whoever leads by the time it finishes
+            need = (kind == 'rework' or agent != st['lead']
+                    or bool(s.get('resume_note') and s.get('needs_review')))   # finishing a delegated partial write
+            s.update(state='running', owner=agent, attempts=s['attempts'] + 1, run_kind=kind,
+                     needs_review=need if role == 'executor' else False)
         s['wait'] = ''
         others = [f'{a} on step {j["step"]["id"]}' for a, j in self.inflight.items()]
         self.decide(st, f'{label}: {kind} -> {agent}: {why}' + (f' (parallel with {", ".join(others)})' if others else ''))
@@ -2114,7 +2138,8 @@ class Coordinator:
 
     def complete_write(self, st, s, agent):
         """A verified write: delegated work goes to the lead's review; the lead's own work is done."""
-        s['state'] = 'review' if agent != st['lead'] else 'done'
+        need = s['needs_review'] if 'needs_review' in s else agent != st['lead']   # older checkpoints: as before
+        s['state'] = 'review' if need else 'done'
 
     def finish_check(self, st, job, r):
         s, label = job['step'], self.label(st, job['step'])
@@ -2161,7 +2186,7 @@ class Coordinator:
         # file changes are described neutrally: the agent, you or another tool may have made them
         moved = f'project files changed during {label} (origin unknown)'
         if r['ok']:
-            blocked = tag(r['out'], 'BLOCKED')
+            blocked = blocked_tag(r['out'])                    # "BLOCKED: none" is not a block
             summary, verified = tag(r['out'], 'SUMMARY'), tag(r['out'], 'VERIFIED')
             if blocked and changed:
                 s['state'] = 'interrupted'
@@ -2294,8 +2319,8 @@ class Coordinator:
             r = self.agent_call(st, lead, 'planner', 'plan')
             self.record_session(st, st, 'plan', lead, r)
             if r['ok']:
-                if tag(r['out'], 'BLOCKED'):
-                    self.pause(st, f'{lead} blocked: {tag(r["out"], "BLOCKED")}',
+                if blocked_tag(r['out']):
+                    self.pause(st, f'{lead} blocked: {blocked_tag(r["out"])}',
                                'clarify the goal with `crosstalk resume --answer "..."`')
                 steps, err = parse_plan(r['out'])
                 if not steps:

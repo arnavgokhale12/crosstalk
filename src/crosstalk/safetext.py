@@ -18,3 +18,13 @@ def strip_controls(text):
     if s.isprintable() or not _CTL.search(s):
         return s
     return _CTL.sub('', _C1_SEQ.sub('', _SEQ.sub('', s)))
+
+
+_FMT = r"[\s*_`.:()\[\]'\"–—-]*"       # markdown and punctuation around the value, nothing else
+_NOTHING = re.compile(rf"^{_FMT}(?:none|n/?a|no|nothing|nil|null|not blocked|no blockers?){_FMT}$", re.I)
+
+
+def blocker(value):
+    """A report's `BLOCKED:` value, or '' when it says there is nothing blocking ("none", "n/a", ...)."""
+    v = (value or '').strip()
+    return '' if not v or _NOTHING.match(v) else v      # anything else, even "..." or "-", is a block

@@ -1296,5 +1296,223 @@ class RunLogic(unittest.TestCase):
         self.assertEqual(st['transfers'], 0)
 
 
+
+class ReviewContinuity(unittest.TestCase):
+    """P14: an interrupted rework keeps its review notes; delegated work is reviewed even after its executor
+    became the lead."""
+
+    def setUp(self):
+        import test_orchestrate as to
+        self.base = to.Base('run')
+        self.base.setUp()
+        self.addCleanup(self.base.doCleanups)
+
+    def step(self, **kv):
+        d = dict(id=1, title='t', kind='write', deps=[], state='pending', owner='claude', summary='did it',
+                 verified='pass: 3 passed', attempts=1, fallbacks=0, reworks=0, wait='', force=None)
+        d.update(kv)
+        return d
+
+    def launched(self, st):
+        from unittest import mock
+        from crosstalk import orchestrate as o
+        c = self.base.coord()
+        c.inflight, c.max_inflight = {}, 2
+        seen = []
+        ok = dict(status='ok', left=80, note='', path='x')
+        with mock.patch.object(o.Coordinator, 'healths', lambda self, st, snap=None: {'codex': dict(ok),
+                                                                                      'claude': dict(ok)}), \
+                mock.patch.object(o.Coordinator, 'launch',
+                                  lambda self, st, kind, s, agent, H, why: (seen.append((kind, agent, why)),
+                                                                            s.update(state='reviewing'))):
+            c.dispatch(st)
+        return seen
+
+    def test_interrupted_rework_resumes_as_rework(self):
+        c = self.base.coord()
+        st = dict(steps=[self.step(state='interrupted', run_kind='rework', notes='handle empty input', reworks=1)],
+                  decisions=[])
+        c.prepare(st, cont=True)
+        self.assertEqual(st['steps'][0]['state'], 'rework')
+        self.assertTrue(st['steps'][0]['resume_note'])
+        plain = dict(steps=[self.step(state='running', run_kind='execute')], decisions=[])
+        c.prepare(plain, cont=True)
+        self.assertEqual(plain['steps'][0]['state'], 'pending')
+
+    def test_rework_prompt_keeps_notes_after_interruption(self):
+        from unittest import mock
+        from crosstalk import orchestrate as o
+        c = self.base.coord()
+        c.inflight = {}
+        s = self.step(state='rework', notes='handle empty input', resume_note=True)
+        st = dict(steps=[s], decisions=[], lead='codex', goal='g')
+        seen = {}
+
+        class Stop(Exception):
+            pass
+
+        def meta(role, st, s, extra):
+            seen['extra'] = extra
+            raise Stop
+        with mock.patch.object(o, 'prompt_meta', meta), mock.patch.object(o, 'file_state', lambda p: {}):
+            with self.assertRaises(Stop):
+                c.launch(st, 'rework', s, 'claude', {}, 'rework by claude')
+        self.assertIn('Review notes to address: handle empty input', seen['extra'])
+        self.assertIn('interrupted', seen['extra'])
+        self.assertEqual(s['run_kind'], 'rework')
+
+    def test_review_by_the_other_cli_when_the_executor_now_leads(self):
+        st = dict(steps=[self.step(state='review', owner='claude')], lead='claude', decisions=[])
+        seen = self.launched(st)
+        self.assertEqual([(k, a) for k, a, _ in seen], [('review', 'codex')])
+        self.assertNotEqual(st['steps'][0]['state'], 'done')
+
+    def test_review_by_the_lead_as_before(self):
+        st = dict(steps=[self.step(state='review', owner='claude')], lead='codex', decisions=[])
+        self.assertEqual([(k, a) for k, a, _ in self.launched(st)], [('review', 'codex')])
+
+
+class VerificationEvidence(unittest.TestCase):
+    """P15: a reported failure never becomes checkable; weak 'pass' lines are unclear; BLOCKED: none is no block."""
+
+    def test_failure_with_denied_is_not_checkable(self):
+        from crosstalk import orchestrate as o
+        self.assertFalse(o.checkable_unclear('fail - 2 tests failed; permission denied for pytest'))
+        self.assertFalse(o.checkable_unclear('partial: permission denied'))
+        self.assertTrue(o.checkable_unclear('unclear: permission denied for pytest'))
+        self.assertTrue(o.checkable_unclear('not run: permission denied'))
+
+    def test_weak_passes_are_unclear(self):
+        from crosstalk import orchestrate as o
+        for v in ('pass - cannot run the suite here', "pass, but can't execute tests", 'pass: no tests were run',
+                  'ok (n/a)', 'passed: untested on linux', 'pass - nothing was run'):
+            self.assertEqual(o.verify_outcome(v), 'unclear', v)
+        self.assertEqual(o.verify_outcome('pass: 42 passed, 0 failed'), 'pass')
+        self.assertEqual(o.verify_outcome('passed: canary checks green'), 'pass')     # a word, not "can't"
+
+    def test_blocked_none_is_not_a_block(self):
+        from crosstalk import compact
+        from crosstalk.safetext import blocker
+        for v in ('none', 'None.', 'N/A', 'n/a', 'no', 'nothing', '**none**', 'no blockers'):
+            self.assertEqual(blocker(v), '', v)
+        self.assertEqual(blocker('need the API key'), 'need the API key')
+        self.assertEqual(compact.outcome('SUMMARY: done\nVERIFIED: pass: 3 passed\nBLOCKED: none')[0],
+                         'reported-pass')
+        self.assertEqual(compact.outcome('BLOCKED: need a key')[0], 'blocked')
+
+    def test_coordinator_ignores_blocked_none(self):
+        import test_orchestrate as to
+        b = to.Base('run')
+        b.setUp()
+        self.addCleanup(b.doCleanups)
+        b.update(**{'claude:executor': [{'out': 'SUMMARY: done\nVERIFIED: pass: 1 passed\nBLOCKED: none'}]})
+        self.assertEqual(b.coord().start('goal'), 0, b.lines)
+
+
+
+class ReviewContinuityReview(unittest.TestCase):
+    """Codex review of P14/P15: the review need is fixed at hand-out; a blocked rework keeps its notes;
+    BLOCKED and n/a are read narrowly."""
+
+    def setUp(self):
+        import test_orchestrate as to
+        self.base = to.Base('run')
+        self.base.setUp()
+        self.addCleanup(self.base.doCleanups)
+
+    def launch(self, st, s, kind, agent):
+        from unittest import mock
+        from crosstalk import orchestrate as o
+        c = self.base.coord()
+        c.inflight = {}
+
+        class Stop(Exception):
+            pass
+
+        def meta(*a):
+            raise Stop
+        with mock.patch.object(o, 'prompt_meta', meta), mock.patch.object(o, 'file_state', lambda p: {}):
+            with self.assertRaises(Stop):
+                c.launch(st, kind, s, agent, {}, 'why')
+        return c
+
+    def test_delegated_work_is_reviewed_after_its_executor_becomes_lead(self):
+        s = dict(id=1, title='t', kind='write', deps=[], state='pending', attempts=0, wait='')
+        st = dict(steps=[s], decisions=[], lead='codex', goal='g')
+        c = self.launch(st, s, 'execute', 'claude')
+        self.assertTrue(s['needs_review'])
+        st['lead'] = 'claude'                            # handover while the write or its check ran
+        c.complete_write(st, s, 'claude')
+        self.assertEqual(s['state'], 'review')
+
+    def test_rework_by_the_new_lead_is_reviewed(self):
+        s = dict(id=1, title='t', kind='write', deps=[], state='rework', attempts=1, wait='', owner='claude',
+                 notes='n', needs_review=True)
+        st = dict(steps=[s], decisions=[], lead='claude', goal='g')
+        c = self.launch(st, s, 'rework', 'claude')
+        c.complete_write(st, s, 'claude')
+        self.assertEqual(s['state'], 'review')
+
+    def test_interrupted_delegated_write_finished_by_its_executor_as_lead_is_reviewed(self):
+        s = dict(id=1, title='t', kind='write', deps=[], state='pending', attempts=1, wait='', owner='claude',
+                 needs_review=True, resume_note=True)
+        st = dict(steps=[s], decisions=[], lead='claude', goal='g')
+        c = self.launch(st, s, 'execute', 'claude')
+        self.assertTrue(s['needs_review'])
+        c.complete_write(st, s, 'claude')
+        self.assertEqual(s['state'], 'review')
+
+    def test_the_leads_own_work_is_not_reviewed(self):
+        s = dict(id=1, title='t', kind='write', deps=[], state='pending', attempts=0, wait='')
+        st = dict(steps=[s], decisions=[], lead='codex', goal='g')
+        c = self.launch(st, s, 'execute', 'codex')
+        c.complete_write(st, s, 'codex')
+        self.assertEqual(s['state'], 'done')
+
+    def test_older_checkpoint_without_the_flag(self):
+        c = self.base.coord()
+        s = dict(id=1, state='running')
+        c.complete_write(dict(lead='codex'), s, 'claude')
+        self.assertEqual(s['state'], 'review')
+
+    def test_blocked_rework_answered_stays_a_rework(self):
+        c = self.base.coord()
+        s = dict(id=1, state='blocked', blocked='which file?', run_kind='rework', notes='handle empty input')
+        plain = dict(id=2, state='blocked', blocked='which db?', run_kind='execute')
+        st = dict(steps=[s, plain], decisions=[])
+        c.save = lambda st: None
+        c.take_answer(st, 'src/x.py')
+        self.assertEqual((s['state'], s['notes']), ('rework', 'handle empty input'))
+        self.assertEqual(plain['state'], 'pending')
+
+    def test_blocked_is_ignored_only_when_it_says_nothing(self):
+        from crosstalk.safetext import blocker
+        for v in ('⚠️', '???', '🚫', 'need input!', '...', '-', '**', '()'):
+            self.assertEqual(blocker(v), v, v)
+        for v in ('`none`', '(none)', '— none —', '"n/a"', ''):
+            self.assertEqual(blocker(v), '', v)
+
+    def test_coordinator_reads_the_raw_blocked_value(self):
+        from crosstalk import orchestrate as o
+        self.assertEqual(o.blocked_tag('SUMMARY: s\nBLOCKED: **'), '**')
+        self.assertEqual(o.blocked_tag('BLOCKED: **none**'), '')
+        self.assertEqual(o.blocked_tag('**BLOCKED:** need the key'), 'need the key')
+        self.assertEqual(o.blocked_tag('SUMMARY: nothing blocked'), '')
+        self.assertEqual(o.blocked_tag('SUMMARY: done\nVERIFIED: pass: 3 passed\nBLOCKED:\n  Waiting for approval'),
+                         'Waiting for approval')
+        for text in ('BLOCKED: x\nBLOCKED: need a key', 'BLOCKED: none\nBLOCKED: need a key'):
+            self.assertEqual(o.blocked_tag(text), o.tag(text, 'BLOCKED'), text)
+
+    def test_n_a_in_a_path_is_not_missing_evidence(self):
+        from crosstalk import compact
+        from crosstalk import orchestrate as o
+        self.assertEqual(o.verify_outcome('pass: tests/n/a.py passed (3 passed)'), 'pass')
+        self.assertEqual(o.verify_outcome('pass: n/a'), 'unclear')
+        self.assertEqual(o.verify_outcome('pass - tests n/a.'), 'unclear')
+        self.assertEqual(compact.outcome('SUMMARY: s\nVERIFIED: pass - tests n/a.')[0], 'unclear')
+        self.assertEqual(compact.outcome('SUMMARY: s\nVERIFIED: pass - nothing was run')[0], 'unclear')
+        self.assertEqual(compact.outcome('SUMMARY: s\nVERIFIED: pass: tests/n/a.py passed')[0], 'reported-pass')
+
+
 if __name__ == '__main__':
     unittest.main()

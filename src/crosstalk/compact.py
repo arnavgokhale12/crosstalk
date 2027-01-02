@@ -19,6 +19,8 @@ verified success; a reply with no report lines is just "replied".
 """
 import re
 
+from .safetext import blocker
+
 AGENTS = ('codex', 'claude', 'agy')
 NAME = {'you': 'You', 'codex': 'Codex', 'claude': 'Claude', 'script': 'Script', 'agy': 'Antigravity',
         'qwen': 'Qwen (local)'}
@@ -27,7 +29,8 @@ SNIP = 110
 
 _TAG = re.compile(r'^[\s>*_`-]*(SUMMARY|VERIFIED|VERDICT|ACK|BLOCKED|NEXT|NOTES)[*_`]*\s*:\s*(.*)$', re.I | re.M)
 _NEG = re.compile(r"\b(?:fail\w*|errors?|not (?:run|pass\w*|verified|tested)|did ?n[o'’]t|could ?n[o'’]t|"
-                  r"unable|skipped|unclear)\b", re.I)
+                  r"unable|skipped|unclear|cannot|can[o'’]?t|no tests? (?:were |was )?(?:run|ran)|"
+                  r"nothing (?:was )?(?:run|tested)|untested)(?!\w)|(?<![\w/.])n/a(?![\w/]|\.\w)", re.I)
 _ROLE = re.compile(r'^\[crosstalk run\] ROLE:\s*(\w+)', re.M)
 _STEP = re.compile(r'^Current step:\s*(.+?)\s*(?:\((?:small|substantial)\))?\s*$', re.M)
 _GOAL = re.compile(r'^Goal:\s*(.+)$', re.M)
@@ -62,7 +65,7 @@ def outcome(text):
     """(state, label) from report lines only. state is one of
     blocked | fail | unclear | reported-pass | review-pass | review-fail | replied."""
     t = tags(text)
-    if t.get('BLOCKED'):
+    if blocker(t.get('BLOCKED')):
         return 'blocked', 'blocked: ' + _flat(t['BLOCKED'], 70)
     if 'VERDICT' in t:
         v = t['VERDICT'].lower()
