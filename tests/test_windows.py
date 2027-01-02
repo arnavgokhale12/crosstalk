@@ -144,7 +144,8 @@ class Timeline(Base):
         self.assertIn('no quota use observed', s['summary'])
         self.assertIn('not confirmed idle', s['summary'])             # run/scout evidence never read
         self.assertEqual(s['agents'], [])
-        self.assertIn('claude has 90% left', s['handoff'])
+        self.assertIn('claude has 90% of its five-hour window left', s['handoff'])
+        self.assertIn('weekly not checked', s['handoff'])
         # a later codex window overlapping claude's does not create a second overlapping session
         self.rec({'codex': e(0, T0 + 7 * H, T0 + 2 * H + 1)}, T0 + 2 * H + 1)
         ss = w.report(now=T0 + 3 * H)['sessions']

@@ -42,6 +42,7 @@ NATIVE_5H = {'codex', 'claude'}          # agy reports a weekly bucket only
 WINDOW = 5 * 3600
 SKEW = 120                               # seconds of reset jitter treated as the same window
 STALE = 600                              # matches usage.STALE
+PROTECT_LEFT = 10.0                      # matches usage.PROTECT_LEFT
 FUTURE_SKEW = 300
 MAX_WINDOWS = 120
 MAX_READINGS = 48
@@ -376,7 +377,7 @@ def _window_view(w, now):
         gap = reset - last[0] if last else None
         status = f'ended (last seen {_dur(gap)} before reset, not final)' if gap and gap > STALE else \
             'ended (last seen near reset)'
-    elif age is not None and age > STALE:
+    elif age is not None and (age > STALE or age < -60):     # old, or stamped ahead of this clock
         status = 'stale'
     else:
         status = 'active'
@@ -589,17 +590,17 @@ def _summarize(sess, windows, samples, notes, goals_by_day, carry, extra_done=()
 
 
 def _auto_handoff(views_now, now):
-    """Which agent has observed headroom now, from current (non-ended) windows only."""
+    """Which agent has observed headroom now, from current (non-ended), fresh five-hour readings above the
+    protect line only. The history keeps five-hour windows, so the advice says the weekly one is unchecked."""
     best = None
     for v in views_now:
-        if v['reset'] > now and v['left'] is not None and v['status'] in ('active', 'stale'):
+        if v['reset'] > now and v['left'] is not None and v['status'] == 'active' and v['left'] > PROTECT_LEFT:
             if best is None or v['left'] > best['left']:
                 best = v
     if not best:
         return ''
     when = datetime.fromtimestamp(best['reset']).strftime('%-I:%M%p').lower()
-    tag = ' (stale reading)' if best['status'] == 'stale' else ''
-    return f"{best['agent']} has {best['left']:g}% left until {when}{tag}"
+    return f"{best['agent']} has {best['left']:g}% of its five-hour window left until {when} (weekly not checked)"
 
 
 def report(now=None):

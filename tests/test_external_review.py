@@ -1514,5 +1514,553 @@ class ReviewContinuityReview(unittest.TestCase):
         self.assertEqual(compact.outcome('SUMMARY: s\nVERIFIED: pass: tests/n/a.py passed')[0], 'reported-pass')
 
 
+
+class QuotaFreshness(unittest.TestCase):
+    """P16: missing or future capture times are not fresh; the Claude cache keeps the higher reading of a window;
+    the handoff advice and doctor use the same lines runs use."""
+
+    def setUp(self):
+        import tempfile
+        self.dir = Path(tempfile.mkdtemp())
+        self.addCleanup(shutil.rmtree, self.dir, True)
+
+    def test_future_event_never_outranks_a_real_one(self):
+        import time
+        from unittest import mock
+        from crosstalk import usage
+        now = time.time()
+        real = dict(pct=40.0, resets_at=now + 3600, seen_at=now - 60)
+        future = dict(pct=5.0, resets_at=now + 3600, seen_at=now + 86400)
+        with mock.patch.object(usage, '_codex_file_state',            # older file: only a future event
+                               side_effect=[({}, {'five_hour': future}), ({'five_hour': real}, {})]), \
+                mock.patch.object(usage.glob, 'glob', lambda p: ['a', 'b']), \
+                mock.patch.object(usage.os.path, 'getmtime', lambda f: 0), \
+                mock.patch.object(usage.os.path, 'exists', lambda f: True):
+            self.assertEqual(usage.codex_windows(now)['five_hour']['pct'], 40.0)
+
+    def test_idle_session_never_lowers_the_cached_reading(self):
+        import time
+        from crosstalk import usage
+        now, path = time.time(), self.dir / 'claude-usage.json'
+        usage.save_claude({'five_hour': dict(pct=60.0, resets_at=now + 3600)}, path=path, now=now)
+        usage.save_claude({'five_hour': dict(pct=20.0, resets_at=now + 3650)}, path=path, now=now + 5)  # older news
+        self.assertEqual(json.loads(path.read_text())['five_hour']['used_percentage'], 60.0)
+        usage.save_claude({'five_hour': dict(pct=70.0, resets_at=now + 3600)}, path=path, now=now + 9)
+        self.assertEqual(json.loads(path.read_text())['five_hour']['used_percentage'], 70.0)
+        usage.save_claude({'five_hour': dict(pct=3.0, resets_at=now + 5 * 3600)}, path=path, now=now + 20)
+        self.assertEqual(json.loads(path.read_text())['five_hour']['used_percentage'], 70.0)   # old window still runs
+        usage.save_claude({'five_hour': dict(pct=3.0, resets_at=now + 5 * 3600)}, path=path, now=now + 3601)
+        self.assertEqual(json.loads(path.read_text())['five_hour']['used_percentage'], 3.0)    # after its reset: new
+        usage.save_claude({'five_hour': dict(pct=100.0, resets_at=now + 5 * 3600)}, path=path, now=now + 3602)
+        usage.save_claude({'five_hour': dict(pct=10.0, resets_at=now + 3 * 3600)}, path=path, now=now + 3603)  # delayed
+        self.assertEqual(json.loads(path.read_text())['five_hour']['used_percentage'], 100.0)
+        usage.save_claude({'five_hour': dict(pct=100.0, resets_at=now + 3600 + 600)}, path=path, now=now + 3604)
+        saved = json.loads(path.read_text())['five_hour']                  # equal, another reset: nothing moves
+        self.assertEqual((saved['used_percentage'], saved['resets_at'], saved['captured_at']),
+                         (100.0, now + 5 * 3600, now + 3602))
+        usage.save_claude({'five_hour': dict(pct=100.0, resets_at=now + 5 * 3600 + 30)}, path=path, now=now + 3700)
+        saved = json.loads(path.read_text())['five_hour']                  # 30 s apart: still another reset
+        self.assertEqual((saved['resets_at'], saved['captured_at']), (now + 5 * 3600, now + 3602))
+        usage.save_claude({'five_hour': dict(pct=100.0, resets_at=now + 5 * 3600 - 1)}, path=path, now=now + 3750)
+        saved = json.loads(path.read_text())['five_hour']                  # even 1 s apart: untouched
+        self.assertEqual((saved['resets_at'], saved['captured_at']), (now + 5 * 3600, now + 3602))
+        usage.save_claude({'five_hour': dict(pct=100.0, resets_at=now + 5 * 3600)}, path=path, now=now + 3800)
+        saved = json.loads(path.read_text())['five_hour']                  # the same reading again: fresher
+        self.assertEqual((saved['resets_at'], saved['captured_at']), (now + 5 * 3600, now + 3800))
+
+    def test_concurrent_saves_keep_the_highest(self):
+        import threading
+        import time
+        from crosstalk import usage
+        now, path = time.time(), self.dir / 'claude-usage.json'
+        ts = [threading.Thread(target=usage.save_claude,
+                               args=({'five_hour': dict(pct=float(p), resets_at=now + 3600)},),
+                               kwargs=dict(path=path, now=now)) for p in range(10, 60, 5)]
+        for t in ts:
+            t.start()
+        for t in ts:
+            t.join(10)
+        self.assertEqual(json.loads(path.read_text())['five_hour']['used_percentage'], 55.0)
+
+    def test_handoff_advice_needs_a_fresh_reading_above_protect(self):
+        from crosstalk import windows as w
+        now = 1_800_000_000.0
+        v = lambda a, left, status: dict(agent=a, reset=now + 3600, left=left, status=status)
+        self.assertEqual(w._auto_handoff([v('claude', 80, 'stale')], now), '')
+        self.assertEqual(w._auto_handoff([v('claude', 8, 'active')], now), '')
+        self.assertIn('codex has 50%', w._auto_handoff([v('claude', 80, 'stale'), v('codex', 50, 'active')], now))
+
+    def test_doctor_uses_the_run_lines(self):
+        import time
+        from crosstalk import doctor
+        now = time.time()
+        q = lambda left: doctor.quota('claude', 'five_hour', dict(pct=100.0 - left, resets_at=now + 3600,
+                                                                  seen_at=now - 5), now, 'test')
+        self.assertEqual(q(50)['level'], 'ok')
+        self.assertEqual(q(12)['level'], 'warn')
+        self.assertIn('warn line', q(12)['note'])
+        self.assertEqual(q(5)['level'], 'warn')
+        self.assertIn('protect line', q(5)['note'])
+
+
+
+class QuotaFreshnessReview(unittest.TestCase):
+    """Codex review of P16: undated windows stay undated, future readings are dropped everywhere, the queue's
+    next time follows the weekly reserve, history ahead of the clock is not active, one lock per cache."""
+
+    def setUp(self):
+        import tempfile
+        self.dir = Path(tempfile.mkdtemp())
+        self.addCleanup(shutil.rmtree, self.dir, True)
+
+    def test_undated_weekly_window_stays_undated_across_a_save(self):
+        import time
+        from crosstalk import usage
+        now, path = time.time(), self.dir / 'claude-usage.json'
+        path.write_text(json.dumps({'version': 2, 'captured_at': now - 5,
+                                    'seven_day': {'used_percentage': 30, 'resets_at': now + 86400}}))
+        usage.save_claude({'five_hour': dict(pct=10.0, resets_at=now + 3600)}, path=path, now=now)
+        raw = usage._read_claude_cache(path)
+        self.assertIsNone(raw['seven_day']['seen_at'])
+        self.assertTrue(usage.is_stale(raw['seven_day'], now))
+        self.assertFalse(usage.is_stale(raw['five_hour'], now))
+
+    def test_old_format_file_keeps_its_top_level_time(self):
+        import time
+        from crosstalk import usage
+        now, path = time.time(), self.dir / 'claude-usage.json'
+        path.write_text(json.dumps({'captured_at': now - 5, 'five_hour': {'used_percentage': 30,
+                                                                          'resets_at': now + 3600}}))
+        self.assertAlmostEqual(usage._read_claude_cache(path)['five_hour']['seen_at'], now - 5, places=3)
+
+    def test_future_claude_capture_time_is_unknown(self):
+        import time
+        from crosstalk import usage
+        now, path = time.time(), self.dir / 'claude-usage.json'
+        path.write_text(json.dumps({'version': 2, 'five_hour': {'used_percentage': 30, 'resets_at': now + 3600,
+                                                                 'captured_at': now + 3600}}))
+        self.assertIsNone(usage.claude_windows(now, path)['five_hour']['seen_at'])
+
+    def test_all_future_codex_readings_are_unknown(self):
+        import time
+        from unittest import mock
+        from crosstalk import usage
+        now = time.time()
+        future = dict(pct=5.0, resets_at=now + 3600, seen_at=now + 86400)
+        with mock.patch.object(usage, '_codex_file_state', return_value=({}, {'five_hour': future})), \
+                mock.patch.object(usage.glob, 'glob', lambda p: ['a']), \
+                mock.patch.object(usage.os.path, 'getmtime', lambda f: 0), \
+                mock.patch.object(usage.os.path, 'exists', lambda f: True):
+            got = usage.codex_windows(now)['five_hour']
+            self.assertEqual((got['pct'], got['seen_at']), (5.0, None))    # kept only as stale, time unknown
+            self.assertTrue(usage.is_stale(got, now))
+
+    def test_future_event_later_in_one_rollout_does_not_replace_a_real_one(self):
+        import time
+        from crosstalk import usage
+        from datetime import datetime, timezone
+        now = time.time()
+        iso = lambda t: datetime.fromtimestamp(t, timezone.utc).isoformat().replace('+00:00', 'Z')
+
+        def line(pct, ts):
+            return json.dumps({'timestamp': iso(ts), 'type': 'event_msg', 'payload': {
+                'type': 'token_count', 'rate_limits': {'primary': {'used_percent': pct, 'window_minutes': 300,
+                                                                   'resets_at': int(now + 3600)}}}})
+        f = self.dir / 'rollout-x.jsonl'
+        f.write_text(line(40, now - 60) + '\n' + line(5, now + 86400) + '\n')
+        usage._file_cache.pop(str(f), None)
+        self.assertEqual(usage._codex_file(str(f)), {})     # the newest event cannot be placed: unknown
+
+    def test_queue_next_time_follows_the_weekly_reserve(self):
+        import importlib.util
+        spec = importlib.util.spec_from_file_location('rq_p16', str(SRC.parent.parent / 'scripts/ready_queue.py'))
+        rq = importlib.util.module_from_spec(spec)
+        spec.loader.exec_module(rq)
+        now = 1_800_000_000.0
+        snap = {'claude': dict(pct=20.0, resets_at=now + 3600, seen_at=now - 5),
+                'claude_wk': dict(pct=95.0, resets_at=now + 3 * 86400, seen_at=now - 5)}
+        self.assertEqual(rq.quota_reset(snap, now), now + 3 * 86400)
+        snap['claude_wk']['pct'] = 50.0
+        self.assertEqual(rq.quota_reset(snap, now), now + 3600)
+
+    def test_history_reading_ahead_of_the_clock_is_not_active(self):
+        from crosstalk import windows as w
+        now = 1_800_000_000.0
+        v = w._window_view(dict(agent='claude', start=now - 3600, reset=now + 3600,
+                                readings=[[now + 120, 20.0, 'reading']]), now)
+        self.assertEqual(v['status'], 'stale')
+
+    def test_each_cache_has_its_own_lock_and_links_are_refused(self):
+        import os
+        import time
+        from crosstalk import usage
+        now = time.time()
+        a, b = self.dir / 'a.json', self.dir / 'b.json'
+        usage.save_claude({'five_hour': dict(pct=1.0, resets_at=now + 3600)}, path=a, now=now)
+        usage.save_claude({'five_hour': dict(pct=1.0, resets_at=now + 3600)}, path=b, now=now)
+        self.assertTrue((self.dir / '.a.json.lock').exists() and (self.dir / '.b.json.lock').exists())
+        c = self.dir / 'c.json'
+        os.symlink(str(self.dir / 'elsewhere'), str(self.dir / '.c.json.lock'))
+        with self.assertRaises(OSError):
+            usage.save_claude({'five_hour': dict(pct=1.0, resets_at=now + 3600)}, path=c, now=now)
+        self.assertFalse((self.dir / 'elsewhere').exists())
+
+
+
+class QuotaFreshnessReview2(unittest.TestCase):
+    """Codex second review of P16."""
+
+    def rq(self):
+        import importlib.util
+        spec = importlib.util.spec_from_file_location('rq_p16b', str(SRC.parent.parent / 'scripts/ready_queue.py'))
+        rq = importlib.util.module_from_spec(spec)
+        spec.loader.exec_module(rq)
+        return rq
+
+    def snap(self, h5, wk, now):
+        return {'claude': dict(pct=100.0 - h5, resets_at=now + 3600, seen_at=now - 5),
+                'claude_wk': dict(pct=100.0 - wk, resets_at=now + 3 * 86400, seen_at=now - 5)}
+
+    def test_reserve_must_be_a_sane_percentage(self):
+        import argparse
+        rq, now = self.rq(), 1_800_000_000.0
+        for bad in (-1, float('nan'), float('inf')):
+            self.assertFalse(rq.quota_ok(self.snap(80, 0, now), now=now, min_left=bad)[0], bad)
+            self.assertFalse(rq.quota_ok(self.snap(80, 50, now), now=now, min_left=bad)[0], bad)
+        self.assertFalse(rq.quota_ok(self.snap(80, 0, now), now=now, min_left=0)[0])      # 0% weekly never runs
+        for text in ('-1', 'nan', 'inf', '101'):
+            with self.assertRaises(argparse.ArgumentTypeError):
+                rq.reserve(text)
+        self.assertEqual(rq.reserve('12.5'), 12.5)
+
+    def test_next_time_covers_the_weekly_reserve_when_5h_is_used_up(self):
+        rq, now = self.rq(), 1_800_000_000.0
+        snap = self.snap(0, 5, now)
+        snap['claude']['pct'] = 100.0
+        kind, why, at = rq.quota_state(snap, now, rq.MIN_LEFT)
+        self.assertEqual((kind, at), ('quota', now + 3 * 86400))
+
+    def test_cached_claude_reading_is_checked_against_the_callers_clock(self):
+        import tempfile
+        from crosstalk import usage
+        d = Path(tempfile.mkdtemp())
+        self.addCleanup(shutil.rmtree, d, True)
+        path, t = d / 'c.json', 1_800_000_000.0
+        path.write_text(json.dumps({'version': 2, 'five_hour': {'used_percentage': 30, 'resets_at': t + 7200,
+                                                                 'captured_at': t}}))
+        self.assertEqual(usage.claude_windows(t + 5, path)['five_hour']['seen_at'], t)
+        self.assertIsNone(usage.claude_windows(t - 3600, path)['five_hour']['seen_at'])   # clock moved back
+
+    def test_doctor_reads_undated_windows_as_usage_does(self):
+        import tempfile
+        from unittest import mock
+        from crosstalk import doctor, usage
+        d = Path(tempfile.mkdtemp())
+        self.addCleanup(shutil.rmtree, d, True)
+        path = d / 'c.json'
+        path.write_text(json.dumps({'version': 2, 'captured_at': 1_800_000_000.0,
+                                    'seven_day': {'used_percentage': 30, 'resets_at': 1_900_000_000.0}}))
+        with mock.patch.object(usage, 'claude_cache_path', lambda: path):
+            out = doctor.claude_raw()[0]
+        self.assertIsNone(out['seven_day']['seen_at'])
+
+
+
+class QuotaFreshnessReview3(unittest.TestCase):
+    """Codex third review of P16: NaN times and negative percentages are not data; the next time waits for
+    every blocking window."""
+
+    def test_nan_time_and_negative_percent_are_not_readings(self):
+        import tempfile
+        import time
+        from crosstalk import usage
+        self.assertIsNone(usage._epoch(float('nan')))
+        self.assertIsNone(usage._epoch(float('inf')))
+        self.assertIsNone(usage._pct(-1))
+        self.assertIsNone(usage._pct(float('nan')))
+        self.assertEqual(usage._pct(120), 100.0)
+        d = Path(tempfile.mkdtemp())
+        self.addCleanup(shutil.rmtree, d, True)
+        now, path = time.time(), d / 'c.json'
+        path.write_text('{"version": 2, "five_hour": {"used_percentage": 10, "resets_at": %d, "captured_at": NaN},'
+                        ' "seven_day": {"used_percentage": -1, "resets_at": %d, "captured_at": %d}}'
+                        % (now + 3600, now + 86400, now))
+        w = usage.claude_windows(now, path)
+        self.assertTrue(w['five_hour'] is None or usage.is_stale(w['five_hour'], now))
+        self.assertIsNone(w['seven_day'])
+
+    def test_next_time_waits_for_every_blocking_window(self):
+        rq = QuotaFreshnessReview2.rq(self)
+        now = 1_800_000_000.0
+        snap = {'claude': dict(pct=95.0, resets_at=now + 3 * 3600, seen_at=now - 5),
+                'claude_wk': dict(pct=100.0, resets_at=now + 3600, seen_at=now - 5)}
+        self.assertEqual(rq.quota_reset(snap, now), now + 3 * 3600)
+        self.assertEqual(rq.quota_state(snap, now, rq.MIN_LEFT)[2], now + 3 * 3600)
+
+
+
+class QuotaFreshnessReview4(unittest.TestCase):
+    """Codex fourth review of P16: any versioned cache keeps per-window times; a quota retry waits for the weekly."""
+
+    def test_float_version_keeps_per_window_times(self):
+        import tempfile
+        from crosstalk import usage
+        d = Path(tempfile.mkdtemp())
+        self.addCleanup(shutil.rmtree, d, True)
+        path = d / 'c.json'
+        for v in (2, 2.0, '2', 3):
+            path.write_text(json.dumps({'version': v, 'captured_at': 1_800_000_000.0,
+                                        'seven_day': {'used_percentage': 30, 'resets_at': 1_900_000_000.0}}))
+            self.assertIsNone(usage._read_claude_cache(path)['seven_day']['seen_at'], v)
+
+
+
+class QuotaFreshnessReview5(unittest.TestCase):
+    """Codex sixth review of P16: a newer Codex event that cannot be placed in time makes the window unknown."""
+
+    def setUp(self):
+        import tempfile
+        self.dir = Path(tempfile.mkdtemp())
+        self.addCleanup(shutil.rmtree, self.dir, True)
+
+    def line(self, pct, ts, now):
+        from datetime import datetime, timezone
+        d = {'type': 'event_msg', 'payload': {'type': 'token_count', 'rate_limits': {'primary': {
+            'used_percent': pct, 'window_minutes': 300, 'resets_at': int(now + 3600)}}}}
+        if ts is not None:
+            d['timestamp'] = datetime.fromtimestamp(ts, timezone.utc).isoformat().replace('+00:00', 'Z')
+        return json.dumps(d)
+
+    def test_undated_or_future_newest_event_fails_closed(self):
+        import time
+        from crosstalk import usage
+        now = time.time()
+        f = self.dir / 'rollout-x.jsonl'
+        for late in (None, now + 86400):
+            f.write_text(self.line(40, now - 60, now) + '\n' + self.line(100, late, now) + '\n')
+            usage._file_cache.pop(str(f), None)
+            self.assertEqual(usage._codex_file(str(f), now), {})
+            self.assertIn('five_hour', usage._codex_file_state(str(f), now)[1])
+        f.write_text(self.line(100, None, now) + '\n' + self.line(40, now - 60, now) + '\n')   # older junk only
+        usage._file_cache.pop(str(f), None)
+        self.assertEqual(usage._codex_file(str(f), now)['five_hour']['pct'], 40)
+
+    def test_a_newer_file_with_an_undated_event_hides_an_older_reading(self):
+        import os
+        import time
+        from unittest import mock
+        from crosstalk import usage
+        now = time.time()
+        a, b = self.dir / 'rollout-a.jsonl', self.dir / 'rollout-b.jsonl'
+        a.write_text(self.line(40, now - 60, now) + '\n')
+        b.write_text(self.line(100, None, now) + '\n')
+        os.utime(str(a), (now - 30, now - 30))
+        os.utime(str(b), (now - 10, now - 10))
+        for f in (a, b):
+            usage._file_cache.pop(str(f), None)
+        with mock.patch.object(usage.glob, 'glob', lambda p: [str(a), str(b)]):
+            got = usage.codex_windows(now)['five_hour']
+            self.assertEqual((got['pct'], got['seen_at']), (100, None))   # the undated 100% counts, stale
+            self.assertTrue(usage.is_stale(got, now))
+        os.utime(str(b), (now - 90, now - 90))           # in an older file it still counts: mtimes cannot order it
+        usage._file_cache.pop(str(b), None)
+        with mock.patch.object(usage.glob, 'glob', lambda p: [str(a), str(b)]):
+            got = usage.codex_windows(now)['five_hour']
+            self.assertEqual((got['pct'], got['seen_at']), (100, None))
+
+
+    def test_an_older_file_with_a_high_reading_then_junk_is_not_outranked(self):
+        import os
+        import time
+        from unittest import mock
+        from crosstalk import usage
+        now = time.time()
+        a, b = self.dir / 'rollout-a.jsonl', self.dir / 'rollout-b.jsonl'
+        a.write_text(self.line(100, now - 20, now) + '\n' + self.line(100, None, now) + '\n')   # recent 100%, junk
+        b.write_text(self.line(40, now - 300, now) + '\n')                                   # older 40%
+        os.utime(str(a), (now - 30, now - 30))
+        os.utime(str(b), (now - 10, now - 10))           # b has the newer mtime
+        for f in (a, b):
+            usage._file_cache.pop(str(f), None)
+        with mock.patch.object(usage.glob, 'glob', lambda p: [str(a), str(b)]):
+            got = usage.codex_windows(now)['five_hour']
+            self.assertEqual((got['pct'], got['seen_at']), (100, None))   # the used-up reading stands, as stale
+
+
+    def test_a_long_run_of_junk_never_pushes_the_trusted_reading_out(self):
+        import time
+        from crosstalk import usage
+        now = time.time()
+        f = self.dir / 'rollout-c.jsonl'
+        f.write_text(self.line(100, now - 20, now) + '\n' + (self.line(5, None, now) + '\n') * 200)
+        usage._file_cache.pop(str(f), None)
+        good, bad = usage._codex_file_state(str(f), now)
+        self.assertEqual((good['five_hour']['pct'], 'five_hour' in bad), (100, True))
+
+
+    def test_untrusted_cached_reading_never_holds_off_a_fresh_one(self):
+        import time
+        from crosstalk import usage
+        now, path = time.time(), self.dir / 'claude-usage.json'
+        for seen in (now + 86400, None):
+            path.write_text(json.dumps({'version': 2, 'five_hour': {'used_percentage': 100,
+                                                                     'resets_at': now + 3600, 'captured_at': seen}}))
+            usage.save_claude({'five_hour': dict(pct=20.0, resets_at=now + 4100)}, path=path, now=now)
+            saved = json.loads(path.read_text())['five_hour']
+            self.assertEqual((saved['used_percentage'], saved['resets_at']), (20.0, now + 4100), seen)
+
+
+    def test_undated_weekly_reading_never_sets_the_next_time(self):
+        rq = QuotaFreshnessReview2.rq(self)
+        now = 1_800_000_000.0
+        for seen in (None, now + 86400, float('nan')):
+            snap = {'claude': dict(pct=100.0, exhausted=True, resets_at=now + 3600, seen_at=now - 5),
+                    'claude_wk': dict(pct=95.0, resets_at=now + 3 * 86400, seen_at=seen)}
+            self.assertEqual(rq.quota_reset(snap, now), now + 3600, seen)
+            self.assertEqual(rq.quota_state(snap, now, rq.MIN_LEFT)[2], now + 3600, seen)
+        snap['claude_wk']['seen_at'] = now - 5          # dated: it holds
+        self.assertEqual(rq.quota_reset(snap, now), now + 3 * 86400)
+        for seen in (None, now + 86400):                  # an undated 100% weekly is not a confirmed limit
+            snap = {'claude': dict(pct=100.0, exhausted=True, resets_at=now + 3600, seen_at=now - 5),
+                    'claude_wk': dict(pct=100.0, resets_at=now + 3 * 86400, seen_at=seen)}
+            self.assertEqual(rq.quota_state(snap, now, rq.MIN_LEFT)[2], now + 3600, seen)
+        snap['claude_wk']['seen_at'] = now - 5
+        self.assertEqual(rq.quota_state(snap, now, rq.MIN_LEFT)[2], now + 3 * 86400)
+
+
+    def test_stale_used_up_codex_window_keeps_the_coordinator_off_it(self):
+        import time
+        from crosstalk import orchestrate as o
+        now = time.time()
+        snap = {'codex': dict(pct=100.0, resets_at=now + 3600, seen_at=None), 'codex_wk': None,
+                'claude': None, 'claude_wk': None}
+        h = o.health('codex', snap, now, {}, lambda n: '/bin/' + n)
+        self.assertIn(h['status'], ('exhausted', 'critical'), h)
+
+    def test_undated_five_hour_reset_is_not_the_next_time(self):
+        rq = QuotaFreshnessReview2.rq(self)
+        now = 1_800_000_000.0
+        snap = {'claude': dict(pct=50.0, resets_at=now + 3600, seen_at=None),
+                'claude_wk': dict(pct=10.0, resets_at=now + 86400, seen_at=now - 5)}
+        self.assertIsNone(rq.quota_reset(snap, now))
+
+
+    def test_doctor_sees_the_same_vetoed_reading(self):
+        import os
+        import time
+        from unittest import mock
+        from crosstalk import doctor, usage
+        now = time.time()
+        a, b = self.dir / 'rollout-a.jsonl', self.dir / 'rollout-b.jsonl'
+        a.write_text(self.line(40, now - 300, now) + '\n')
+        b.write_text(self.line(100, now - 20, now) + '\n' + self.line(5, None, now) + '\n')
+        os.utime(str(a), (now - 60, now - 60))
+        os.utime(str(b), (now - 10, now - 10))
+        for f in (a, b):
+            usage._file_cache.pop(str(f), None)
+        with mock.patch.object(doctor.glob, 'glob', lambda p: [str(a), str(b)]), \
+                mock.patch.object(usage.glob, 'glob', lambda p: [str(a), str(b)]):
+            got = doctor.codex_raw()[0]['five_hour']
+            self.assertEqual((got['pct'], got['seen_at']), (100, None))
+            self.assertEqual(usage.codex_windows(now)['five_hour']['pct'], 100)
+
+
+    def test_undated_exhaustion_is_never_ignored(self):
+        import time
+        from crosstalk import orchestrate as o
+        from crosstalk import usage
+        from unittest import mock
+        now = time.time()
+        f = self.dir / 'rollout-d.jsonl'
+        f.write_text(self.line(30, now - 60, now) + '\n' + self.line(100, None, now) + '\n')
+        usage._file_cache.pop(str(f), None)
+        with mock.patch.object(usage.glob, 'glob', lambda p: [str(f)]):
+            got = usage.codex_windows(now)['five_hour']
+        self.assertEqual((got['pct'], got['seen_at']), (100, None))
+        snap = {'codex': got, 'codex_wk': dict(pct=10.0, resets_at=now + 86400, seen_at=now - 5),
+                'claude': None, 'claude_wk': None}
+        self.assertIn(o.health('codex', snap, now, {}, lambda n: '/bin/' + n)['status'], ('exhausted', 'critical'))
+        f.write_text(self.line(100, None, now) + '\n')                    # nothing trusted at all
+        usage._file_cache.pop(str(f), None)
+        with mock.patch.object(usage.glob, 'glob', lambda p: [str(f)]):
+            got = usage.codex_windows(now)['five_hour']
+        self.assertEqual((got['pct'], got['seen_at']), (100, None))
+
+
+    def test_undated_exhaustion_after_an_expired_reading_still_counts(self):
+        import time
+        from crosstalk import usage
+        from unittest import mock
+        from datetime import datetime, timezone
+        now = time.time()
+        iso = lambda t: datetime.fromtimestamp(t, timezone.utc).isoformat().replace('+00:00', 'Z')
+        mk = lambda pct, ts, reset: json.dumps(dict({'type': 'event_msg', 'payload': {'type': 'token_count',
+                'rate_limits': {'primary': {'used_percent': pct, 'window_minutes': 300, 'resets_at': int(reset)}}}},
+                **({'timestamp': iso(ts)} if ts else {})))
+        f = self.dir / 'rollout-e.jsonl'
+        f.write_text(mk(30, now - 7200, now - 60) + '\n' + mk(100, None, now + 3600) + '\n')
+        usage._file_cache.pop(str(f), None)
+        with mock.patch.object(usage.glob, 'glob', lambda p: [str(f)]):
+            got = usage.codex_windows(now)['five_hour']
+        self.assertEqual((got['pct'], got['seen_at'], got['resets_at']), (100, None, int(now + 3600)))
+
+
+    def test_latest_reset_is_kept_apart_from_the_highest_usage(self):
+        import time
+        from crosstalk import usage
+        from unittest import mock
+        now = time.time()
+        mk = lambda pct, reset: json.dumps({'type': 'event_msg', 'payload': {'type': 'token_count', 'rate_limits': {
+            'primary': {'used_percent': pct, 'window_minutes': 300, 'resets_at': int(reset)}}}})
+        f, g = self.dir / 'rollout-f.jsonl', self.dir / 'rollout-g.jsonl'
+        f.write_text(mk(100, now + 3600) + '\n' + mk(100, now + 3 * 3600) + '\n')          # both undated
+        g.write_text(mk(100, now + 5 * 3600) + '\n')
+        for x in (f, g):
+            usage._file_cache.pop(str(x), None)
+        self.assertEqual(usage._codex_file_state(str(f), now)[1]['five_hour']['resets_at'], int(now + 3 * 3600))
+        with mock.patch.object(usage.glob, 'glob', lambda p: [str(f), str(g)]):
+            got = usage.codex_windows(now)['five_hour']
+        self.assertEqual((got['pct'], got['resets_at'], got['seen_at']), (100, int(now + 5 * 3600), None))
+
+
+    def test_an_expired_undated_exhaustion_does_not_block_the_current_window(self):
+        import time
+        from crosstalk import usage
+        from unittest import mock
+        from datetime import datetime, timezone
+        now = time.time()
+        iso = lambda t: datetime.fromtimestamp(t, timezone.utc).isoformat().replace('+00:00', 'Z')
+        mk = lambda pct, ts, reset: json.dumps(dict({'type': 'event_msg', 'payload': {'type': 'token_count',
+                'rate_limits': {'primary': {'used_percent': pct, 'window_minutes': 300, 'resets_at': int(reset)}}}},
+                **({'timestamp': iso(ts)} if ts else {})))
+        a, b = self.dir / 'rollout-h.jsonl', self.dir / 'rollout-i.jsonl'
+        a.write_text(mk(100, None, now - 86400) + '\n')                  # undated, reset yesterday
+        b.write_text(mk(30, now - 60, now + 4 * 3600) + '\n' + mk(100, None, now - 3600) + '\n')
+        for x in (a, b):
+            usage._file_cache.pop(str(x), None)
+        with mock.patch.object(usage.glob, 'glob', lambda p: [str(a), str(b)]):
+            got = usage.codex_windows(now)['five_hour']
+        self.assertEqual((got['pct'], got['resets_at']), (30, int(now + 4 * 3600)))
+        self.assertFalse(usage.is_stale(got, now))
+
+
+    def test_an_expired_trusted_exhaustion_does_not_mark_the_current_window(self):
+        import time
+        from crosstalk import usage
+        from unittest import mock
+        from datetime import datetime, timezone
+        now = time.time()
+        iso = lambda t: datetime.fromtimestamp(t, timezone.utc).isoformat().replace('+00:00', 'Z')
+        mk = lambda pct, ts, reset: json.dumps(dict({'type': 'event_msg', 'payload': {'type': 'token_count',
+                'rate_limits': {'primary': {'used_percent': pct, 'window_minutes': 300, 'resets_at': int(reset)}}}},
+                **({'timestamp': iso(ts)} if ts else {})))
+        f = self.dir / 'rollout-j.jsonl'
+        f.write_text(mk(100, now - 7200, now - 60) + '\n' + mk(30, None, now + 4 * 3600) + '\n')
+        usage._file_cache.pop(str(f), None)
+        with mock.patch.object(usage.glob, 'glob', lambda p: [str(f)]):
+            got = usage.codex_windows(now)['five_hour']
+        self.assertEqual((got['pct'], got['resets_at'], got['seen_at']), (30, int(now + 4 * 3600), None))
+
+
 if __name__ == '__main__':
     unittest.main()

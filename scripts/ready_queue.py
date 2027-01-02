@@ -75,6 +75,7 @@ import argparse
 import contextlib
 import fcntl
 import json
+import math
 import os
 import re
 import shlex
@@ -233,9 +234,19 @@ def find(data, jid):
 
 # ---------- quota gate ----------
 
+def reserve(text):
+    """--min-left: a finite percentage from 0 to 100."""
+    v = float(text)
+    if not math.isfinite(v) or not 0 <= v <= 100:
+        raise argparse.ArgumentTypeError('must be a percentage from 0 to 100')
+    return v
+
+
 def quota_ok(snap, now=None, min_left=MIN_LEFT, stale=STALE):
     """(ok, reason) for Claude from a usage.snapshot() dict. Unknown never counts as capacity."""
     now = now or time.time()
+    if not isinstance(min_left, (int, float)) or not math.isfinite(min_left) or min_left < 0:
+        return False, f'invalid reserve {min_left!r}'
     if not isinstance(snap, dict):
         return False, 'usage unknown'
     h5, wk = snap.get('claude'), snap.get('claude_wk')
@@ -245,7 +256,7 @@ def quota_ok(snap, now=None, min_left=MIN_LEFT, stale=STALE):
         return False, '5h window exhausted'
     if not h5.get('resets_at') or h5['resets_at'] <= now:
         return False, '5h window expired or reset unknown'
-    if not h5.get('seen_at') or now - h5['seen_at'] > stale:
+    if not h5.get('seen_at') or now - h5['seen_at'] > stale or h5['seen_at'] > now + 60:
         return False, '5h data stale'
     left5 = 100.0 - float(h5['pct'])
     if left5 <= min_left:
@@ -254,8 +265,11 @@ def quota_ok(snap, now=None, min_left=MIN_LEFT, stale=STALE):
         return False, 'weekly window unknown'
     if not wk.get('resets_at') or wk['resets_at'] <= now:
         return False, 'weekly window expired or reset unknown'
-    if 100.0 - float(wk['pct']) <= 0:
-        return False, 'weekly 0% left'
+    if not wk.get('seen_at') or now - wk['seen_at'] > stale or wk['seen_at'] > now + 60:
+        return False, 'weekly data stale'
+    leftw = 100.0 - float(wk['pct'])
+    if leftw <= 0 or leftw <= min_left:
+        return False, f'weekly {leftw:.0f}% left (needs > {min_left:.0f}%)'
     return True, f'5h {left5:.0f}% left, weekly {100.0 - float(wk["pct"]):.0f}% left'
 
 
@@ -893,16 +907,25 @@ def guard():
         raise Refused('refusing to tick from inside a worker or coordinated run (no recursive delegation)')
 
 
-def quota_reset(snap, now):
-    """Known time the Claude gate can lift: the weekly reset when that window is used up, else the 5h
-    reset. None when unknown (never guessed)."""
+def dated(w, now):
+    """A reading whose own capture time can be trusted (finite, not ahead of this clock by more than 60 s)."""
+    t = w.get('seen_at')
+    return isinstance(t, (int, float)) and not isinstance(t, bool) and t == t and 0 < t <= now + 60
+
+
+def quota_reset(snap, now, min_left=MIN_LEFT):
+    """Known time the Claude gate can lift: the latest reset among the windows at or below the reserve (used up
+    or exhausted included), else the 5h reset. None when unknown (never guessed)."""
     if not isinstance(snap, dict):
         return None
     h5 = snap.get('claude') if isinstance(snap.get('claude'), dict) else {}
     wk = snap.get('claude_wk') if isinstance(snap.get('claude_wk'), dict) else {}
-    if wk.get('pct') is not None and 100.0 - float(wk['pct']) <= 0 and (wk.get('resets_at') or 0) > now:
-        return wk['resets_at']
-    if h5.get('pct') is not None and (h5.get('resets_at') or 0) > now:
+    holding = [w['resets_at'] for w in (h5, wk)
+               if w.get('pct') is not None and (w.get('resets_at') or 0) > now
+               and (w.get('exhausted') or (dated(w, now) and 100.0 - float(w['pct']) <= min_left))]
+    if holding:
+        return max(holding)                      # every blocking window must have reset
+    if h5.get('pct') is not None and (h5.get('resets_at') or 0) > now and (h5.get('exhausted') or dated(h5, now)):
         return h5['resets_at']
     return None
 
@@ -1001,7 +1024,7 @@ def _tick(q, data, snapshot, runner, binary, timeout, min_left, now, dry_run, co
     res['quota'] = why
     if not ok:
         res['reason'] = f'quota gate: {why}'
-        at = quota_reset(snap, now_)
+        at = quota_reset(snap, now_, min_left)
         res['next_eligible_at'] = at
         res['next_eligible'] = (f'Claude window resets at {hhmm(at)} (then tick again)' if at else
                                 'unknown: Claude usage unknown or stale; refresh usage, then tick')
@@ -1117,7 +1140,7 @@ def add_digest(q, data, job, output):
 
 # ---------- drain ----------
 
-def recover(q, snap, now):
+def recover(q, snap, now, min_left=MIN_LEFT):
     """Called with the queue lock held, so no tick is alive. Returns (data, notes).
     Direct workers that ended are settled. running -> uncertain (never replayed).
     Read-only research stopped by a confirmed Claude limit ->
@@ -1149,6 +1172,7 @@ def recover(q, snap, now):
         text = rep.read_text().partition('## Output')[2].strip()
         if len(text.splitlines()) != 1 or not text.startswith(LIMIT_TEXT):
             continue
+        reset = max(reset, quota_reset(snap, now, min_left) or 0)   # a weekly window at the reserve holds it too
         j.update(status='quota_wait', quota_retry=True, quota_report=str(rep), retry_after=reset + RETRY_BUFFER,
                  note='Read-only quota retry after reset and fresh capacity')
         notes.append(f'{j["id"]} waits for the Claude reset. Retry eligible {hhmm(reset + RETRY_BUFFER)}')
@@ -1229,12 +1253,13 @@ def quota_state(snap, now, min_left):
     if ok:
         return 'ok', why, None
     used = [w for w in ((snap or {}).get(k) for k in ('claude_wk', 'claude')) if isinstance(w, dict)
-            and (w.get('exhausted') or (w.get('pct') or 0) >= 100) and (w.get('resets_at') or 0) > now]
+            and (w.get('exhausted') or (dated(w, now) and (w.get('pct') or 0) >= 100))
+            and (w.get('resets_at') or 0) > now]
     if used:
-        at = max(w['resets_at'] for w in used)
+        at = max([w['resets_at'] for w in used] + [quota_reset(snap, now, min_left) or 0])   # every blocking window
         return 'quota', f'Claude limit reached, resets {hhmm(at)}', at
     if '% left' in why:
-        return 'quota', why, quota_reset(snap, now)
+        return 'quota', why, quota_reset(snap, now, min_left)
     return 'quota_unknown', why, None
 
 
@@ -1346,7 +1371,7 @@ def drain(q, snapshot=read_snapshot, refresh=None, notify=None, min_left=MIN_LEF
             t = env['t'] = clock()
             snap = env['snap'] = snapshot()
             with q.lock():
-                data, _notes = recover(q, snap, t)      # its notes are in the outbox, saved with the change
+                data, _notes = recover(q, snap, t, min_left)   # its notes are in the outbox, saved with the change
                 if notify:                       # without a callback alerts stay saved for a drain that has one
                     deliver(q, data, notify, snap, t, min_left, tried)
                     flush(q, data, say, attempted, began)
@@ -1644,10 +1669,10 @@ def main(argv=None):
     t = sub.add_parser('tick', help='run at most one ready job, then exit')
     t.add_argument('--dry-run', action='store_true')
     t.add_argument('--timeout', type=float, default=TIMEOUT)
-    t.add_argument('--min-left', type=float, default=MIN_LEFT)
+    t.add_argument('--min-left', type=reserve, default=MIN_LEFT)
     d = sub.add_parser('drain', help='run ready jobs one after another until none can start')
     d.add_argument('--timeout', type=float, default=TIMEOUT)
-    d.add_argument('--min-left', type=float, default=MIN_LEFT)
+    d.add_argument('--min-left', type=reserve, default=MIN_LEFT)
     args = ap.parse_args(argv)
     try:
         q = Queue(args.dir)

@@ -54,6 +54,7 @@ TAIL = 1_000_000      # bytes read from the end of a rollout
 FILES = 3             # newest rollouts searched
 TTL = 15              # seconds a snapshot is reused
 STALE = 600           # seconds without fresh data before a window is labelled stale
+CLOCK_SKEW = 60       # seconds a capture time may lie in the future before it is not trusted
 # Capacity policy, shared by orchestrate, wake, scout and the viewer (% LEFT, min of 5h and weekly).
 DELEGATE_BELOW = 40.0  # below this the lead conserves: it delegates execution instead of doing it
 SUCCESSOR_HEADROOM = 40.0  # known % left a CLI needs to take over from a low lead
@@ -85,6 +86,8 @@ def _epoch(v):
     if isinstance(v, bool) or v is None:
         return None
     if isinstance(v, (int, float)):
+        if v != v or v in (float('inf'), float('-inf')):     # NaN or infinite: no time at all
+            return None
         return float(v) / 1000 if v > 1e12 else float(v)
     try:
         return datetime.fromisoformat(str(v).replace('Z', '+00:00')).timestamp()
@@ -93,9 +96,10 @@ def _epoch(v):
 
 
 def _pct(v):
-    if isinstance(v, bool) or not isinstance(v, (int, float)):
+    """A used percentage; None for anything that is not one (NaN, negative), never read as free capacity."""
+    if isinstance(v, bool) or not isinstance(v, (int, float)) or v != v or v < 0:
         return None
-    return max(0.0, min(100.0, float(v)))
+    return min(100.0, float(v))
 
 
 def _valid(entry, now):
@@ -137,8 +141,44 @@ def _codex_from_line(raw):
     return _codex_windows_from_line(raw).get('five_hour')
 
 
-def _codex_file(path):
-    """Latest entry per window in one rollout file."""
+def _trusted(e, ahead):
+    return bool(e.get('seen_at')) and e['seen_at'] <= ahead
+
+
+def _codex_file_state(path, now=None):
+    """({window: latest trusted entry}, {windows whose newest event is undated or ahead of now + CLOCK_SKEW}).
+    The caller decides with both: a trusted reading is kept even when a later event cannot be placed in time,
+    so it can still outrank older readings elsewhere before the veto applies."""
+    now = now or time.time()
+    ahead = now + CLOCK_SKEW
+    good, bad = {}, {}
+    for k, es in _codex_events(path).items():
+        last = next((i for i in range(len(es) - 1, -1, -1) if _trusted(es[i], ahead)), None)
+        if last is not None:
+            good[k] = es[last]
+        after = es[last + 1:] if last is not None else es           # events that cannot be placed in time,
+        after = [e for e in after if not e.get('resets_at') or e['resets_at'] > now]   # of a window not yet reset
+        if after:                                # the highest usage and the latest reset they report, each on its own
+            bad[k] = _worst(after)
+    return good, bad
+
+
+def _worst(events):
+    """One entry with the highest usage and the latest reset any of `events` report (either may be None)."""
+    pcts = [e['pct'] for e in events if e.get('pct') is not None]
+    resets = [e['resets_at'] for e in events if e.get('resets_at')]
+    return dict(events[-1], pct=max(pcts) if pcts else None, resets_at=max(resets) if resets else None)
+
+
+def _codex_file(path, now=None):
+    """Latest entry per window in one rollout file; a window whose newest event is undated or in the future
+    is left out (fail closed)."""
+    good, bad = _codex_file_state(path, now)
+    return {k: e for k, e in good.items() if k not in bad}     # a window ending in junk is not known here
+
+
+def _codex_events(path):
+    """{window: [entries in file order]} from the tail of one rollout file (cached by file state)."""
     try:
         st = os.stat(path)
     except OSError:
@@ -153,7 +193,10 @@ def _codex_file(path):
             fh.seek(max(0, st.st_size - TAIL))
             for ln in fh:
                 if b'"rate_limits"' in ln and b'token_count' in ln:
-                    best.update(_codex_windows_from_line(ln))
+                    for k, e in _codex_windows_from_line(ln).items():
+                        # every event in the bounded tail is kept (undated ones make the window unknown), so no
+                        # run of junk can push the last trusted reading out
+                        best.setdefault(k, []).append(e)
     except OSError:
         return {}
     _file_cache[path] = (key, best)
@@ -165,11 +208,33 @@ def codex_windows(now=None):
     now = now or time.time()
     files = glob.glob(str(CODEX_HOME / 'sessions/*/*/*/rollout-*.jsonl'))
     files = sorted(files, key=lambda f: os.path.getmtime(f) if os.path.exists(f) else 0)[-FILES:]
-    per_file = [_codex_file(f) for f in files]
+    merged = codex_merge(files, now)
+    return {name: _valid(merged.get(name), now) for name in ('five_hour', 'seven_day')}
+
+
+def codex_merge(files, now=None):
+    """{window: newest trusted entry across rollout `files` (oldest mtime first)}, expired ones included.
+    When any of the files has events after its last trusted one that cannot be placed in time, the reading
+    stands but as
+    stale (seen_at None) and with the highest usage any of them report: used up stays used up, nothing reads
+    it as fresh. With no trusted reading at all, the worst such event stands, stale. Shared by doctor."""
+    now = now or time.time()
+    per_file = [_codex_file_state(f, now) for f in files]
     out = {}
     for name in ('five_hour', 'seven_day'):
-        found = [w[name] for w in per_file if w.get(name)]
-        out[name] = _valid(max(found, key=lambda e: e['seen_at']), now) if found else None
+        found = [(i, good[name]) for i, (good, _bad) in enumerate(per_file) if good.get(name)]
+        best = max(found, key=lambda ie: ie[1]['seen_at'])[1] if found else None
+        later = [bad[name] for _good, bad in per_file if name in bad]   # any file: modification times cannot
+                                                                           # order an event that has no time
+        if best and later and (best.get('resets_at') or 0) <= now:
+            best = None                          # its window is over: only the current events count below
+        if best and later:                       # highest usage and latest reset: used up never ends early
+            w = _worst([best] + later)
+            out[name] = dict(best, seen_at=None, pct=w['pct'], resets_at=w['resets_at'] or best.get('resets_at'))
+        elif best:
+            out[name] = best
+        elif later and _worst(later)['pct'] is not None:
+            out[name] = dict(_worst(later), seen_at=None)
     return out
 
 
@@ -222,13 +287,14 @@ def _read_claude_cache(path):
         return {}
     if not isinstance(d, dict):
         return {}
-    top = _epoch(d.get('captured_at')) or 0.0
+    per_window = 'version' in d          # only the old, unversioned format shares one top-level time
+    top = None if per_window else (_epoch(d.get('captured_at')) or None)
     out = {}
     for name in ('five_hour', 'seven_day'):
         b = d.get(name)
         e = _claude_block(b)
         if e:
-            e.update(seen_at=_epoch(b.get('captured_at')) or top, source=str(path))
+            e.update(seen_at=_epoch(b.get('captured_at')) or top, source=str(path))   # readers check it against now
             out[name] = e
     return out
 
@@ -241,14 +307,37 @@ def save_claude(entries, path=None, now=None):
         entries = {'five_hour': entries}
     now = now or time.time()
     path = Path(path or claude_cache_path())
+    path.parent.mkdir(parents=True, exist_ok=True)
+    import fcntl
+    lk = os.open(str(path.parent / f'.{path.name}.lock'),          # one lock per cache file (and user)
+                 os.O_RDWR | os.O_CREAT | getattr(os, 'O_NOFOLLOW', 0) | getattr(os, 'O_CLOEXEC', 0), 0o600)
+    try:
+        fcntl.flock(lk, fcntl.LOCK_EX)          # concurrent sessions merge one at a time
+        return _save_claude_locked(entries, path, now)
+    finally:
+        os.close(lk)
+
+
+def _save_claude_locked(entries, path, now):
     merged = {k: v for k, v in _read_claude_cache(path).items() if _valid(v, now)}
     for name, e in (entries or {}).items():
         if name in ('five_hour', 'seven_day') and e and e.get('pct') is not None and e.get('resets_at'):
+            old = merged.get(name)
+            if old and _trusted(old, now + CLOCK_SKEW) and float(old['pct']) > float(e['pct']):
+                continue                        # `old` is unexpired (filtered above) and trusted: its window is still
+                                                # running, a new one cannot start before it resets, and usage only
+                                                # grows within a window, so a lower reading is older news
+            if old and _trusted(old, now + CLOCK_SKEW) and float(old['pct']) == float(e['pct']):
+                if float(old['resets_at']) != float(e['resets_at']):
+                    continue                    # same percentage, another reset: which is right is not known, so
+                                                # neither reset nor capture time moves (a fresher time paired with
+                                                # a reset it did not report could end a confirmed limit early)
+                                                # else: the very same reading again, only fresher
             merged[name] = dict(e, seen_at=now)
     if not merged:
         return {}
-    data = {name: dict(used_percentage=e['pct'], resets_at=e['resets_at'], captured_at=e.get('seen_at') or now)
-            for name, e in merged.items()}
+    data = {name: dict(used_percentage=e['pct'], resets_at=e['resets_at'], captured_at=e.get('seen_at'))
+            for name, e in merged.items()}                  # an undated window stays undated
     data.update(captured_at=now, source='claude-code statusline', version=2)
     path.parent.mkdir(parents=True, exist_ok=True)
     fd, tmp = tempfile.mkstemp(prefix='.claude-usage.', suffix='.tmp', dir=str(path.parent))
@@ -282,7 +371,13 @@ def claude_windows(now=None, path=None):
     else:
         raw = _read_claude_cache(path)
         _file_cache[str(path)] = (key, raw)
-    return {name: _valid(raw.get(name), now) for name in ('five_hour', 'seven_day')}
+    out = {}
+    for name in ('five_hour', 'seven_day'):
+        e = _valid(raw.get(name), now)
+        if e and e.get('seen_at') and e['seen_at'] > now + CLOCK_SKEW:
+            e = dict(e, seen_at=None)            # ahead of the caller's clock (cached or not): time unknown
+        out[name] = e
+    return out
 
 
 def claude_5h(now=None, path=None):
@@ -534,9 +629,13 @@ def left(entry):
 
 def is_stale(entry, now=None):
     """True when the entry was captured more than STALE seconds ago. Overrides are never stale."""
-    if not entry or entry.get('exhausted') or not entry.get('seen_at'):
+    if not entry or entry.get('exhausted'):
         return False
-    return (now or time.time()) - entry['seen_at'] > STALE
+    now = now or time.time()
+    seen = entry.get('seen_at')
+    if not seen or seen > now + CLOCK_SKEW:     # unknown or future capture time: not fresh
+        return True
+    return now - seen > STALE
 
 
 def reset_text(entry, weekly=False):

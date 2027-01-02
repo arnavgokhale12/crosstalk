@@ -173,12 +173,15 @@ class TestQueue(Base):
 
 class TestQuota(Base):
     def test_gate(self):
-        ok = [snap(), snap(h5=11), snap(wk=1)]
+        ok = [snap(), snap(h5=11), snap(wk=11)]
         bad = {'unknown 5h': snap(h5=None), 'unknown wk': snap(wk=None), 'all unknown': None,
                'expired 5h': snap(h5=win(80, reset_in=-1)), 'stale 5h': snap(h5=win(80, age=601)),
                'no seen_at': snap(h5={'pct': 20, 'resets_at': NOW + 60}),
                'exhausted': snap(h5=win(80, exhausted=True)), 'low 5h': snap(h5=10),
-               'zero wk': snap(wk=0), 'expired wk': snap(wk=win(50, reset_in=-1))}
+               'zero wk': snap(wk=0), 'expired wk': snap(wk=win(50, reset_in=-1)),
+               'low wk': snap(wk=10), 'stale wk': snap(wk=win(50, age=601, reset_in=86400)),
+               'no seen_at wk': snap(wk={'pct': 20, 'resets_at': NOW + 86400}),
+               'future 5h': snap(h5=win(80, age=-3600)), 'future wk': snap(wk=win(50, age=-3600, reset_in=86400))}
         for s in ok:
             self.assertTrue(rq.quota_ok(s, now=NOW)[0], s)
         for name, s in bad.items():
@@ -767,6 +770,31 @@ class TestDrain(EditBase):
         r = self.drain(snapshot=lambda: live[0], runner=run)       # limited again: no second automatic retry
         self.assertEqual((r['state'], self.jobs()['r']['status']), ('blocked', 'failed'))
         self.assertEqual(len(self.calls), 2)
+
+    def test_quota_retry_waits_for_a_used_up_weekly_window(self):
+        rq.add_job(self.q, 'r', 'g', self.work, ready=True)
+        hit = self.runner(code=1, out=rq.LIMIT_TEXT + ' resets 3am')
+        both = snap(h5=win(0, exhausted=True), wk=win(0, reset_in=86400))   # weekly used up for a day
+        live = [snap()]
+
+        def run(*a):
+            live[0] = both
+            return hit(*a)
+        self.drain(snapshot=lambda: live[0], runner=run)
+        self.assertEqual(self.jobs()['r']['status'], 'quota_wait')
+        self.assertEqual(self.jobs()['r']['retry_after'], NOW + 86400 + rq.RETRY_BUFFER)
+
+    def test_quota_retry_uses_the_configured_reserve(self):
+        rq.add_job(self.q, 'r', 'g', self.work, ready=True)
+        hit = self.runner(code=1, out=rq.LIMIT_TEXT + ' resets 3am')
+        both = snap(h5=win(0, exhausted=True), wk=win(15, reset_in=86400))   # 15% weekly, under a 20% reserve
+        live = [snap()]
+
+        def run(*a):
+            live[0] = both
+            return hit(*a)
+        self.drain(snapshot=lambda: live[0], runner=run, min_left=20)
+        self.assertEqual(self.jobs()['r']['retry_after'], NOW + 86400 + rq.RETRY_BUFFER)
 
     def test_edit_is_never_put_in_quota_wait(self):
         self.add_edit('a')

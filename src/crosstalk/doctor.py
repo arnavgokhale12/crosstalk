@@ -81,6 +81,11 @@ def quota(agent, window, entry, now, source, note='', state=None, need_reset=Tru
         r['left_pct'] = round(100.0 - pct, 2)
         r['state'] = 'exhausted' if pct >= 100 else 'stale' if stale else 'ok'
         r['level'] = 'ok' if r['state'] == 'ok' else 'warn'
+        if r['level'] == 'ok' and r['left_pct'] <= usage.WARN_LEFT:     # the same lines coordinated runs use
+            r['level'] = 'warn'
+            notes.append(f'at or below the {usage.PROTECT_LEFT:g}% protect line: coordinated runs pause'
+                         if r['left_pct'] <= usage.PROTECT_LEFT else
+                         f'at or below the {usage.WARN_LEFT:g}% warn line: a run hands over the lead')
     r['note'] = '; '.join(notes)
     return r
 
@@ -96,11 +101,7 @@ def codex_raw():
     newest = [f for _, f in sorted(files)[-usage.FILES:]]
     if not newest:
         return {}, 'no Codex rollout files'
-    out = {}
-    for f in newest:
-        for name, e in usage._codex_file(f).items():
-            if name not in out or e['seen_at'] > out[name]['seen_at']:
-                out[name] = e
+    out = usage.codex_merge(newest)              # the same readings and veto as every other reader
     bad = sum(not os.access(f, os.R_OK) for f in newest)
     return out, f'{bad} of the newest {len(newest)} rollout files unreadable' if bad else ''
 
@@ -126,8 +127,9 @@ def claude_raw():
     for name in WINDOWS:
         b = d.get(name)
         if isinstance(b, dict):
-            out[name] = dict(usage._claude_block(b),
-                             seen_at=usage._epoch(b.get('captured_at')) or usage._epoch(d.get('captured_at')))
+            per_window = 'version' in d          # as usage reads it: only unversioned files share one time
+            top = None if per_window else usage._epoch(d.get('captured_at'))
+            out[name] = dict(usage._claude_block(b), seen_at=usage._epoch(b.get('captured_at')) or top)
         elif b is not None:
             states[name] = 'malformed'
     return out, states, ''

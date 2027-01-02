@@ -79,7 +79,7 @@ class CodexTests(unittest.TestCase):
 
     def test_newest_event_wins_across_files(self):
         old = self.write('rollout-a.jsonl', [token_line({'used_percent': 80, 'window_minutes': 300, 'resets_at': NOW + 9},
-                                                        ts='2027-01-15T09:00:00Z')])
+                                                        ts='2027-01-15T07:30:00Z')])
         self.write('rollout-b.jsonl', [token_line({'used_percent': 20, 'window_minutes': 300, 'resets_at': NOW + 9},
                                                   ts='2027-01-15T07:00:00Z')])
         os.utime(old, (NOW, NOW))
@@ -189,9 +189,11 @@ class ClaudeTests(unittest.TestCase):
 class RenderTests(unittest.TestCase):
     SNAP = {'codex': {'pct': 30.0, 'resets_at': NOW + 3600}, 'claude': None,
             'codex_wk': {'pct': 73.0, 'resets_at': NOW + 4 * 86400}, 'claude_wk': None}
-    FULL = {'codex': {'pct': 30.0, 'resets_at': NOW + 3600}, 'claude': {'pct': 42.0, 'resets_at': NOW + 7200},
-            'codex_wk': {'pct': 73.0, 'resets_at': NOW + 4 * 86400},
-            'claude_wk': {'pct': 10.0, 'resets_at': NOW + 2 * 86400}}
+    _SEEN = __import__('time').time()          # overlay() reads the real clock: a fresh capture time
+    FULL = {'codex': {'pct': 30.0, 'resets_at': NOW + 3600, 'seen_at': _SEEN},
+            'claude': {'pct': 42.0, 'resets_at': NOW + 7200, 'seen_at': _SEEN},
+            'codex_wk': {'pct': 73.0, 'resets_at': NOW + 4 * 86400, 'seen_at': _SEEN},
+            'claude_wk': {'pct': 10.0, 'resets_at': NOW + 2 * 86400, 'seen_at': _SEEN}}
 
     def head(self):
         title = '\x1b[1mcrosstalk\x1b[0m  \x1b[2m○\x1b[0m You  ● Codex  ● Claude   \x1b[2mCodex last input 12k\x1b[0m'
@@ -411,7 +413,10 @@ class StaleTests(unittest.TestCase):
     def test_label_after_ten_minutes(self):
         self.assertFalse(usage.is_stale(self.entry(599), NOW))
         self.assertTrue(usage.is_stale(self.entry(601), NOW))
-        self.assertFalse(usage.is_stale({'pct': 1, 'resets_at': NOW + 9}, NOW))   # no capture time: no claim
+        self.assertTrue(usage.is_stale({'pct': 1, 'resets_at': NOW + 9}, NOW))    # no capture time: not fresh
+        self.assertTrue(usage.is_stale(self.entry(-3600), NOW))                     # stamped an hour ahead
+        self.assertFalse(usage.is_stale(self.entry(-30), NOW))                      # small clock skew is fine
+        self.assertFalse(usage.is_stale({'pct': 100, 'resets_at': NOW + 9, 'exhausted': True}, NOW))
 
     def test_header_keeps_percentage_and_narrow_keeps_label(self):
         snap = {'codex': self.entry(30), 'claude': self.entry(1200)}
