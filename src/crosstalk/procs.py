@@ -48,6 +48,11 @@ def shielded():
     return _Deferred(redeliver=False)
 
 
+def deferring():
+    """Hold Ctrl-C, SIGTERM and SIGHUP over a short critical write, then deliver the first one after it."""
+    return _Deferred(redeliver=True)
+
+
 def kill_all():
     """Stop: refuse every later start and kill every registered process group. Any thread, any number of
     times. -> how many groups were running."""

@@ -248,9 +248,11 @@ class Rearm(tw.Base):
             self.state(wake=True)
             return 2
         self.go(fire=fire)
-        self.assertEqual(len(self.fired), 1)
-        j = self.job()
-        self.assertEqual((j['rearms'], j['status']), (1, 'skipped'))
+        # still out at the re-armed target: not fired then, but re-armed again for the next reset (review
+        # P18), within the same re-arm limit
+        self.assertTrue(any('both CLIs still out' in l for l in self.out))
+        self.assertEqual(len(self.fired), 2)
+        self.assertEqual(self.job()['rearms'], w.MAX_REARMS)
 
     def test_cancel_file_stops_rearm(self):
         def fire(p):

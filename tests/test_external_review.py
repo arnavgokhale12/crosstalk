@@ -2062,5 +2062,533 @@ class QuotaFreshnessReview5(unittest.TestCase):
         self.assertEqual((got['pct'], got['resets_at'], got['seen_at']), (30, int(now + 4 * 3600), None))
 
 
+
+class WakeScheduling(unittest.TestCase):
+    """P18: strict durations and expiry, structured pause kind, cancel during a fired run, re-arm after a skip,
+    a slow background start, bounded log."""
+
+    def test_durations_need_a_unit_for_every_number(self):
+        from crosstalk import wake
+        self.assertEqual(wake.parse_in('1h30m'), 5400)
+        self.assertEqual(wake.parse_in(' 45m '), 2700)
+        self.assertEqual(wake.parse_in('1.5h'), 5400)
+        for bad in ('1h30', '30', 'h', '1x', '0m', '10d', '1h 30', '-5m', '', 'nan'):
+            with self.assertRaises(wake.Refused, msg=bad):
+                wake.parse_in(bad)
+
+    def test_expire_must_be_sane(self):
+        import io
+        from contextlib import redirect_stderr
+        from crosstalk import wake
+        for bad in ('nan', '-1', '0', 'inf', '100000'):
+            with redirect_stderr(io.StringIO()) as err:
+                self.assertEqual(wake.main(['--expire', bad, '--dry-run', '--project', '/nonexistent']), 1)
+            self.assertIn('--expire', err.getvalue())
+
+    def test_pause_kind_is_structured(self):
+        from crosstalk import orchestrate as o
+        self.assertEqual(o.pause_kind(o.CAPACITY_NEXT), 'capacity')
+        self.assertEqual(o.pause_kind('inspect the working tree, then `crosstalk resume`'), 'other')
+
+    def checkpoint(self, d, **st):
+        import os
+        from unittest import mock
+        from crosstalk import wake
+        proj = Path(d) / 'p'
+        proj.mkdir(exist_ok=True)
+        p = wake.paths(proj)
+        p['dir'].mkdir(parents=True, exist_ok=True)
+        base = dict(status='paused', steps=[dict(id=1, title='t', state='pending')], pause_reason='quota', next='x')
+        base.update(st)
+        p['state'].write_text(json.dumps(base))
+        return proj
+
+    def test_wake_reads_the_pause_kind(self):
+        import os
+        import tempfile
+        from unittest import mock
+        from crosstalk import wake
+        with tempfile.TemporaryDirectory() as d, mock.patch.dict(os.environ, CROSSTALK_STATE_DIR=d + '/st'):
+            proj = self.checkpoint(d, pause_reason='usage limit reached', pause_kind='other')
+            with self.assertRaises(wake.Refused):                 # text says quota, the kind says otherwise
+                wake.check_checkpoint(proj)
+            proj = self.checkpoint(d, pause_reason='nothing can run (step 1: no CLI)', pause_kind='capacity')
+            wake.check_checkpoint(proj)
+            proj = self.checkpoint(d, pause_reason='usage limit reached')          # older checkpoint: text
+            wake.check_checkpoint(proj)
+            proj = self.checkpoint(d, pause_reason='step 2 BLOCKED', pause_kind='capacity')
+            with self.assertRaises(wake.Refused):                 # unsafe words still refuse
+                wake.check_checkpoint(proj)
+
+    def test_cancel_reaches_a_fired_job(self):
+        import io
+        import os
+        import tempfile
+        from unittest import mock
+        from crosstalk import locks, wake
+        with tempfile.TemporaryDirectory() as d, mock.patch.dict(os.environ, CROSSTALK_STATE_DIR=d + '/st'):
+            proj = self.checkpoint(d)
+            p = wake.paths(proj)
+            wake.write_json(p['job'], dict(id='j', status='fired', target=0, expires=0, pid=os.getpid()))
+            out = []
+            self.assertEqual(wake.cancel(proj, out=out.append), 1)         # no live process: nothing to do
+            self.assertFalse(p['cancel'].exists())
+            with locks.FileLock(p['lock']):
+                self.assertEqual(wake.cancel(proj, out=out.append), 0)
+            self.assertTrue(p['cancel'].exists())
+            self.assertIn('no further wake', out[-1])
+            self.assertIn('Ctrl-C', out[-1])
+            wake.write_json(p['job'], dict(id='j', status='fired', target=0, expires=0, background=True,
+                                           pid=os.getpid()))
+            with locks.FileLock(p['lock']):
+                self.assertEqual(wake.cancel(proj, out=out.append), 0)
+            self.assertIn(f'kill {os.getpid()}', out[-1])              # detached: no terminal to Ctrl-C
+            wake.clear_cancel(p)
+            wake.write_json(p['job'], dict(id='j', status='fired', target=0, expires=0, background=True,
+                                           pid=os.getpid() + 1))        # another process holds the lock now
+            with locks.FileLock(p['lock']):
+                self.assertEqual(wake.cancel(proj, out=out.append), 1)
+            self.assertFalse(p['cancel'].exists())
+            self.assertIn('changed while cancelling', out[-1])
+
+    def test_skipped_run_armed_wake_re_arms(self):
+        import os
+        import tempfile
+        from unittest import mock
+        from crosstalk import wake
+        with tempfile.TemporaryDirectory() as d, mock.patch.dict(os.environ, CROSSTALK_STATE_DIR=d + '/st'):
+            proj = self.checkpoint(d)
+            p = wake.paths(proj)
+            calls = []
+
+            def rearm(project, job, p_, out, clock, snap_fn, cancelled=False, expect_sha=None):
+                calls.append((job['id'], expect_sha == sha))
+                return None
+            _, sha = wake.check_checkpoint(proj)
+            wake.write_json(p['job'], dict(id='j1', status='waiting', target=0, expires=10 ** 11, auto=True,
+                                           checkpoint_sha=sha, source='t'))
+            out = lambda s: None
+            with mock.patch.object(wake, 'rearm', rearm), \
+                    mock.patch.object(wake, 'readiness', lambda *a: {'codex': (None, 'x', True),
+                                                                     'claude': (None, 'x', True)}):
+                self.assertEqual(wake.execute_job(proj, out=out, clock=lambda: 1000.0, sleep=lambda s: None,
+                                                  fire=lambda p: 0, snap_fn=lambda: {}, tick=0), 1)
+            self.assertEqual(calls, [('j1', True)])            # for exactly the checkpoint it checked
+            self.assertEqual(wake.read_json(p['job'])['status'], 'skipped')
+
+    def test_log_is_bounded(self):
+        import os
+        import tempfile
+        from unittest import mock
+        from crosstalk import wake
+        with tempfile.TemporaryDirectory() as d:
+            log = Path(d) / 'wake.log'
+            log.write_bytes(b'x' * (wake.LOG_MAX + 1))
+            p = dict(log=log, job=Path(d) / 'job.json', lock_fd=None)
+            with mock.patch.object(wake.subprocess, 'Popen') as pop:
+                pop.return_value.pid = 4242
+                wake.spawn_child(Path(d), p)
+            self.assertTrue(Path(str(log) + '.1').exists())
+            self.assertLess(log.stat().st_size, 10)
+
+
+
+class WakeSchedulingReview(unittest.TestCase):
+    """Codex review of P18: a skipped wake keeps its checkpoint, a cancel always stops a re-arm, a failure that
+    needs a person outranks a capacity halt, a signal leaves no 'waiting' job behind."""
+
+    setUp = lambda self: None
+    checkpoint = WakeScheduling.checkpoint
+
+    def test_skipped_wake_never_adopts_a_replacement_checkpoint(self):
+        import os
+        import tempfile
+        from unittest import mock
+        from crosstalk import wake
+        with tempfile.TemporaryDirectory() as d, mock.patch.dict(os.environ, CROSSTALK_STATE_DIR=d + '/st'):
+            proj = self.checkpoint(d, wake=True)
+            p = wake.paths(proj)
+            job = dict(id='j', auto=True, rearms=0, target=1000.0, expires=2000.0)
+            wake.write_json(p['job'], job)
+            out = []
+            self.assertIsNone(wake.rearm(proj, job, p, out.append, lambda: 1000.0, lambda: {}, expect_sha='0' * 64))
+            self.assertIn('changed', wake.read_json(p['job'])['rearm'])
+
+    def test_cancel_arriving_before_the_rearm_decision_stops_it(self):
+        import os
+        import tempfile
+        from unittest import mock
+        from crosstalk import wake
+        with tempfile.TemporaryDirectory() as d, mock.patch.dict(os.environ, CROSSTALK_STATE_DIR=d + '/st'):
+            proj = self.checkpoint(d)
+            p = wake.paths(proj)
+            _, sha = wake.check_checkpoint(proj)
+            wake.write_json(p['job'], dict(id='j1', status='waiting', target=0, expires=10 ** 11, auto=True,
+                                           checkpoint_sha=sha, source='t'))
+            seen = []
+
+            def fire(project):
+                return 2
+
+            real_finish = wake.finish
+
+            def finish(p_, job, status, note='', keep_cancel=False, **kw):
+                if status == 'finished':
+                    p_['cancel'].touch()                 # cancel lands between the run's end and the decision
+                return real_finish(p_, job, status, note, keep_cancel=keep_cancel, **kw)
+
+            def rearm(project, job, p_, *a, **k):
+                seen.append(p_['cancel'].exists())
+                return None
+            with mock.patch.object(wake, 'finish', finish), mock.patch.object(wake, 'rearm', rearm), \
+                    mock.patch.object(wake, 'readiness', lambda *a: {'codex': (0, 'x', False),
+                                                                     'claude': (0, 'x', False)}):
+                wake.execute_job(proj, out=lambda s: None, clock=lambda: 1000.0, sleep=lambda s: None, fire=fire,
+                                 snap_fn=lambda: {}, tick=0)
+            self.assertEqual(seen, [True])                   # the decision saw the cancel
+            self.assertFalse(p['cancel'].exists())           # and it was cleared afterwards
+
+    def test_failure_outranks_a_capacity_halt(self):
+        import test_orchestrate as to
+        b = to.Base('run')
+        b.setUp()
+        self.addCleanup(b.doCleanups)
+        c = b.coord()
+        c.halt = None
+        c.stop('claude step 1 failed (quota limit)', 'fix the cause', kind='capacity')
+        c.stop('codex step 2 reply lacks SUMMARY', 'check the step')
+        self.assertEqual(c.halt[2], None)
+        self.assertIn('SUMMARY', c.halt[0])
+        c.stop('another quota stop', 'x', kind='capacity')     # never back to capacity
+        self.assertIn('SUMMARY', c.halt[0])
+
+    def test_signal_outside_the_wait_marks_the_job(self):
+        import os
+        import tempfile
+        from unittest import mock
+        from crosstalk import locks, wake
+        with tempfile.TemporaryDirectory() as d, mock.patch.dict(os.environ, CROSSTALK_STATE_DIR=d + '/st'):
+            os.environ.pop('CROSSTALK_RUN_DEPTH', None)
+            proj = self.checkpoint(d)
+            p = wake.paths(proj)
+            wake.write_json(p['job'], dict(id='j', status='waiting', project=str(proj.resolve()), target=0,
+                                           expires=0))
+            held = locks.FileLock(p['lock']).acquire()       # as the parent hands it over
+            fd = held.fd
+            with mock.patch.dict(os.environ, {wake.JOB_ENV: str(p['job']), wake.LOCK_FD_ENV: str(fd)}), \
+                    mock.patch.object(wake.signal, 'signal', lambda *a: None), \
+                    mock.patch.object(wake, 'execute_job', side_effect=KeyboardInterrupt), \
+                    mock.patch.object(wake, 'say', lambda s: None):
+                self.assertEqual(wake.child_main(), 1)
+            self.assertEqual(wake.read_json(p['job'])['status'], 'cancelled')
+
+
+
+class WakeSchedulingReview2(unittest.TestCase):
+    """Codex second review of P18: a fired wake re-arms only for its own run's checkpoint; cancel reaches a
+    process deciding a re-arm; Ctrl-C while checking leaves no 'waiting' job."""
+
+    checkpoint = WakeScheduling.checkpoint
+
+    def env(self):
+        import os
+        import tempfile
+        from unittest import mock
+        d = tempfile.TemporaryDirectory()
+        self.addCleanup(d.cleanup)
+        m = mock.patch.dict(os.environ, CROSSTALK_STATE_DIR=d.name + '/st')
+        m.start()
+        self.addCleanup(m.stop)
+        return d.name
+
+    def armed(self, d):
+        from crosstalk import wake
+        proj = self.checkpoint(d, wake=True)
+        p = wake.paths(proj)
+        _, sha = wake.check_checkpoint(proj)
+        wake.write_json(p['job'], dict(id='j1', status='waiting', target=0, expires=10 ** 11, auto=True,
+                                       checkpoint_sha=sha, source='t'))
+        return proj, p
+
+    def run_fired(self, proj, saved):
+        import hashlib
+        import time
+        from unittest import mock
+        from crosstalk import orchestrate as o
+        from crosstalk import wake
+        p = wake.paths(proj)
+        seen = []
+
+        def fake_fire(project):
+            if saved:
+                o.LAST_SAVED[str(p['state'])] = (hashlib.sha256(p['state'].read_bytes()).hexdigest(), time.time())
+            p['state'].write_text(p['state'].read_text().replace('"quota"', '"usage limit (replaced)"'))   # another run
+            return 2
+
+        def rearm(project, job, p_, *a, expect_sha=None, refuse=None, **k):
+            seen.append(refuse or expect_sha)
+            return None
+        with mock.patch.object(wake, 'default_fire', fake_fire), mock.patch.object(wake, 'rearm', rearm), \
+                mock.patch.object(wake, 'readiness', lambda *a: {'codex': (0, 'x', False), 'claude': (0, 'x', False)}):
+            wake.execute_job(proj, out=lambda s: None, clock=lambda: 1000.0, sleep=lambda s: None,
+                             fire=wake.default_fire, snap_fn=lambda: {}, tick=0)
+        return seen
+
+    def test_fired_wake_rearms_only_for_its_own_runs_checkpoint(self):
+        import hashlib
+        from crosstalk import wake
+        d = self.env()
+        proj, p = self.armed(d)
+        before = hashlib.sha256(p['state'].read_bytes()).hexdigest()
+        self.assertEqual(self.run_fired(proj, saved=True), [before])     # what the resumed run saved, not the
+        proj, p = self.armed(d)                                          # replacement written after it
+        self.assertEqual(self.run_fired(proj, saved=False), ['the resumed run saved no checkpoint of its own'])
+
+    def test_real_rearm_refuses_a_replaced_checkpoint_after_firing(self):
+        import hashlib
+        import time
+        from unittest import mock
+        from crosstalk import orchestrate as o
+        from crosstalk import wake
+        d = self.env()
+        proj, p = self.armed(d)
+
+        def fake_fire(project):
+            o.LAST_SAVED[str(p['state'])] = (hashlib.sha256(p['state'].read_bytes()).hexdigest(), time.time())
+            p['state'].write_text(p['state'].read_text().replace('"quota"', '"usage limit (replaced)"'))
+            return 2
+        with mock.patch.object(wake, 'default_fire', fake_fire), \
+                mock.patch.object(wake, 'readiness', lambda *a: {'codex': (0, 'x', False), 'claude': (0, 'x', False)}):
+            wake.execute_job(proj, out=lambda s: None, clock=lambda: 1000.0, sleep=lambda s: None,
+                             fire=wake.default_fire, snap_fn=lambda: {}, tick=0)
+        self.assertIn('changed', wake.read_json(p['job'])['rearm'])
+
+    def test_cancel_reaches_a_process_deciding_a_rearm(self):
+        import os
+        from crosstalk import locks, wake
+        d = self.env()
+        proj, p = self.armed(d)
+        for status in ('finished', 'skipped'):
+            j = wake.read_json(p['job'])
+            j.update(status=status, pid=os.getpid())
+            wake.write_json(p['job'], j)
+            wake.clear_cancel(p)
+            out = []
+            self.assertEqual(wake.cancel(proj, out=out.append), 1)            # nobody alive: nothing to do
+            with locks.FileLock(p['lock']):
+                self.assertEqual(wake.cancel(proj, out=out.append), 0)
+            self.assertTrue(p['cancel'].exists())
+            self.assertIn('no further wake', out[-1])
+
+    def test_ctrl_c_while_checking_marks_the_job_cancelled(self):
+        from unittest import mock
+        from crosstalk import wake
+        d = self.env()
+        proj, p = self.armed(d)
+        with mock.patch.object(wake, 'check_checkpoint', side_effect=KeyboardInterrupt):
+            self.assertEqual(wake.execute_job(proj, out=lambda s: None, clock=lambda: 1000.0, sleep=lambda s: None,
+                                              fire=lambda p: 0, snap_fn=lambda: {}, tick=0), 0)
+        self.assertEqual(wake.read_json(p['job'])['status'], 'cancelled')
+
+
+    def test_cancel_never_overwrites_a_job_that_just_finished(self):
+        from unittest import mock
+        from crosstalk import wake
+        d = self.env()
+        proj, p = self.armed(d)
+        real = wake.read_json
+        calls = {'n': 0}
+
+        def read(path):                              # the job finishes between cancel's first read and the lock
+            calls['n'] += 1
+            if calls['n'] == 2 and path == p['job']:
+                j = real(path)
+                j['status'] = 'finished'
+                wake.write_json(path, j)
+            return real(path)
+        with mock.patch.object(wake, 'read_json', read):
+            self.assertEqual(wake.cancel(proj, out=lambda s: None), 1)
+        self.assertEqual(wake.read_json(p['job'])['status'], 'finished')
+
+    def test_interrupt_right_after_marking_fired_is_a_cancel(self):
+        from unittest import mock
+        from crosstalk import wake
+        d = self.env()
+        proj, p = self.armed(d)
+        said = []
+
+        def out(s):
+            said.append(s)
+            if s.startswith('firing once'):
+                raise KeyboardInterrupt
+        fired = []
+        with mock.patch.object(wake, 'readiness', lambda *a: {'codex': (0, 'x', False), 'claude': (0, 'x', False)}):
+            self.assertEqual(wake.execute_job(proj, out=out, clock=lambda: 1000.0, sleep=lambda s: None,
+                                              fire=lambda pr: fired.append(1) or 0, snap_fn=lambda: {}, tick=0), 0)
+        self.assertEqual((fired, wake.read_json(p['job'])['status']), ([], 'cancelled'))
+
+
+    def test_interrupt_during_the_finished_write_lands_after_it(self):
+        import os
+        import signal
+        from unittest import mock
+        from crosstalk import wake
+        d = self.env()
+        proj, p = self.armed(d)
+        old = signal.signal(signal.SIGINT, signal.default_int_handler)
+        self.addCleanup(signal.signal, signal.SIGINT, old)
+        real = wake.write_json
+
+        def write(path, obj):
+            if obj.get('status') == 'finished':
+                os.kill(os.getpid(), signal.SIGINT)         # Ctrl-C in the middle of the final write
+            return real(path, obj)
+        with mock.patch.object(wake, 'write_json', write), \
+                mock.patch.object(wake, 'readiness', lambda *a: {'codex': (0, 'x', False), 'claude': (0, 'x', False)}):
+            with self.assertRaises(KeyboardInterrupt):
+                wake.execute_job(proj, out=lambda s: None, clock=lambda: 1000.0, sleep=lambda s: None,
+                                 fire=lambda pr: 0, snap_fn=lambda: {}, tick=0)
+        self.assertEqual(wake.read_json(p['job'])['status'], 'finished')
+
+
+    def test_no_installed_cli_is_not_a_capacity_pause(self):
+        from crosstalk import orchestrate as o
+        self.assertEqual(o.capacity_kind({'codex': {'status': 'missing'}, 'claude': {'status': 'missing'}}), 'other')
+        self.assertEqual(o.capacity_kind({'codex': {'status': 'missing'}, 'claude': {'status': 'exhausted'}}),
+                         'capacity')
+        import test_orchestrate as to
+        b = to.Base('run')
+        b.setUp()
+        self.addCleanup(b.doCleanups)
+        b.installed = set()                               # neither CLI on PATH
+        c = b.coord()
+        self.assertEqual(c.start('goal', wake=True), 2)
+        self.assertEqual(o.load_state(b.project).get('pause_kind'), 'other')
+
+    def test_pause_kind_is_cleared_with_the_pause(self):
+        import test_orchestrate as to
+        from crosstalk import orchestrate as o
+        b = to.Base('run')
+        b.setUp()
+        self.addCleanup(b.doCleanups)
+        self.assertEqual(b.coord().start('goal'), 0, b.lines)
+        self.assertIsNone(o.load_state(b.project).get('pause_kind'))
+
+
+    def test_a_cancel_names_its_job(self):
+        import os
+        from crosstalk import locks, wake
+        d = self.env()
+        proj, p = self.armed(d)
+        old = dict(id='old', status='finished', pid=os.getpid())
+        wake.write_json(p['job'], old)
+        with locks.FileLock(p['lock']):
+            self.assertEqual(wake.cancel(proj, out=lambda s: None), 0)
+        self.assertEqual(p['cancel'].read_text(), 'old\n')
+        self.assertTrue(wake.cancel_requested(p, old))
+        self.assertTrue(wake.cancel_requested(p, dict(id='new', previous='old')))    # its own re-arm
+        self.assertFalse(wake.cancel_requested(p, dict(id='other')))                # an unrelated replacement
+        p['cancel'].write_text('')
+        self.assertTrue(wake.cancel_requested(p, dict(id='other')))                 # older bare marker
+        wake.write_json(p['job'], dict(id='old', status='skipped', pid=os.getpid() + 1))
+        wake.clear_cancel(p)
+        with locks.FileLock(p['lock']):                   # another process holds the lock now
+            self.assertEqual(wake.cancel(proj, out=lambda s: None), 1)
+        self.assertFalse(p['cancel'].exists())
+
+
+    def test_cancel_marker_is_written_whole_and_cancel_checks_identity(self):
+        import os
+        from unittest import mock
+        from crosstalk import wake
+        from crosstalk import orchestrate as o
+        d = self.env()
+        proj, p = self.armed(d)
+        wake.mark_cancel(p, {'id': 'x'})
+        self.assertEqual(p['cancel'].read_text(), 'x\n')
+        wake.mark_cancel(p, {})
+        self.assertEqual(p['cancel'].read_text(), 'x\n?\n')      # never an empty wildcard; x is kept
+        self.assertFalse(wake.cancel_requested(p, {'id': 'y'}))
+        wake.mark_cancel(p, {'id': 'b'})                          # a replacement's own cancel ...
+        wake.mark_cancel(p, {'id': 'a'})                          # ... survives a late cancel for another job
+        self.assertTrue(wake.cancel_requested(p, {'id': 'b'}) and wake.cancel_requested(p, {'id': 'a'}))
+        wake.clear_cancel(p)
+        # no holder; another wake is armed between the first read and the lock: nothing is cancelled
+        real, n = wake.read_json, {'k': 0}
+
+        def read(path):
+            n['k'] += 1
+            j = real(path)
+            if n['k'] == 2 and path == p['job'] and j:
+                j = dict(j, id='replacement')
+                wake.write_json(path, j)
+            return j
+        with mock.patch.object(wake, 'read_json', read):
+            self.assertEqual(wake.cancel(proj, out=lambda s: None), 1)
+        self.assertEqual(real(p['job'])['status'], 'waiting')
+        H = {'codex': {'status': 'missing'}, 'claude': {'status': 'ok'}}
+        self.assertEqual(o.capacity_kind(H, {'lead': 'claude', 'steps': [dict(state='review', owner='claude')]}),
+                         'other')                                   # its only reviewer is not installed
+        self.assertEqual(o.capacity_kind(H, {'lead': 'claude', 'steps': [dict(state='rework', owner='codex')]}),
+                         'other')
+        self.assertEqual(o.capacity_kind(H, {'lead': 'claude', 'steps': [dict(state='pending', owner='codex')]}),
+                         'capacity')
+
+
+    def test_setup_problem_says_so_and_ensure_lead_sees_the_steps(self):
+        from unittest import mock
+        from crosstalk import orchestrate as o
+        H = {'codex': {'status': 'missing'}, 'claude': {'status': 'exhausted'}}
+        st = {'lead': 'claude', 'steps': [dict(state='rework', owner='codex')]}
+        self.assertEqual(o.capacity_pause_args(H, st), (o.SETUP_NEXT, 'other'))
+        self.assertEqual(o.capacity_pause_args(H, {'steps': []}), (o.CAPACITY_NEXT, 'capacity'))
+        import test_orchestrate as to
+        b = to.Base('run')
+        b.setUp()
+        self.addCleanup(b.doCleanups)
+        c = b.coord()
+        st = dict(st, preferred='claude', transfers=0, decisions=[], blocks={})
+        with mock.patch.object(o.Coordinator, 'healths', lambda self, st, snap=None: H), \
+                mock.patch.object(o.Coordinator, 'snapshot', lambda self: {}), \
+                mock.patch.object(o.Coordinator, 'warn_capacity', lambda *a: None), \
+                mock.patch.object(o.Coordinator, 'track', lambda *a, **k: None), \
+                mock.patch.object(o, 'choose_lead', lambda *a, **k: (None, 'both out')):
+            with self.assertRaises(o.Paused):
+                c.ensure_lead(st)
+        self.assertEqual((st['pause_kind'], st['next']), ('other', o.SETUP_NEXT))
+
+
+    def test_wildcard_marker_is_kept_and_a_pinned_fallback_is_setup(self):
+        from crosstalk import wake
+        from crosstalk import orchestrate as o
+        d = self.env()
+        proj, p = self.armed(d)
+        p['cancel'].write_text('')                        # a wildcard from an older version or a bare touch
+        wake.mark_cancel(p, {'id': 'a'})
+        self.assertTrue(wake.cancel_requested(p, {'id': 'b'}))
+        H = {'codex': {'status': 'missing'}, 'claude': {'status': 'exhausted'}}
+        self.assertEqual(o.capacity_kind(H, {'steps': [dict(state='pending', force='codex')]}), 'other')
+        self.assertEqual(o.capacity_kind(H, {'steps': [dict(state='pending', force='claude')]}), 'capacity')
+
+
+    def test_no_kill_guidance_once_the_fired_run_has_ended(self):
+        import os
+        from unittest import mock
+        from crosstalk import locks, wake
+        d = self.env()
+        proj, p = self.armed(d)
+        wake.write_json(p['job'], dict(id='j', status='fired', target=0, expires=0, background=True, pid=os.getpid()))
+        real = wake.mark_cancel
+
+        def slow(p_, job):                                 # the run finishes while the marker is written
+            real(p_, job)
+            wake.write_json(p_['job'], dict(job, status='finished'))
+        out = []
+        with mock.patch.object(wake, 'mark_cancel', slow), locks.FileLock(p['lock']):
+            self.assertEqual(wake.cancel(proj, out=out.append), 0)
+        self.assertNotIn('kill', out[-1])
+        self.assertIn('just ended', out[-1])
+
+
 if __name__ == '__main__':
     unittest.main()

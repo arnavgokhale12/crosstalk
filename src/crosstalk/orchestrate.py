@@ -145,6 +145,41 @@ class Refused(Exception):
 
 # ---------- small helpers ----------
 
+CAPACITY_NEXT = 'wait for capacity, then `crosstalk resume`'
+
+
+def pause_kind(nxt):
+    """'capacity' for a pause that only waits for quota (the next action is CAPACITY_NEXT), else 'other'."""
+    return 'capacity' if nxt == CAPACITY_NEXT else 'scheduled' if str(nxt).startswith('the wake timer') else 'other'
+
+
+SETUP_NEXT = 'install the missing CLI (see `crosstalk doctor`), then `crosstalk resume`'
+
+
+def capacity_pause_args(H, st=None):
+    """(next action, pause kind) for a pause where nothing can run: waiting for capacity, or a setup problem."""
+    kind = capacity_kind(H, st)
+    return (CAPACITY_NEXT if kind == 'capacity' else SETUP_NEXT), kind
+
+
+def capacity_kind(H, st=None):
+    """'other' for a setup problem no reset fixes: no CLI installed at all, or a step that only one CLI may do
+    (a rework by its owner, a review by the other CLI) waiting on one that is not installed. Else 'capacity'."""
+    missing = {a for a in AGENTS if (H.get(a) or {}).get('status') == 'missing'} if H else set()
+    if H and missing == set(AGENTS):
+        return 'other'
+    for s in (st or {}).get('steps') or []:
+        if s.get('state') == 'rework' and s.get('owner') in missing:
+            return 'other'
+        if s.get('state') == 'pending' and s.get('force') in missing:     # a fallback pinned to it
+            return 'other'
+        if s.get('state') == 'review':
+            lead = st.get('lead')
+            if (lead if s.get('owner') != lead else other(s.get('owner'))) in missing:
+                return 'other'
+    return 'capacity'
+
+
 def other(agent):
     return 'claude' if agent == 'codex' else 'codex'
 
@@ -423,19 +458,24 @@ def load_state(project):
         return None
 
 
+LAST_SAVED = {}      # state.json path -> (sha256, time) of the last checkpoint this process wrote
+
+
 def save_state(st):
     d = run_dir(st['project'])
     _private_dir(d)
     st['updated_at'] = time.time()
     st['decisions'] = st['decisions'][-DECISIONS_KEPT:]
+    raw = json.dumps(st, indent=1).encode()
     fd, tmp = tempfile.mkstemp(prefix='.state.', suffix='.tmp', dir=str(d))
     try:
         os.fchmod(fd, 0o600)
-        with os.fdopen(fd, 'w') as fh:
-            json.dump(st, fh, indent=1)
+        with os.fdopen(fd, 'wb') as fh:
+            fh.write(raw)
             fh.flush()
             os.fsync(fh.fileno())
         os.replace(tmp, d / 'state.json')
+        LAST_SAVED[str(d / 'state.json')] = (hashlib.sha256(raw).hexdigest(), time.time())
     except BaseException:
         try:
             os.unlink(tmp)
@@ -1350,8 +1390,9 @@ class Coordinator:
             self.decide(st, f'{where}: {agent} structured output: {clip(r["structured"], 160)}'
                             + ('' if sid else '; no session id recorded'))
 
-    def pause(self, st, reason, nxt):
+    def pause(self, st, reason, nxt, kind=None):
         st['status'], st['pause_reason'], st['next'] = 'paused', clip(reason, 400), nxt
+        st['pause_kind'] = kind or pause_kind(nxt)   # structured: the wake decides by this, not by the text
         self.decide(st, f'paused: {clip(reason, 200)}')
         raise Paused(reason)
 
@@ -1524,7 +1565,7 @@ class Coordinator:
                 raise Refused(why)
             # both without capacity: keep the goal as a planning checkpoint; no agent call until reset
             st = self.checkpoint_only(goal, lead, chosen, why, H, direct, parallel, old and fresh,
-                                      reason=why, nxt='wait for capacity, then `crosstalk resume`')
+                                      reason=why, nxt=capacity_pause_args(H)[0], kind=capacity_kind(H))
             self.arm_wake(st)
             return 2
         with Lock(self.project):
@@ -1561,7 +1602,8 @@ class Coordinator:
     def archive(self):
         os.replace(self.rdir / 'state.json', self.rdir / f'state.{int(time.time())}.json')
 
-    def checkpoint_only(self, goal, pref, lead, why, H, direct, parallel, archive, reason, nxt, scheduled=False):
+    def checkpoint_only(self, goal, pref, lead, why, H, direct, parallel, archive, reason, nxt, scheduled=False,
+                        kind=None):
         """A paused planning checkpoint for the goal; no agent is called. The lead is provisional and
         is chosen again (without a transfer) when planning really starts."""
         with Lock(self.project):
@@ -1574,7 +1616,7 @@ class Coordinator:
             self.decide(st, why)
             self.warn_capacity(st, H)
             self.track(st, H)            # both down: the preferred CLI's limiting window and reset are kept
-            st.update(status='paused', pause_reason=clip(reason, 400), next=nxt)
+            st.update(status='paused', pause_reason=clip(reason, 400), next=nxt, pause_kind=kind or pause_kind(nxt))
             self.decide(st, f'paused before planning: {clip(reason, 200)}')
             self.save(st)
         self.out(f'checkpoint saved (no agent called). Next: {nxt}')
@@ -1724,7 +1766,7 @@ class Coordinator:
             if st.get('pause_reason'):         # handoff evidence for the incoming agent
                 st['last_pause'] = dict(reason=clip(st['pause_reason'], 400), next=clip(st.get('next'), 200))
             st['status'] = 'running' if st['steps'] else 'planning'
-            st['pause_reason'] = ''
+            st['pause_reason'], st['pause_kind'] = '', None
             st['scheduled'] = False
             self.decide(st, 'resumed; completed steps are kept' + (' · answer supplied' if answer else ''))
             rc = self.loop(st, cont=cont, answer=answer)
@@ -1826,7 +1868,8 @@ class Coordinator:
                     H = self.healths(st)
                     new, why = choose_lead(st['preferred'], H)
                     if new is None:                       # still provisional: the next resume chooses again
-                        self.pause(st, why, 'wait for capacity, then `crosstalk resume`')
+                        nxt, kind = capacity_pause_args(H, st)
+                        self.pause(st, why, nxt, kind=kind)
                     st.pop('provisional_lead', None)
                     st['lead'] = new
                     self.decide(st, why)
@@ -1838,7 +1881,7 @@ class Coordinator:
             normalize(st)
             self.prepare(st, cont)
             self.run_dag(st)
-            st.update(status='done', owner=None, running={}, next='', pause_reason='')
+            st.update(status='done', owner=None, running={}, next='', pause_reason='', pause_kind=None)
             self.decide(st, f'done: {len(st["steps"])} steps completed')
             self.save(st)
             return 0
@@ -1857,7 +1900,7 @@ class Coordinator:
                 elif s['state'] == 'checking':
                     s['state'] = 'check'
             st.update(status='paused', owner=None, running={}, pause_reason='interrupted by user',
-                      next='inspect the working tree, then `crosstalk resume`')
+                      next='inspect the working tree, then `crosstalk resume`', pause_kind='interrupted')
             self.save(st)
             self.out('interrupted; checkpoint saved')
             return 130
@@ -1934,7 +1977,8 @@ class Coordinator:
                                'answer with `crosstalk resume --answer "..."`')
                 waits = '; '.join(f'step {s["id"]}: {s["wait"]}' for s in st['steps']
                                   if s['state'] != 'done' and s.get('wait'))
-                self.pause(st, f'nothing can run ({waits or "no ready step"})', 'wait for capacity, then `crosstalk resume`')
+                nxt, kind = capacity_pause_args(self.healths(st), st)
+                self.pause(st, f'nothing can run ({waits or "no ready step"})', nxt, kind=kind)
             while True:
                 try:
                     job, r = self.results.get(timeout=0.5)
@@ -2164,10 +2208,10 @@ class Coordinator:
                   'output is not recorded: run the check yourself to see it',
                   'inspect and fix, then `crosstalk resume` (re-runs only the check; completed edits are not redone)')
 
-    def stop(self, reason, nxt):
+    def stop(self, reason, nxt, kind=None):
         """Stop dispatching; pause once in-flight calls have finished (their results are kept)."""
-        if not self.halt:
-            self.halt = (reason, nxt)
+        if not self.halt or (self.halt[2] == 'capacity' and kind != 'capacity'):
+            self.halt = (reason, nxt, kind)      # a failure that needs a person outranks waiting for capacity
 
     def finish(self, st, job, r):
         s, agent, kind = job['step'], job['agent'], job['kind']
@@ -2244,14 +2288,16 @@ class Coordinator:
                 self.decide(st, f'{label}: {agent} hit a quota limit before changing files; falling back to {fb}')
                 return
         self.stop(self.failure(agent, label, r) + (f'; {moved}' if changed else ''),
-                  'fix the cause, then `crosstalk resume`' + (' --continue-interrupted' if changed else ''))
+                  'fix the cause, then `crosstalk resume`' + (' --continue-interrupted' if changed else ''),
+                  kind='capacity' if r['quota'] and not changed else None)   # a quota stop before any write
 
     def finish_review(self, st, s, lead, r, label):
         s['state'] = 'review'
         if not r['ok']:
             if r['quota']:
                 self.block(st, lead, r)
-            return self.stop(self.failure(lead, f'review of {label}', r), 'then `crosstalk resume` to review again')
+            return self.stop(self.failure(lead, f'review of {label}', r), 'then `crosstalk resume` to review again',
+                             kind='capacity' if r['quota'] else None)
         verdict = tag(r['out'], 'VERDICT').lower()
         notes = clip(tag(r['out'], 'NOTES') or r['out'][-300:], 300)
         if verdict.startswith('pass'):
@@ -2275,7 +2321,8 @@ class Coordinator:
         cur = st['lead']
         new, why = choose_lead(st['preferred'], H, current=cur)
         if new is None:
-            self.pause(st, why, 'wait for capacity, then `crosstalk resume`')
+            nxt, kind = capacity_pause_args(H, st)
+            self.pause(st, why, nxt, kind=kind)
         if new != cur:
             self.transfer(st, new, f'{cur} is {H[cur]["status"]} ({pct(H[cur])})')
             return
@@ -2314,7 +2361,7 @@ class Coordinator:
             h = self.healths(st)[lead]
             if h['path'] and not unprotected(h):     # hard floor: no planning call at <= PROTECT
                 self.pause(st, f'lead {lead} is {h["status"]} ({h["note"]}): capacity protected at '
-                               f'<= {PROTECT:g}%, no planning call', 'wait for capacity, then `crosstalk resume`')
+                               f'<= {PROTECT:g}%, no planning call', CAPACITY_NEXT)
             self.decide(st, f'planning with {lead} (read-only)')
             r = self.agent_call(st, lead, 'planner', 'plan')
             self.record_session(st, st, 'plan', lead, r)
@@ -2340,7 +2387,8 @@ class Coordinator:
                 if usable(H[other(lead)]):           # transfers only to healthy capacity
                     self.transfer(st, other(lead), f'{lead} quota failure')
                     continue
-            self.pause(st, self.failure(lead, 'planning', r), 'check the CLI, then `crosstalk resume`')
+            self.pause(st, self.failure(lead, 'planning', r), 'check the CLI, then `crosstalk resume`',
+                       kind='capacity' if r['quota'] else None)
 
     def failure(self, agent, what, r):
         kind = 'quota limit' if r['quota'] else 'timeout' if r['timeout'] else \

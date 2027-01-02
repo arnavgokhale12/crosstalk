@@ -39,7 +39,7 @@ import time
 from datetime import datetime, timedelta
 from pathlib import Path
 
-from . import locks, usage
+from . import locks, procs, usage
 
 AGENTS = ('codex', 'claude')
 WAKE_ENV = 'CROSSTALK_WAKE'           # set inside a wake job: no nested wake
@@ -59,6 +59,7 @@ UNSAFE_RE = re.compile(r'blocked|interrupt|files changed|changing files|acknowle
 CAPACITY_RE = re.compile(r'quota|usage limit|rate limit|no usable CLI|no CLI can execute|cannot execute|'
                          r'cannot rework|capacity', re.I)
 ACTIVE = ('starting', 'waiting')
+LOG_MAX = 1 << 20                     # bytes of wake.log before it is rotated
 MAX_REARMS = 2                        # automatic re-arms of one run-armed job after a safe capacity re-pause
 
 
@@ -235,7 +236,11 @@ def check_checkpoint(project):
     if UNSAFE_RE.search(reason):
         raise Refused(f'the run paused for a reason that needs you: {clip(reason)}')
     scheduled = st.get('scheduled') is True and not st.get('steps')   # `crosstalk run --wake-at`: not planned yet
-    if not scheduled and not CAPACITY_RE.search(reason):
+    kind = st.get('pause_kind')
+    if kind is not None:                     # structured (this version): the pause says what it waits for
+        if not scheduled and kind != 'capacity':
+            raise Refused(f'the run did not pause for capacity ({kind}): {clip(reason)}')
+    elif not scheduled and not CAPACITY_RE.search(reason):     # an older checkpoint: read its text as before
         raise Refused(f'the run did not pause for capacity: {clip(reason)}')
     return st, hashlib.sha256(raw).hexdigest()
 
@@ -303,11 +308,18 @@ def parse_at(text, now):
     return t.timestamp()
 
 
+DURATION_RE = re.compile(r'(?:\s*\d+(?:\.\d+)?\s*[smhd])+\s*')
+
+
 def parse_in(text):
-    parts = re.findall(r'(\d+(?:\.\d+)?)\s*([smhd])', text.strip().lower())
-    if not parts or re.sub(r'[\d.\s smhd]', '', text.lower()):
+    s = str(text or '').strip().lower()
+    if not DURATION_RE.fullmatch(s):         # every number needs its unit: "1h30" is refused, not read as 1h
         raise Refused(f'--in {text!r}: use a duration like 45m, 2h or 1h30m')
-    return sum(float(n) * {'s': 1, 'm': 60, 'h': 3600, 'd': 86400}[u] for n, u in parts)
+    secs = sum(float(n) * {'s': 1, 'm': 60, 'h': 3600, 'd': 86400}[u]
+               for n, u in re.findall(r'(\d+(?:\.\d+)?)\s*([smhd])', s))
+    if not 0 < secs <= MAX_AHEAD:
+        raise Refused(f'--in {text!r}: must be more than 0 and at most {MAX_AHEAD // 86400} days')
+    return secs
 
 
 # ---------- waiting and firing ----------
@@ -316,7 +328,7 @@ def wait_until(job, p, clock, sleep, out, tick):
     """'due' | 'expired' | 'cancelled'. Re-reads the wall clock every tick (survives laptop sleep)."""
     while True:
         now = clock()
-        if p['cancel'].exists():
+        if cancel_requested(p, job):
             return 'cancelled'
         if now >= job['target']:
             return 'expired' if now > job['expires'] else 'due'
@@ -340,9 +352,75 @@ def default_fire(project):
     return o.main(['resume', '--project', str(project), '--expect-sha', sha])
 
 
-def finish(p, job, status, note='', **kw):
+def resumed_sha(p, job):
+    """sha256 of the checkpoint the resumed run itself saved last (under its project lock), or None."""
+    o = sys.modules.get('crosstalk.orchestrate')
+    sha, at = (getattr(o, 'LAST_SAVED', {}) or {}).get(str(p['state']), (None, 0))
+    return sha if sha and at >= (job.get('fired_at') or 0) else None
+
+
+def finish(p, job, status, note='', keep_cancel=False, **kw):
+    """keep_cancel: a re-arm decision follows, and a cancel that arrived meanwhile must still stop it (and the
+    next wait, if one was armed first); the marker is cleared only once nothing more can be armed."""
     job.update(status=status, note=clip(note, 300), finished_at=time.time(), **kw)
     write_json(p['job'], job)
+    if not keep_cancel:
+        clear_cancel(p)
+
+
+def _cancel_ids(p):
+    """The job ids the marker names; [''] for an empty marker (older versions or a bare touch); [] if none."""
+    try:
+        text = p['cancel'].read_text(errors='replace')
+    except OSError:
+        return []
+    ids = [ln.strip() for ln in text.splitlines() if ln.strip()]
+    return ids or ['']
+
+
+def mark_cancel(p, job):
+    """Ask the wake for `job` (and only it, or the re-arm it would make) to stop. Ids already named are kept,
+    so a late cancel for one job never drops another's. Written whole under a lock: never an empty wildcard."""
+    import fcntl
+    lk = os.open(str(p['cancel']) + '.lock', os.O_RDWR | os.O_CREAT | getattr(os, 'O_NOFOLLOW', 0), 0o600)
+    try:
+        fcntl.flock(lk, fcntl.LOCK_EX)
+        have = _cancel_ids(p)
+        if '' in have:                       # an empty marker already stops every wake: keep it as it is
+            return
+        ids = have + [str(job.get('id') or '?')]
+        _write_cancel(p, '\n'.join(dict.fromkeys(ids)) + '\n')
+    finally:
+        os.close(lk)
+
+
+def _write_cancel(p, text):
+    fd, tmp = tempfile.mkstemp(prefix='.cancel.', dir=str(p['cancel'].parent))   # whole or not at all
+    try:
+        os.write(fd, text.encode())
+        os.fsync(fd)
+        os.close(fd)
+        os.replace(tmp, str(p['cancel']))
+    except BaseException:
+        try:
+            os.close(fd)
+        except OSError:
+            pass
+        try:
+            os.unlink(tmp)
+        except OSError:
+            pass
+        raise
+
+
+def cancel_requested(p, job):
+    """A cancel marker for this job or for the job it was re-armed from. An empty marker (older versions,
+    or a bare touch) applies to whatever wake reads it."""
+    ids = _cancel_ids(p)
+    return '' in ids or any(i in ids for i in (job.get('id'), job.get('previous')) if i)
+
+
+def clear_cancel(p):
     try:
         p['cancel'].unlink()
     except FileNotFoundError:
@@ -357,9 +435,9 @@ def execute_job(project, out=say, clock=time.time, sleep=time.sleep, fire=defaul
     if not job or job.get('status') not in ACTIVE:
         raise Refused(f'no armed wake job (status {job and job.get("status")}); it fires only once')
     job.update(status='waiting', pid=os.getpid())
-    write_json(p['job'], job)
-    out(f'waiting until {when(job["target"])} ({job["source"]}); Ctrl-C or `crosstalk wake cancel` stops it')
-    try:
+    try:                                     # an interrupt from here to the wait's end is a cancel
+        write_json(p['job'], job)
+        out(f'waiting until {when(job["target"])} ({job["source"]}); Ctrl-C or `crosstalk wake cancel` stops it')
         res = wait_until(job, p, clock, sleep, out, TICK if tick is None else tick)
     except KeyboardInterrupt:
         res = 'cancelled'
@@ -371,6 +449,18 @@ def execute_job(project, out=say, clock=time.time, sleep=time.sleep, fire=defaul
         finish(p, job, 'expired', f'woke at {when(clock())}, after the expiry {when(job["expires"])}')
         out('wake expired (the machine slept past the window); nothing was run')
         return 1
+    try:
+        return _check_and_fire(project, p, job, out, clock, sleep, fire, snap_fn, tick)
+    except KeyboardInterrupt:
+        j = read_json(p['job']) or job
+        if j.get('status') in ACTIVE:            # stopped while checking, before anything fired
+            finish(p, j, 'cancelled', 'interrupted before firing')
+            out('wake cancelled; nothing was run')
+            return 0
+        raise
+
+
+def _check_and_fire(project, p, job, out, clock, sleep, fire, snap_fn, tick):
     try:
         _, sha = check_checkpoint(project)
     except Refused as e:
@@ -391,34 +481,54 @@ def execute_job(project, out=say, clock=time.time, sleep=time.sleep, fire=defaul
     if all_out(R):                           # includes confirmed limits whose reset is unknown
         known = [t for t, _, _ in R.values() if t is not None]
         later = f'earliest {when(min(known))}' if known else 'reset unknown'
-        finish(p, job, 'skipped', f'local quota data still shows both CLIs out ({later})')
-        out(f'not resuming: both CLIs still out by local data ({later}). Arm again if you want.')
+        finish(p, job, 'skipped', f'local quota data still shows both CLIs out ({later})', keep_cancel=True)
+        out(f'not resuming: both CLIs still out by local data ({later}).')
+        # a run-armed wake waits for the next reset, for exactly the checkpoint it was armed for
+        nxt = rearm(project, job, p, out, clock, snap_fn, expect_sha=job['checkpoint_sha'])
+        if nxt:
+            return execute_job(project, out=out, clock=clock, sleep=sleep, fire=fire, snap_fn=snap_fn, tick=tick)
+        clear_cancel(p)
+        out('Arm again if you want.')
         return 1
-    if p['cancel'].exists():
+    if cancel_requested(p, job):
         finish(p, job, 'cancelled', 'cancelled before firing')
         out('wake cancelled; nothing was run')
         return 0
     job.update(status='fired', fired_at=time.time())
-    write_json(p['job'], job)                 # marked before resume starts: never fires twice
-    out(f'firing once: crosstalk resume --project {project}')
+    began = False
     try:
+        write_json(p['job'], job)             # marked before resume starts: never fires twice
+        out(f'firing once: crosstalk resume --project {project}')
+        began = True
         code = fire(project)
     except BaseException as e:               # includes SystemExit / KeyboardInterrupt from the run
+        if not began:                        # interrupted after marking, before resume started
+            finish(p, job, 'cancelled', 'interrupted before resume started')
+            out('wake cancelled; nothing was run')
+            if isinstance(e, KeyboardInterrupt):
+                return 0
+            raise
         code = getattr(e, 'code', None)
         code = code if isinstance(code, int) else 1
-        finish(p, job, 'finished', f'resume raised {type(e).__name__}', result_code=code)
+        with procs.deferring():              # the record of a run that happened is never cut short
+            finish(p, job, 'finished', f'resume raised {type(e).__name__}', result_code=code)
         raise
-    cancelled = p['cancel'].exists()          # a cancel during the resumed run also stops any re-arm
-    finish(p, job, 'finished', 'resume completed' if code == 0 else
-           'resume paused again' if code == 2 else f'resume exited {code}', result_code=code)
+    with procs.deferring():                  # an interrupt now lands after the job says 'finished'
+        finish(p, job, 'finished', 'resume completed' if code == 0 else
+               'resume paused again' if code == 2 else f'resume exited {code}', result_code=code, keep_cancel=True)
     out(f'wake done: resume exited {code}; see `crosstalk status`')
-    nxt = rearm(project, job, p, out, clock, snap_fn, cancelled=cancelled) if code == 2 else None
+    # a cancel during the resumed run (or arriving now) stops any re-arm: the marker stays until decided,
+    # and a wait armed in the meantime sees it first
+    expect = resumed_sha(p, job) if fire is default_fire else None
+    refuse = 'the resumed run saved no checkpoint of its own' if fire is default_fire and expect is None else None
+    nxt = rearm(project, job, p, out, clock, snap_fn, expect_sha=expect, refuse=refuse) if code == 2 else None
     if nxt:
         return execute_job(project, out=out, clock=clock, sleep=sleep, fire=fire, snap_fn=snap_fn, tick=tick)
+    clear_cancel(p)
     return code
 
 
-def rearm(project, job, p, out=say, clock=time.time, snap_fn=None, cancelled=False):
+def rearm(project, job, p, out=say, clock=time.time, snap_fn=None, cancelled=False, expect_sha=None, refuse=None):
     """After a resumed run paused again: arm the next wake in this same process (it still holds the lock,
     so no second timer or run can start) only when ALL hold: the job was armed by a coordinated run
     (auto), the run keeps wake on, fewer than MAX_REARMS re-arms so far, the checkpoint is eligible
@@ -435,12 +545,16 @@ def rearm(project, job, p, out=say, clock=time.time, snap_fn=None, cancelled=Fal
     n = int(job.get('rearms') or 0)
     if n >= MAX_REARMS:
         return no(f're-arm limit reached ({MAX_REARMS})')
-    if cancelled or p['cancel'].exists():
+    if cancelled or cancel_requested(p, job):
         return no('cancelled')
+    if refuse:
+        return no(refuse)
     try:
         st, sha = check_checkpoint(project)
     except Refused as e:
         return no(str(e))
+    if expect_sha is not None and sha != expect_sha:
+        return no('the checkpoint changed since this wake checked it')
     if not st.get('wake'):
         return no('wake is off for this run (--no-wake)')
     now = clock()
@@ -542,6 +656,9 @@ def arm(project='.', at=None, in_=None, background=False, dry=False, expire_hour
     if j.get('status') == 'waiting':
         out(f'armed in the background (pid {pid}). `crosstalk wake status` · `crosstalk wake cancel` · log {p["log"]}')
         return 0
+    if j.get('status') == 'starting' and locks.holder(p['lock']) == pid:    # slow to start, but it holds the lock
+        out(f'background wake is still starting (pid {pid}); check `crosstalk wake status` · log {p["log"]}')
+        return 0
     out(f'background wake did not start ({j.get("status")}: {j.get("note") or "see " + str(p["log"])})')
     return 1
 
@@ -559,6 +676,11 @@ def spawn_child(project, p):
         env['XDG_STATE_HOME'] = str(Path(env['XDG_STATE_HOME']).resolve())
     src = str(Path(__file__).resolve().parents[1])
     env['PYTHONPATH'] = src + (os.pathsep + env['PYTHONPATH'] if env.get('PYTHONPATH') else '')
+    try:
+        if os.lstat(str(p['log'])).st_size > LOG_MAX:     # bounded: the previous log is kept once as .1
+            os.replace(str(p['log']), str(p['log']) + '.1')
+    except OSError:
+        pass
     fd = os.open(str(p['log']), os.O_WRONLY | os.O_CREAT | os.O_APPEND, 0o600)
     try:
         proc = subprocess.Popen([sys.executable, '-m', 'crosstalk.wake', '--child'], stdin=subprocess.DEVNULL,
@@ -607,6 +729,12 @@ def child_main():
             finish(p, j, 'refused', str(e))
         say(f'crosstalk wake: {e}')
         return 1
+    except KeyboardInterrupt:                # SIGTERM / Ctrl-C outside the wait loop: the job says so
+        j = read_json(p['job']) or job
+        if j.get('status') in ACTIVE:
+            finish(p, j, 'cancelled', 'stopped by a signal before firing')
+        say('crosstalk wake: stopped by a signal')
+        return 1
     finally:
         lock.release()
 
@@ -642,18 +770,62 @@ def cancel(project='.', out=say, wait=None):
     project = Path(project).resolve()
     p = paths(project)
     job = read_json(p['job'])
+    if job and job.get('status') == 'fired':
+        pid = locks.holder(p['lock'])
+        if pid is None:
+            out('nothing to cancel (the resumed run has ended)')
+            return 1
+        now_job = read_json(p['job']) or {}
+        if now_job.get('id') != job.get('id') or now_job.get('status') != 'fired' or pid != job.get('pid'):
+            out('the wake changed while cancelling (it finished or another one started); '
+                'check `crosstalk wake status` and cancel again')
+            return 1
+        mark_cancel(p, job)                  # read when the resumed run returns: no re-arm follows
+        after = read_json(p['job']) or {}    # marking can wait on its lock: check the run is still the same
+        if after.get('id') != job.get('id') or after.get('status') != 'fired' or locks.holder(p['lock']) != pid:
+            out('cancel noted: no further wake will be armed from this job (its resumed run has just ended)')
+            return 0
+        how = (f'stop it with `kill {pid}` (the background wake process; the run saves its checkpoint and stops)'
+               if job.get('background') and pid else 'stop it with Ctrl-C in its terminal')
+        out('cancel noted: no further wake will be armed after this one. The resumed run itself keeps going '
+            f'(this does not stop it); {how}')
+        return 0
+    if job and job.get('status') in ('skipped', 'finished') and locks.holder(p['lock']) is not None:
+        if locks.holder(p['lock']) != job.get('pid'):       # the lock is another wake's now: not this job's
+            out(f'nothing to cancel (status {job.get("status")}); another wake holds the lock: '
+                'check `crosstalk wake status`')
+            return 1
+        mark_cancel(p, job)                  # the process may still be deciding a re-arm: this stops it
+        out('cancel noted: no further wake will be armed')
+        return 0
     if not job or job.get('status') not in ACTIVE:
         out(f'nothing to cancel (status {job and job.get("status")})')
         return 1
     pid = locks.holder(p['lock'])
     if pid is None:                          # nobody holds the wake lock: nothing would read the cancel file
-        finish(p, job, 'cancelled', 'cancelled; its process was already gone')
-        out('wake cancelled (its process was not running)')
-        return 0
-    p['cancel'].touch(mode=0o600)
+        try:
+            held = WakeLock(p['lock']).acquire()     # hold it while recording, and read the job again under it
+        except Refused:
+            held = None                      # a process just took it: ask it through the marker below
+        if held is not None:
+            try:
+                j = read_json(p['job']) or {}
+                if j.get('id') != job.get('id') or j.get('status') not in ACTIVE:
+                    out(f'nothing to cancel (status {j.get("status")}' +
+                        ('; another wake was armed meanwhile' if j.get('id') != job.get('id') else '') + ')')
+                    return 1
+                finish(p, j, 'cancelled', 'cancelled; its process was already gone')
+                out('wake cancelled (its process was not running)')
+                return 0
+            finally:
+                held.release()
+    mark_cancel(p, job)                      # this job only: a replacement armed meanwhile is not touched
     end = time.time() + (wait if wait is not None else max(5.0, 3 * TICK))
     while time.time() < end:
         j = read_json(p['job']) or {}
+        if j.get('id') not in (job.get('id'), None) and j.get('previous') != job.get('id'):
+            out('the wake changed while cancelling (another one was armed); check `crosstalk wake status`')
+            return 1
         if j.get('status') not in ACTIVE:
             out(f'wake {j.get("status")}' + (f': {j["note"]}' if j.get('note') else ''))
             return 0 if j.get('status') == 'cancelled' else 1
@@ -681,6 +853,8 @@ def main(argv):
         if a.action == 'cancel':
             guard()
             return cancel(a.project)
+        if not (a.expire == a.expire and 0 < a.expire <= MAX_AHEAD / 3600):
+            raise Refused(f'--expire {a.expire!r}: hours after the target, more than 0 and at most {MAX_AHEAD // 3600}')
         return arm(a.project, a.at, a.in_, a.background, a.dry_run, a.expire)
     except Refused as e:
         print(f'crosstalk wake: {e}', file=sys.stderr)
