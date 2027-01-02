@@ -61,6 +61,8 @@ def main(argv=None):
                 print(f"{'state':5} {who:16} {c['icon']} {c['line'][:160]}")
             else:
                 print(f"{e['kind']:5} {who:16} {e['text'][:140]!r}")
+        if d.get('skipped'):
+            print(f"note: {d['skipped']} log record(s) skipped (unexpected shape)")
     else:
         if not sys.stdin.isatty():
             sys.exit('crosstalk: run this in an interactive terminal (or use `crosstalk web` / `crosstalk dump`).')

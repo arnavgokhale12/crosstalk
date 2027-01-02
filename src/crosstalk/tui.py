@@ -441,8 +441,10 @@ def header(d, width, show_work, only_hand, now=None, agy_state=None, compact=Fal
     note = context_note(d.get('codex_context_tokens'))
     mode = 'agent handoffs' if only_hand else ('all + work' if show_work else 'messages')
     mode += ' · compact' if compact else ''
+    n = d.get('skipped')                  # log records the feed could not read: shown first, never cut off
+    warn = f'{RETRY_WARN}{n} log record{"s" if n != 1 else ""} skipped{RESET} ' if n else ''
     title = agents_line(d, now, agy_state, width, note)
-    keys = (f'{DIM}[w] work [h] handoffs [c] {"full" if compact else "compact"} [u] windows [j/k] scroll [g] latest [q] quit · {mode} · '
+    keys = (f'{warn}{DIM}[w] work [h] handoffs [c] {"full" if compact else "compact"} [u] windows [j/k] scroll [g] latest [q] quit · {mode} · '
             f'{datetime.fromtimestamp(now):%-I:%M:%S %p}{RESET}')
     return [title, keys, DIM + '─' * width + RESET]
 

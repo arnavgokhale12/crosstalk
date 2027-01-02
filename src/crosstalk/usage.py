@@ -41,6 +41,8 @@ import time
 from datetime import datetime, timedelta
 from pathlib import Path
 
+from .timefmt import bounded, iso_epoch
+
 try:
     from zoneinfo import ZoneInfo
 except ImportError:                       # pragma: no cover - Python < 3.9
@@ -86,11 +88,13 @@ def _epoch(v):
     if isinstance(v, bool) or v is None:
         return None
     if isinstance(v, (int, float)):
-        if v != v or v in (float('inf'), float('-inf')):     # NaN or infinite: no time at all
+        try:
+            t = float(v)                                     # a 400-digit integer overflows: no time at all
+        except (OverflowError, ValueError):
             return None
-        return float(v) / 1000 if v > 1e12 else float(v)
+        return bounded(t / 1000 if t > 1e12 else t)         # NaN, infinity, year 10000: None
     try:
-        return datetime.fromisoformat(str(v).replace('Z', '+00:00')).timestamp()
+        return bounded(iso_epoch(str(v)))
     except Exception:
         return None
 
@@ -99,7 +103,7 @@ def _pct(v):
     """A used percentage; None for anything that is not one (NaN, negative), never read as free capacity."""
     if isinstance(v, bool) or not isinstance(v, (int, float)) or v != v or v < 0:
         return None
-    return min(100.0, float(v))
+    return 100.0 if v >= 100 else float(v)       # compared first: a 400-digit integer never reaches float()
 
 
 def _valid(entry, now):
@@ -111,10 +115,16 @@ def _valid(entry, now):
 
 # ---------- Codex ----------
 
+def _int(s):
+    """JSON integers: past 100 digits it is junk, not a reading (and Python 3.11 refuses past 4300, losing the
+    whole line). NaN makes every consumer here treat that one field as missing."""
+    return int(s) if len(s) <= 100 else float('nan')
+
+
 def _codex_windows_from_line(raw):
     """{'five_hour': entry, 'seven_day': entry} (either may be missing) from one rollout line."""
     try:
-        d = json.loads(raw)
+        d = json.loads(raw, parse_int=_int)
     except Exception:
         return {}
     if not isinstance(d, dict):
@@ -127,12 +137,16 @@ def _codex_windows_from_line(raw):
         return {}
     seen = _epoch(d.get('timestamp')) or 0.0
     out = {}
-    for key in ('primary', 'secondary'):
-        w = rl.get(key) or {}
-        name = WINDOWS.get(w.get('window_minutes')) if isinstance(w, dict) else None
+    for key in ('primary', 'secondary'):         # each window on its own: one malformed field costs only itself
+        w = rl.get(key)
+        wm = w.get('window_minutes') if isinstance(w, dict) else None
+        name = WINDOWS.get(wm) if isinstance(wm, int) and not isinstance(wm, bool) else None
         if name and name not in out:
-            out[name] = dict(pct=_pct(w.get('used_percent')), resets_at=_epoch(w.get('resets_at')),
-                             seen_at=seen, source=f'codex rollout token_count {key}')
+            try:
+                out[name] = dict(pct=_pct(w.get('used_percent')), resets_at=_epoch(w.get('resets_at')),
+                                 seen_at=seen, source=f'codex rollout token_count {key}')
+            except Exception:
+                continue
     return out
 
 
@@ -641,7 +655,10 @@ def is_stale(entry, now=None):
 def reset_text(entry, weekly=False):
     if not entry.get('resets_at'):
         return 'unknown'
-    t = datetime.fromtimestamp(entry['resets_at'])
+    try:
+        t = datetime.fromtimestamp(entry['resets_at'])
+    except (OverflowError, OSError, ValueError, TypeError):     # out of range for this platform's clock
+        return 'unknown'
     return t.strftime('%a %-m/%-d') if weekly else t.strftime('%-I:%M%p').lower()
 
 

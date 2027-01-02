@@ -16,7 +16,7 @@ import os
 import re
 import threading
 import time
-from datetime import datetime
+from .timefmt import LAST_TS as _LAST_TS, bounded, iso_epoch
 from pathlib import Path
 
 from . import qwen
@@ -44,14 +44,39 @@ NOISE_PREFIXES = (
 # Messages typed into Codex that start with one of these came from Claude, not you
 # (for example a script that lets Claude ask Codex a question). Comma-separated override.
 FROM_CLAUDE = tuple(p.strip() for p in os.environ.get('CROSSTALK_FROM_CLAUDE', '[from Claude]').split(',') if p.strip())
-CLAUDE_CALL = re.compile(r'\bclaude\b[^\n|;&]*?\s(-p|--print)\b')
+CLAUDE_CALL = re.compile(r'\bclaude\b[^\n|;&]{0,300}?\s(-p|--print)\b')   # bounded: linear on 'claude claude …'
+MAX_CMD = 20_000        # a tool call's arguments are summarized from at most this many characters
 
 
 def _ts(s):
     try:
-        return datetime.fromisoformat(str(s).replace('Z', '+00:00')).timestamp()
+        t = bounded(iso_epoch(str(s)))
     except Exception:
         return 0.0
+    return t or 0.0                             # 0 falls before every cutoff: the record is not shown
+
+
+def _mtime(path):
+    """A file's mtime, or None when it vanished (or cannot be read) since it was listed."""
+    try:
+        return os.path.getmtime(path)
+    except OSError:
+        return None
+
+
+def _finite(v):
+    """A real number that JSON and round() can both carry (1e999 parses as infinity)."""
+    return isinstance(v, (int, float)) and not isinstance(v, bool) and v == v and abs(v) != float('inf')
+
+
+def _dict(v):
+    return v if isinstance(v, dict) else {}
+
+
+def _skip(state, n):
+    """A record that did not parse as expected: drop what it added and count it, never stop the timeline."""
+    del state['events'][n:]
+    state['skipped'] = state.get('skipped', 0) + 1
 
 
 def _clip(t, n=MAX_TEXT):
@@ -84,7 +109,7 @@ def _one_line(s, n=220):
 def _codex_step(raw):
     """Codex wraps tool use in small scripts; show the command itself, not the wrapper."""
     raw = str(raw)
-    m = re.search(r'\bcmd\s*:\s*(?:[\w.]+\([^)]*\)\s*\+\s*)?(["\'`])(.*?)(?:(?<!\\)\1|$)', raw, re.S)
+    m = re.search(r'\bcmd\s*:\s*(?:[\w.]{1,100}\([^)]{0,2000}\)\s*\+\s*)?(["\'`])(.*?)(?:(?<!\\)\1|$)', raw, re.S)
     if m:
         return _one_line(m.group(2).replace('\\n', ' '))
     if 'write_stdin' in raw:
@@ -103,73 +128,101 @@ _CODEX_SKIP = re.compile(rb'"type":\s*"compacted"|'
 
 def _parse_codex(lines, state):
     for line in lines:
+        n = len(state['events'])
         try:
-            d = json.loads(line)
+            _codex_record(json.loads(line), state)      # a broken line counts as skipped too
         except Exception:
-            continue
-        t, p = d.get('type'), d.get('payload') or {}
-        at = _ts(d.get('timestamp'))
-        out = state['events']
-        n = len(out)
-        if t == 'event_msg' and p.get('type') in ('task_started', 'turn_started'):
-            _codex_turn_start(state, p, at)
-            continue
-        if t == 'event_msg' and p.get('type') in ('task_complete', 'turn_complete', 'turn_aborted'):
-            tid = p.get('turn_id')
-            if tid:
-                state['turns'].pop(tid, None)
-            else:                             # cannot tell which turn ended: stop all rather than guess
-                state['turns'].clear()
-            continue
-        if t == 'response_item' and p.get('type') == 'message':
-            text = '\n'.join(c.get('text', '') for c in p.get('content', [])
-                             if c.get('type') in ('input_text', 'output_text'))
-            text = re.sub(r'<image name=\[Image #\d+\][^>]*>', '[image]', text).strip()
-            if _noise(text):
-                continue
-            if p.get('role') == 'user':
-                # `crosstalk run` envelopes are coordinator prompts, never something you typed
-                frm = ('claude' if text.startswith(FROM_CLAUDE) else
-                       'script' if text.startswith('[crosstalk run]') else 'you')
-                state.setdefault('peer', frm)
-                out.append(dict(at=at, frm=frm, to='codex', kind='say', text=_clip(text)))
-            elif p.get('role') == 'assistant':
-                e = dict(at=at, frm='codex', to=state.get('peer', 'you'), kind='say', text=_clip(_unjson(text)))
-                phase = CODEX_PHASE.get(p.get('phase'))
-                if phase:
-                    e['phase'] = phase
-                out.append(e)
-        elif t == 'response_item' and p.get('type') in ('custom_tool_call', 'function_call'):
-            raw = p.get('input') or p.get('arguments') or ''
-            if isinstance(raw, dict):
-                raw = json.dumps(raw)
-            try:
-                j = json.loads(raw)
-                if isinstance(j, dict):
-                    raw = j.get('cmd') or j.get('command') or raw
-                if isinstance(raw, list):
-                    raw = ' '.join(map(str, raw))
-            except Exception:
-                pass
-            kind = 'call' if CLAUDE_CALL.search(str(raw)) else 'work'
-            out.append(dict(at=at, frm='codex', to=None, kind=kind, text=_codex_step(raw)))
-        elif t == 'event_msg' and p.get('type') == 'token_count':
-            tok = ((p.get('info') or {}).get('last_token_usage') or {}).get('input_tokens')
-            if tok:
+            _skip(state, n)
+
+
+def _bogus_time(d, at):
+    """A record without a usable timestamp (missing, unparsable, before 1970, after 3000): skipped whole,
+    so it changes no session state (who is talking, headless, open turns). Real records always carry one."""
+    return at == 0.0
+
+
+def _codex_record(d, state):
+    if not isinstance(d, dict):
+        raise ValueError('not a record')
+    t, p = d.get('type'), d.get('payload')
+    if t in ('event_msg', 'response_item') and not isinstance(p, dict):
+        raise ValueError('payload is not an object')
+    p = _dict(p)
+    at = _ts(d.get('timestamp'))
+    if _bogus_time(d, at):
+        raise ValueError('unusable timestamp')
+    out = state['events']
+    n = len(out)
+    if t == 'event_msg' and p.get('type') in ('task_started', 'turn_started'):
+        _codex_turn_start(state, p, at)
+        return
+    if t == 'event_msg' and p.get('type') in ('task_complete', 'turn_complete', 'turn_aborted'):
+        tid = p.get('turn_id')
+        if isinstance(tid, str) and tid:
+            state['turns'].pop(tid, None)
+        else:                             # cannot tell which turn ended: stop all rather than guess
+            state['turns'].clear()
+        return
+    if t == 'response_item' and p.get('type') == 'message':
+        parts = p.get('content')
+        if not (isinstance(parts, list) and all(isinstance(c, dict) for c in parts)):
+            raise ValueError('message content is not a list of objects')    # before peer or any event
+        text = '\n'.join(str(c.get('text') or '') for c in parts if c.get('type') in ('input_text', 'output_text'))
+        text = re.sub(r'<image name=\[Image #\d{1,9}\][^>]{0,500}>', '[image]', text).strip()   # bounded: linear
+        if _noise(text):
+            return
+        if p.get('role') == 'user':
+            # `crosstalk run` envelopes are coordinator prompts, never something you typed
+            frm = ('claude' if text.startswith(FROM_CLAUDE) else
+                   'script' if text.startswith('[crosstalk run]') else 'you')
+            state.setdefault('peer', frm)
+            out.append(dict(at=at, frm=frm, to='codex', kind='say', text=_clip(text)))
+        elif p.get('role') == 'assistant':
+            e = dict(at=at, frm='codex', to=state.get('peer', 'you'), kind='say', text=_clip(_unjson(text)))
+            phase = CODEX_PHASE.get(p.get('phase'))
+            if phase:
+                e['phase'] = phase
+            out.append(e)
+    elif t == 'response_item' and p.get('type') in ('custom_tool_call', 'function_call'):
+        raw = p.get('input') or p.get('arguments') or ''
+        if isinstance(raw, dict):
+            raw = json.dumps(raw)
+        try:
+            j = json.loads(raw)
+            if isinstance(j, dict):
+                raw = j.get('cmd') or j.get('command') or raw
+            if isinstance(raw, list):
+                raw = ' '.join(map(str, raw))
+        except Exception:
+            pass
+        raw = str(raw)[:MAX_CMD]
+        kind = 'call' if CLAUDE_CALL.search(raw) else 'work'
+        out.append(dict(at=at, frm='codex', to=None, kind=kind, text=_codex_step(raw)))
+    elif t == 'event_msg' and p.get('type') == 'token_count':
+        info = p.get('info')                   # null before the first reply; anything else must be an object
+        if info is not None and not isinstance(info, dict):
+            raise ValueError('token info is not an object')
+        tok = _dict(_dict(info).get('last_token_usage')).get('input_tokens')
+        if tok is not None:
+            if not (_finite(tok) and 0 <= tok < 1e12):   # infinity, a 400-digit number, a string: malformed
+                raise ValueError('bad token count')
+            if tok > 0:
                 state['tokens'] = tok
-        elif t == 'event_msg' and 'usage limit' in str(p.get('message', '')):
-            out.append(dict(at=at, frm='codex', to=None, kind='limit', text=_clip(str(p['message']), 300)))
-        for e in out[n:]:
-            _codex_turn_note(state, e)
+    elif t == 'event_msg' and 'usage limit' in str(p.get('message', '')):
+        out.append(dict(at=at, frm='codex', to=None, kind='limit', text=_clip(str(p['message']), 300)))
+    for e in out[n:]:
+        _codex_turn_note(state, e)
 
 
 def _codex_turn_start(state, p, at):
     since = p.get('started_at')
-    since = float(since) if isinstance(since, (int, float)) and since > 0 else at
+    since = float(since) if _finite(since) and 0 < since < _LAST_TS else at
     if not since:                             # no trustworthy start time: show no timer at all
         return
-    tid = p.get('turn_id') or f'?{since}'
+    tid = p.get('turn_id')                    # checked before any state changes
+    tid = tid if isinstance(tid, str) and tid else f'?{since}'
     root = p.get('root_turn_id')
+    root = root if isinstance(root, str) else None
     # A thread runs one turn at a time; a new start means any earlier open turn ended without a
     # completion record (crash, resume). Keep only a parent this turn says it is nested under.
     for old in list(state['turns']):
@@ -202,7 +255,7 @@ def _first_ts(blob):
     for line in blob.splitlines()[1:50]:
         m = re.search(rb'"timestamp":\s*"([^"]+)"', line)
         if m:
-            return _ts(m.group(1).decode())
+            return _ts(m.group(1).decode('utf-8', 'replace'))
     return None
 
 
@@ -237,6 +290,7 @@ def codex_events(path, cutoff):
 
 _HEAD = 65_536      # a record's first bytes, enough to decide whether to skip it
 _PIECE = 1 << 20    # skipped records are drained in pieces this size, never held whole
+MAX_RECORD = 32_000_000   # a longer record is drained unread and counted as skipped, never held whole
 
 
 def _lines_from(path, st, skip=None):
@@ -251,17 +305,21 @@ def _lines_from(path, st, skip=None):
             if not head:
                 return
             drop = st.get('skip') or (skip is not None and skip.search(head, 0, 300))
-            parts, n, last = ([] if drop else [head]), len(head), head
+            parts, n, last, big = ([] if drop else [head]), len(head), head, False
             while not last.endswith(b'\n'):
                 last = f.readline(_PIECE)
                 if not last:
                     return                    # partial final record: offset stays before it
                 n += len(last)
+                if not drop and n > MAX_RECORD:
+                    drop, big, parts = True, True, []
                 if not drop:
                     parts.append(last)
             st['offset'] += n
             if drop:
                 st['skip'] = False
+                if big:
+                    st['skipped'] = st.get('skipped', 0) + 1
                 continue
             yield (head if len(parts) == 1 else b''.join(parts)).decode('utf-8', 'replace')
 
@@ -277,77 +335,115 @@ def _parse_claude(lines, st):
         if ('"type":"user"' not in line and '"type":"assistant"' not in line and '"queue-operation"' not in line
                 and '"type":"system"' not in line):
             continue
+        n = len(out)
         try:
-            d = json.loads(line)
+            _claude_record(json.loads(line), st, out)   # a broken line counts as skipped too
         except Exception:
-            continue
-        at = _ts(d.get('timestamp'))
-        typ = d.get('type')
-        if typ == 'queue-operation' and d.get('operation') == 'enqueue':
-            if st['headless'] is None and not st['seen_user']:
-                st['headless'] = True
-                out.append(dict(at=at, frm='script', to='claude', kind='say', text=_clip(d.get('content', '')),
-                                headless=True, sid=st['sid']))
-            continue
-        if d.get('isSidechain'):
-            continue
-        prev_at, st['last_at'] = st['last_at'], at or st['last_at']
-        m = d.get('message') or {}
-        c = m.get('content')
-        if typ == 'system':
-            if d.get('subtype') == 'turn_duration':
+            _skip(st, n)
+
+
+def _strip_pasted(c):
+    """Replace <pasted_content …>…</pasted_content …> blocks with '[pasted text]' in one forward pass
+    (the old regex backtracked quadratically on thousands of unclosed tags). Matches what
+    re.sub(r'<pasted_content[^>]*>.*?</pasted_content[^>]*>', …) did; an unclosed block is left as is."""
+    out, i = [], 0
+    while True:
+        j = c.find('<pasted_content', i)
+        g = c.find('>', j) if j >= 0 else -1            # end of the opening tag
+        k = c.find('</pasted_content', g + 1) if g >= 0 else -1
+        e = c.find('>', k) if k >= 0 else -1            # end of the closing tag
+        if e < 0:
+            out.append(c[i:])
+            return ''.join(out)
+        out += [c[i:j], '[pasted text]']
+        i = e + 1
+
+
+def _claude_record(d, st, out):
+    if not isinstance(d, dict):
+        raise ValueError('not a record')
+    at = _ts(d.get('timestamp'))
+    if _bogus_time(d, at):
+        raise ValueError('unusable timestamp')
+    typ = d.get('type')
+    # Shapes are checked before any session state changes, so a malformed record decides nothing.
+    m = d.get('message')
+    if m is not None and not isinstance(m, dict):
+        raise ValueError('message is not an object')
+    c = _dict(m).get('content')
+    if (typ == 'queue-operation' and d.get('operation') == 'enqueue'
+            and not (isinstance(d.get('content'), str) and d['content'].strip())):
+        raise ValueError('queued prompt has no text')       # a headless session always queues its prompt
+    if typ == 'user' and not isinstance(c, (str, list)):
+        raise ValueError('user content is not text or a list')
+    if typ == 'assistant' and not isinstance(c, list):
+        raise ValueError('assistant content is not a list')
+    if isinstance(c, list) and not all(isinstance(x, dict) for x in c):
+        raise ValueError('content holds a non-object part')
+    if typ == 'queue-operation' and d.get('operation') == 'enqueue':
+        if at and st['headless'] is None and not st['seen_user']:     # an unusable stamp decides nothing
+            st['headless'] = True
+            out.append(dict(at=at, frm='script', to='claude', kind='say', text=_clip(d['content']),
+                            headless=True, sid=st['sid']))
+        return
+    if d.get('isSidechain'):
+        return
+    prev_at, st['last_at'] = st['last_at'], at or st['last_at']
+    m = _dict(m)
+    if typ == 'system':
+        if d.get('subtype') == 'turn_duration':
+            st['turn'] = None
+        return
+    if typ == 'user':
+        st['seen_user'] = True
+        if isinstance(c, list):
+            texts = [str(x.get('text') or '') for x in c if isinstance(x, dict) and x.get('type') == 'text']
+            if any(t.lstrip().startswith('[Request interrupted') for t in texts):
                 st['turn'] = None
-            continue
-        if typ == 'user':
-            st['seen_user'] = True
-            if isinstance(c, list):
-                texts = [x.get('text', '') for x in c if isinstance(x, dict) and x.get('type') == 'text']
-                if any(t.lstrip().startswith('[Request interrupted') for t in texts):
-                    st['turn'] = None
-                    continue
-                if any(isinstance(x, dict) and x.get('type') == 'tool_result' for x in c):
-                    continue
-                c = '\n'.join(texts)
-            if not isinstance(c, str):
+                return
+            if any(isinstance(x, dict) and x.get('type') == 'tool_result' for x in c):
+                return
+            c = '\n'.join(texts)
+        if not isinstance(c, str):
+            return
+        if c.lstrip().startswith('[Request interrupted'):
+            st['turn'] = None
+            return
+        text = _strip_pasted(c).strip()            # linear, and MAX_RECORD bounds c
+        if not (d.get('isMeta') or d.get('isCompactSummary') or text.startswith('<local-command')) and at:
+            cur = st['turn']
+            # A prompt queued while Claude is busy joins the running turn; after a long silence the
+            # old turn's end was lost, so start fresh.
+            if not (cur and not cur['pending'] and prev_at and at - prev_at < STALE_AFTER):
+                st['turn'] = dict(since=at, doing=None, pending=_noise(text))
+        if st['headless']:
+            return
+        if not _noise(text):
+            out.append(dict(at=at, frm='you', to='claude', kind='say', text=_clip(text), sid=st['sid']))
+    elif typ == 'assistant' and isinstance(c, list):
+        turn = st['turn']
+        if turn:
+            turn['pending'] = False
+        for x in c:
+            if not isinstance(x, dict):
                 continue
-            if c.lstrip().startswith('[Request interrupted'):
-                st['turn'] = None
-                continue
-            text = re.sub(r'<pasted_content[^>]*>.*?</pasted_content[^>]*>', '[pasted text]', c, flags=re.S).strip()
-            if not (d.get('isMeta') or d.get('isCompactSummary') or text.startswith('<local-command')) and at:
-                cur = st['turn']
-                # A prompt queued while Claude is busy joins the running turn; after a long silence the
-                # old turn's end was lost, so start fresh.
-                if not (cur and not cur['pending'] and prev_at and at - prev_at < STALE_AFTER):
-                    st['turn'] = dict(since=at, doing=None, pending=_noise(text))
-            if st['headless']:
-                continue
-            if not _noise(text):
-                out.append(dict(at=at, frm='you', to='claude', kind='say', text=_clip(text), sid=st['sid']))
-        elif typ == 'assistant' and isinstance(c, list):
-            turn = st['turn']
-            if turn:
-                turn['pending'] = False
-            for x in c:
-                if not isinstance(x, dict):
-                    continue
-                if x.get('type') == 'text' and x.get('text', '').strip():
-                    e = dict(at=at, frm='claude', to='script' if st['headless'] else 'you', kind='say',
-                             text=_clip(x['text']), sid=st['sid'])
-                    sr = m.get('stop_reason')
-                    if sr in CLAUDE_END or sr == 'tool_use':
-                        e['phase'] = 'final' if sr in CLAUDE_END else 'progress'
-                    out.append(e)
-                elif x.get('type') == 'tool_use':
-                    inp = x.get('input') or {}
-                    desc = (inp.get('description') or inp.get('file_path') or inp.get('query')
-                            or inp.get('command') or inp.get('prompt') or '')
-                    step = f"{x.get('name')}: {_one_line(desc)}"
-                    out.append(dict(at=at, frm='claude', to=None, kind='work', text=step, sid=st['sid']))
-                    if turn:
-                        turn['doing'] = _one_line(step, STEP_LEN)
-            if m.get('stop_reason') in CLAUDE_END or d.get('isApiErrorMessage'):
-                st['turn'] = None
+            if x.get('type') == 'text' and isinstance(x.get('text'), str) and x['text'].strip():
+                e = dict(at=at, frm='claude', to='script' if st['headless'] else 'you', kind='say',
+                         text=_clip(x['text']), sid=st['sid'])
+                sr = m.get('stop_reason')
+                if sr in CLAUDE_END or sr == 'tool_use':
+                    e['phase'] = 'final' if sr in CLAUDE_END else 'progress'
+                out.append(e)
+            elif x.get('type') == 'tool_use' and isinstance(x.get('name'), str) and x['name']:
+                inp = _dict(x.get('input'))
+                desc = (inp.get('description') or inp.get('file_path') or inp.get('query')
+                        or inp.get('command') or inp.get('prompt') or '')
+                step = f"{x.get('name')}: {_one_line(desc)}"
+                out.append(dict(at=at, frm='claude', to=None, kind='work', text=step, sid=st['sid']))
+                if turn:
+                    turn['doing'] = _one_line(step, STEP_LEN)
+        if m.get('stop_reason') in CLAUDE_END or d.get('isApiErrorMessage'):
+            st['turn'] = None
 
 
 _claude_state = {}
@@ -398,15 +494,19 @@ def _timeline(hours=36, limit=None, now=None):
     cutoff = now - hours * 3600
     events, codex_tokens = [], None
     tasks = {'you': [], 'codex': [], 'claude': []}
-    codex_files = sorted(glob.glob(str(CODEX_HOME / 'sessions/*/*/*/rollout-*.jsonl')),
-                         key=os.path.getmtime, reverse=True)[:5]
+    codex_files = sorted(((m, p) for p in glob.glob(str(CODEX_HOME / 'sessions/*/*/*/rollout-*.jsonl'))
+                          for m in [_mtime(p)] if m is not None), reverse=True)[:5]
     seen = set()
-    for p in codex_files:
-        mtime = os.path.getmtime(p)
+    skipped = 0
+    for mtime, p in codex_files:
         if mtime < cutoff:
             continue
+        try:
+            ev, tok = codex_events(p, cutoff)
+        except OSError:                       # removed or unreadable since it was listed
+            continue
         seen.add(p)
-        ev, tok = codex_events(p, cutoff)
+        skipped += _codex_state[p].get('skipped', 0)
         events += ev
         if codex_tokens is None:
             codex_tokens = tok
@@ -418,10 +518,14 @@ def _timeline(hours=36, limit=None, now=None):
     claude_turns = []
     seen = set()
     for p in glob.glob(str(CLAUDE_HOME / 'projects/*/*.jsonl')):
-        mtime = os.path.getmtime(p)
-        if mtime >= cutoff:
+        mtime = _mtime(p)
+        if mtime is not None and mtime >= cutoff:
+            try:
+                st = claude_session(p)
+            except OSError:
+                continue
             seen.add(p)
-            st = claude_session(p)
+            skipped += st.get('skipped', 0)
             events += st['events']
             turn = st['turn']
             if turn and not turn['pending'] and _live(turn['since'], mtime, now):
@@ -465,4 +569,4 @@ def _timeline(hours=36, limit=None, now=None):
     events = sorted(events + [e for e in qwen.events(local) if e['at'] >= cutoff], key=lambda e: e['at'])
     if limit:
         events = events[-limit:]
-    return dict(now=now, events=events, status=status, codex_context_tokens=codex_tokens)
+    return dict(now=now, events=events, status=status, codex_context_tokens=codex_tokens, skipped=skipped)

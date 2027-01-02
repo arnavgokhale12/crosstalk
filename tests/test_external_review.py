@@ -2590,5 +2590,254 @@ class WakeSchedulingReview2(unittest.TestCase):
         self.assertIn('just ended', out[-1])
 
 
-if __name__ == '__main__':
-    unittest.main()
+
+class FeedRobustness(unittest.TestCase):
+    """Review P11: one unexpected log record never aborts the timeline."""
+
+    def test_iso_timestamps_parse_the_same_on_every_python(self):
+        from crosstalk.timefmt import iso_epoch
+        base = iso_epoch('2026-12-01T10:00:00+00:00')
+        self.assertAlmostEqual(iso_epoch('2026-12-01T10:00:00.123456789Z'), base + 0.123456, places=5)
+        self.assertAlmostEqual(iso_epoch('2026-12-01T10:00:00.5Z'), base + 0.5, places=5)
+        self.assertAlmostEqual(iso_epoch('2026-12-01T10:00:00.12Z'), base + 0.12, places=5)
+        for bad in (None, 5, 'yesterday', ''):
+            with self.assertRaises((TypeError, ValueError)):
+                iso_epoch(bad)
+
+    def test_odd_records_are_skipped_and_counted(self):
+        import json
+        from crosstalk import feed
+        good = lambda t: json.dumps(dict(type='response_item', timestamp='2026-12-01T10:00:00.123456789Z',
+                                         payload=dict(type='message', role='assistant',
+                                                      content=[dict(type='output_text', text=t)])))
+        lines = [good('one'), '[1, 2]', 'null', json.dumps(dict(type='response_item', payload='text')),
+                 json.dumps(dict(type='response_item', payload=dict(type='message', role='user', content='x'))),
+                 json.dumps(dict(type='response_item', payload=dict(type='message', role='user',
+                                                                    content=[None, 'x', dict(type='input_text', text=None)]))),
+                 json.dumps(dict(type='event_msg', payload=dict(type='token_count', info='x'))),
+                 good('two')]
+        st = dict(events=[], tokens=None, turns={})
+        feed._parse_codex(lines, st)
+        self.assertEqual([e['text'] for e in st['events']], ['one', 'two'])
+        self.assertGreater(st['events'][0]['at'], 0)               # nanosecond stamp kept on Python 3.9
+        self.assertGreaterEqual(st.get('skipped', 0), 2)
+        dumps = lambda o: json.dumps(o, separators=(',', ':'))   # Claude Code writes compact JSON
+        cl = [dumps(dict(type='user', timestamp='2026-12-01T10:00:00Z', message=None)),
+              dumps(dict(type='user', message='text')), '"just a string"',
+              dumps(dict(type='assistant', message=dict(content=[dict(type='text', text=None),
+                                                                      dict(type='tool_use', input='x'), 'y']))),
+              dumps(dict(type='assistant', timestamp='2026-12-01T10:00:01Z',
+                              message=dict(content=[dict(type='text', text='hello')])))]
+        st = dict(events=[], headless=None, seen_user=False, turn=None, last_at=0.0, sid='s')
+        feed._parse_claude(cl, st)
+        self.assertEqual([e['text'] for e in st['events'] if e['frm'] == 'claude'], ['hello'])
+
+    def test_a_file_removed_after_listing_is_ignored(self):
+        import os
+        import tempfile
+        from pathlib import Path
+        from unittest import mock
+        from crosstalk import feed
+        d = tempfile.mkdtemp()
+        self.addCleanup(__import__('shutil').rmtree, d, True)
+        cdir = Path(d, 'codex/sessions/2026/12/01')
+        cdir.mkdir(parents=True)
+        (cdir / 'rollout-a.jsonl').write_text('{}\n')
+        real = feed.glob.glob
+
+        def listing(pat):
+            out = real(pat)
+            return out + [pat.replace('*', 'gone')]             # listed, then deleted before it is read
+        with mock.patch.object(feed, 'CODEX_HOME', Path(d, 'codex')), \
+                mock.patch.object(feed, 'CLAUDE_HOME', Path(d, 'claude')), \
+                mock.patch.object(feed.glob, 'glob', listing), \
+                mock.patch.object(feed.qwen, 'calls', lambda now: []), \
+                mock.patch.object(feed.qwen, 'status', lambda *a: {}), \
+                mock.patch.object(feed.qwen, 'events', lambda *a: []):
+            r = feed.timeline(hours=36)
+        self.assertEqual(r['skipped'], 1)               # the '{}' record (no time); the removed file adds none
+        self.assertIn('codex', r['status'])
+
+    def test_skipped_records_are_shown(self):
+        from crosstalk import tui
+        d = dict(events=[], status={}, skipped=3, codex_context_tokens=None)
+        line = tui.header(d, 80, False, False, now=1.8e9)[1]
+        self.assertIn('3 log records skipped', tui.fit(line, 80))          # before the legend: survives 80 cols
+
+    def test_bad_bytes_infinite_numbers_and_odd_turn_ids(self):
+        import json
+        from crosstalk import feed
+        self.assertEqual(feed._first_ts(b'first\n{"timestamp": "\xff\xfe"}\n'), 0.0)     # no crash
+        st = dict(events=[], tokens=None, turns={'keep': dict(since=1.0, doing=None, kind='turn', typed=False)})
+        feed._parse_codex(['{"type":"event_msg","timestamp":"2026-12-01T10:00:00Z","payload":{"type":"token_count","info":'
+                           '{"last_token_usage":{"input_tokens":1e999}}}}',
+                           json.dumps(dict(type='event_msg', timestamp='2026-12-01T10:00:00Z',
+                                           payload=dict(type='task_started', turn_id=['x'], root_turn_id={}))),
+                           ], st)
+        self.assertIsNone(st['tokens'])                            # infinity is not a token count
+        feed._parse_codex(['{"type":"event_msg","timestamp":"2026-12-01T10:00:00Z","payload":{"type":"token_count","info":'
+                           '{"last_token_usage":{"input_tokens":' + '9' * 400 + '}}}}'], st)
+        self.assertIsNone(st['tokens'])                            # nor a number too large for a float
+        self.assertEqual(feed._ts('9999-12-31T23:59:59-23:59'), 0.0)   # local time would be year 10000
+        self.assertEqual(feed._ts('1969-12-31T00:00:00Z'), 0.0)
+        self.assertGreater(feed._ts('2026-12-01T10:00:00Z'), 0)
+        from crosstalk.safetext import strip_controls
+        t = strip_controls(json.loads('"a\\ud800b"'))
+        self.assertEqual(t, 'a\ufffdb')
+        t.encode('utf-8')                                          # writable to a UTF-8 terminal
+        self.assertEqual([k[0] for k in st['turns']], ['?'])        # an unusable id becomes a fallback id
+        feed._parse_codex([json.dumps(dict(type='event_msg', timestamp='2026-12-01T10:00:05Z',
+                                           payload=dict(type='task_started', turn_id='t', started_at=1e100)))], st)
+        self.assertEqual(st['turns']['t']['since'], feed._ts('2026-12-01T10:00:05Z'))   # bogus start: record time
+        self.assertEqual(st.get('skipped', 0), 2)          # the infinite and the 400-digit token counts
+
+    def test_a_record_with_an_unusable_time_changes_no_state(self):
+        import json
+        from crosstalk import feed
+        c = lambda o: json.dumps(o, separators=(',', ':'))
+        bogus = '9999-12-31T23:59:59-23:59'
+        cl = dict(events=[], headless=None, seen_user=False, turn=None, last_at=0.0, sid='s')
+        feed._parse_claude([c(dict(type='queue-operation', operation='enqueue', content='x', timestamp=bogus)),
+                            c(dict(type='user', timestamp=bogus, message=dict(content='ghost'))),
+                            c(dict(type='queue-operation', operation='enqueue', content='real',
+                                   timestamp='2026-12-01T10:00:00Z'))], cl)
+        self.assertEqual((cl['headless'], cl['seen_user']), (True, False))    # the valid enqueue decides
+        self.assertEqual(cl['skipped'], 2)
+        cx = dict(events=[], tokens=None, turns={})
+        msg = lambda role, text, ts: json.dumps(dict(type='response_item', timestamp=ts, payload=dict(
+            type='message', role=role, content=[dict(type='input_text' if role == 'user' else 'output_text',
+                                                     text=text)])))
+        feed._parse_codex([msg('user', '[from Claude] hi', bogus), msg('user', 'hello', '2026-12-01T10:00:00Z'),
+                           msg('assistant', 'reply', '2026-12-01T10:00:01Z')], cx)
+        self.assertEqual(cx['peer'], 'you')
+        self.assertEqual(cx['events'][-1]['to'], 'you')
+
+
+    def test_round7_malformed_lines_and_shapes_are_counted(self):
+        import json
+        from crosstalk import feed
+        ts = '2026-12-01T10:00:00Z'
+        st = dict(events=[], tokens=None, turns={})
+        feed._parse_codex(['{bad', json.dumps(dict(type='response_item', timestamp=ts, payload='bad')),
+                           json.dumps(dict(type='event_msg', timestamp=ts, payload=dict(type='token_count', info=None))),
+                           json.dumps(dict(type='session_meta', timestamp=ts, payload=dict(id='x')))], st)
+        self.assertEqual(st.get('skipped', 0), 2)          # null token info and an ignored record type are normal
+        c = lambda o: json.dumps(o, separators=(',', ':'))
+        cl = dict(events=[], headless=None, seen_user=False, turn=None, last_at=0.0, sid='s')
+        feed._parse_claude([c(dict(type='queue-operation', operation='enqueue', timestamp=ts, content={})),
+                            c(dict(type='user', timestamp='2026-12-01T10:00:01Z', message=dict(content='valid'))),
+                            '{"type":"user", broken'], cl)
+        self.assertIsNone(cl['headless'])                   # the malformed enqueue decided nothing
+        self.assertEqual([e['text'] for e in cl['events']], ['valid'])
+        self.assertEqual(cl['skipped'], 2)
+
+    def test_round7_an_oversized_record_is_drained_not_held(self):
+        import os
+        import tempfile
+        from unittest import mock
+        from crosstalk import feed
+        d = tempfile.mkdtemp()
+        self.addCleanup(__import__('shutil').rmtree, d, True)
+        path = os.path.join(d, 's.jsonl')
+        with open(path, 'wb') as f:
+            f.write(b'{"a":1}\n' + b'{"content":"' + b'x' * 5000 + b'"}\n' + b'{"b":2}\n')
+        st = dict(offset=0)
+        with mock.patch.object(feed, 'MAX_RECORD', 1000), mock.patch.object(feed, '_HEAD', 100), \
+                mock.patch.object(feed, '_PIECE', 100):
+            got = list(feed._lines_from(path, st))
+        self.assertEqual([g.strip() for g in got], ['{"a":1}', '{"b":2}'])
+        self.assertEqual((st['skipped'], st['offset']), (1, os.path.getsize(path)))
+
+    def test_round7_unclosed_pasted_tags_stay_linear(self):
+        import re
+        import time
+        from crosstalk import feed
+        old = lambda c: re.sub(r'<pasted_content[^>]*>.*?</pasted_content[^>]*>', '[pasted text]', c, flags=re.S)
+        for c in ('a <pasted_content x>hi</pasted_content> b', '<pasted_content><pasted_content>x</pasted_content>',
+                  '<pasted_content no end', 'x</pasted_content>'):
+            self.assertEqual(feed._strip_pasted(c), old(c))
+        t = time.monotonic()
+        feed._strip_pasted('<pasted_content' * 50000 + '</pasted_content>')
+        self.assertLess(time.monotonic() - t, 1.0)
+
+    def test_round7_usage_readings_survive_bad_numbers_and_years(self):
+        import json
+        from crosstalk import usage, agy_usage
+        self.assertIsNone(usage._epoch('9999-12-31T23:59:59.1-23:59'))
+        self.assertIsNone(usage._epoch(10 ** 400))
+        self.assertIsNone(agy_usage._epoch('9999-12-31T23:59:59.1-23:59'))
+        self.assertEqual(usage._pct(10 ** 400), 100.0)
+        self.assertEqual(usage.reset_text(dict(resets_at=1e300)), 'unknown')
+        line = json.dumps(dict(type='event_msg', timestamp='2026-12-01T10:00:00Z', payload=dict(
+            type='token_count', rate_limits=dict(
+                primary=dict(window_minutes=[], used_percent=5, resets_at=1.8e9),
+                secondary=dict(window_minutes=10080, used_percent=20, resets_at='9' * 400)))))
+        out = usage._codex_windows_from_line(line)
+        self.assertEqual(list(out), ['seven_day'])          # the malformed primary costs only itself
+        self.assertEqual(out['seven_day']['pct'], 20.0)
+        self.assertIsNone(out['seven_day']['resets_at'])
+
+
+    def test_round8_empty_enqueue_nested_nulls_and_long_pastes(self):
+        import json
+        from crosstalk import feed
+        c = lambda o: json.dumps(o, separators=(',', ':'))
+        new = lambda: dict(events=[], headless=None, seen_user=False, turn=None, last_at=0.0, sid='s')
+        st = new()
+        feed._parse_claude([c(dict(type='queue-operation', operation='enqueue', timestamp='2027-01-01T00:00:00Z',
+                                   content=None)),
+                            c(dict(type='user', timestamp='2027-01-01T00:00:01Z', message=dict(content='real')))], st)
+        self.assertEqual(([e['text'] for e in st['events']], st['skipped']), (['real'], 1))
+        st = new()
+        feed._parse_claude([c(dict(type='user', timestamp='2027-01-01T00:00:00Z', message=dict(content=[None]))),
+                            c(dict(type='queue-operation', operation='enqueue', timestamp='2027-01-01T00:00:01Z',
+                                   content='queued'))], st)
+        self.assertEqual((st['seen_user'], st['headless'], st['skipped']), (False, True, 1))
+        st = new()
+        st['turn'] = dict(since=1.8e9, doing=None, pending=False)
+        feed._parse_claude([c(dict(type='assistant', timestamp='2027-01-01T00:00:00Z',
+                                   message=dict(stop_reason='end_turn', content=[None])))], st)
+        self.assertIsNotNone(st['turn'])                    # a malformed reply ends no turn
+        text = feed._strip_pasted('<pasted_content>SECRET' + 'x' * 1_100_000 + '</pasted_content> actual question')
+        self.assertEqual(text, '[pasted text] actual question')
+
+    def test_round8_command_and_image_patterns_stay_linear(self):
+        import json
+        import time
+        from crosstalk import feed
+        ts = '2027-01-01T00:00:00Z'
+        lines = [json.dumps(dict(type='response_item', timestamp=ts, payload=dict(
+                     type='function_call', arguments='claude ' * 50000))),
+                 json.dumps(dict(type='response_item', timestamp=ts, payload=dict(
+                     type='function_call', arguments='cmd:a(' * 50000))),
+                 json.dumps(dict(type='response_item', timestamp=ts, payload=dict(
+                     type='message', role='assistant', content=[dict(type='output_text',
+                                                                     text='<image name=[Image #1]' * 50000)])))]
+        st = dict(events=[], tokens=None, turns={})
+        t = time.monotonic()
+        feed._parse_codex(lines, st)
+        self.assertLess(time.monotonic() - t, 2.0)
+        self.assertEqual(len(st['events']), 3)
+        self.assertEqual(feed.CLAUDE_CALL.search('cd x && claude --model m -p "hi"') is not None, True)
+
+    def test_round9_malformed_codex_message_parts_decide_nothing(self):
+        import json
+        from crosstalk import feed
+        msg = lambda role, content, ts: json.dumps(dict(type='response_item', timestamp=ts, payload=dict(
+            type='message', role=role, content=content)))
+        st = dict(events=[], tokens=None, turns={})
+        feed._parse_codex([msg('user', [None, dict(type='input_text', text='[from Claude] ghost')], '2027-01-01T00:00:00Z'),
+                           msg('user', [dict(type='input_text', text='hello')], '2027-01-01T00:00:01Z'),
+                           msg('assistant', [dict(type='output_text', text='reply')], '2027-01-01T00:00:02Z')], st)
+        self.assertEqual((st['peer'], st['events'][-1]['to'], st['skipped']), ('you', 'you', 1))
+
+    def test_round8_a_huge_integer_costs_only_its_own_window(self):
+        import json
+        from crosstalk import usage
+        line = ('{"type":"event_msg","timestamp":"2026-12-01T10:00:00Z","payload":{"type":"token_count",'
+                '"rate_limits":{"primary":{"window_minutes":300,"used_percent":' + '9' * 5000 + ',"resets_at":1800000000},'
+                '"secondary":{"window_minutes":10080,"used_percent":20,"resets_at":1800000000}}}}')
+        out = usage._codex_windows_from_line(line)
+        self.assertEqual(out['seven_day']['pct'], 20.0)
+        self.assertEqual(out['seven_day']['resets_at'], 1800000000.0)
+        self.assertIsNone(out['five_hour']['pct'])          # junk percent: unknown, never read as free

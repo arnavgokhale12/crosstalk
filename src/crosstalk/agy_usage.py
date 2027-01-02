@@ -11,7 +11,7 @@ import shutil
 import subprocess
 import threading
 import time
-from datetime import datetime
+from .timefmt import bounded, iso_epoch
 
 BUCKET = 'gemini-weekly'
 INTERVAL = 300        # seconds between background refreshes
@@ -29,8 +29,8 @@ BAD_BUCKET = 'malformed bucket'
 
 def _epoch(v):
     try:
-        return datetime.fromisoformat(str(v).replace('Z', '+00:00')).timestamp()
-    except (TypeError, ValueError):
+        return bounded(iso_epoch(str(v)))          # year 10000 or before 1970: not a reset time
+    except (TypeError, ValueError, OverflowError):
         return None
 
 
