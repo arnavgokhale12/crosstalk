@@ -11,6 +11,7 @@ Each event is a dict:
     phase (agent messages, when the log says) 'final' = the turn's answer, 'progress' = narration mid-turn
 """
 import glob
+import itertools
 import json
 import os
 import re
@@ -265,9 +266,10 @@ _codex_state = {}
 def codex_events(path, cutoff):
     """Events from one Codex rollout. The first read goes back far enough to cover `cutoff`
     (rollouts reach hundreds of MB); later reads only parse lines appended since."""
-    size = os.path.getsize(path)
+    stat = os.stat(path)
+    size, ino = stat.st_size, (stat.st_dev, stat.st_ino)
     st = _codex_state.get(path)
-    if st is None or size < st['offset'] or cutoff < st['cutoff']:
+    if st is None or size < st['offset'] or cutoff < st['cutoff'] or st.get('ino') != ino:
         start, chunk = size, 8_000_000
         with open(path, 'rb') as f:
             while start > 0:
@@ -282,9 +284,14 @@ def codex_events(path, cutoff):
                 f.seek(start - 1)
                 skip = f.read(1) != b'\n'
         st = _codex_state[path] = dict(offset=start, cutoff=cutoff, events=[], tokens=None, skip=skip,
-                                       turns={})
-    if size > st['offset']:
-        _parse_codex(_lines_from(path, st, _CODEX_SKIP), st)
+                                       turns={}, ino=ino, gen=next(_gen))
+        fresh = True          # the first read: MAX_BACK bounds it, and it keeps what it read
+    else:
+        fresh = False
+        st['cutoff'] = max(st['cutoff'], cutoff)       # catching up: trim to this window's start as it goes
+    if size > st['offset'] and size != st.get('stalled'):
+        lines = _lines_from(path, st, _CODEX_SKIP)
+        _parse_codex(lines if fresh else _bounded(lines, st, 'cutoff'), st)
     return st['events'], st['tokens']
 
 
@@ -293,11 +300,15 @@ _PIECE = 1 << 20    # skipped records are drained in pieces this size, never hel
 MAX_RECORD = 32_000_000   # a longer record is drained unread and counted as skipped, never held whole
 
 
-def _lines_from(path, st, skip=None):
+def _lines_from(path, st, skip=None, cap=None, stub=None):
     """Stream complete lines from st['offset'], one record in memory at a time, advancing the offset
     past each line as it is handed out. A partial final record (still being written) is left for the
-    next call. st['skip'] drops one leading partial line; records whose first 300 bytes match the
-    `skip` pattern are drained unread."""
+    next call, and st['stalled'] remembers the file size then, so an unchanged file is not reread.
+    st['skip'] drops one leading partial line; records whose first 300 bytes match the `skip` pattern
+    are drained unread. A record over `cap` bytes is drained and counted in st['skipped']; when `stub`
+    is given, the whole drained record is scanned (piece by piece) for the first match of stub.mark,
+    and stub(head, match) may return a small stand-in line that is handed out in its place."""
+    cap = MAX_RECORD if cap is None else min(cap, MAX_RECORD)     # read at call time (tests patch it)
     with open(path, 'rb') as f:
         f.seek(st['offset'])
         while True:
@@ -305,14 +316,24 @@ def _lines_from(path, st, skip=None):
             if not head:
                 return
             drop = st.get('skip') or (skip is not None and skip.search(head, 0, 300))
-            parts, n, last, big = ([] if drop else [head]), len(head), head, False
+            parts, n, last, big, found, prev = ([] if drop else [head]), len(head), head, False, None, b''
             while not last.endswith(b'\n'):
                 last = f.readline(_PIECE)
                 if not last:
-                    return                    # partial final record: offset stays before it
+                    st['stalled'] = f.tell()      # partial final record: offset stays before it; EOF as read
+                    return
                 n += len(last)
-                if not drop and n > MAX_RECORD:
-                    drop, big, parts = True, True, []
+                if not drop and n > cap:
+                    drop, big = True, True
+                    if stub is not None:                  # what was read so far, then each later piece
+                        for piece in parts + [last]:
+                            if found is None:
+                                m = stub.mark.search(prev + piece)
+                                found, prev = (m.group(1) if m else None), piece[-128:]
+                    parts = []
+                elif big and stub is not None and found is None:
+                    m = stub.mark.search(prev + last)
+                    found, prev = (m.group(1) if m else None), last[-128:]
                 if not drop:
                     parts.append(last)
             st['offset'] += n
@@ -320,6 +341,9 @@ def _lines_from(path, st, skip=None):
                 st['skip'] = False
                 if big:
                     st['skipped'] = st.get('skipped', 0) + 1
+                    line = stub(head, found) if stub else None
+                    if line:
+                        yield line
                 continue
             yield (head if len(parts) == 1 else b''.join(parts)).decode('utf-8', 'replace')
 
@@ -447,18 +471,70 @@ def _claude_record(d, st, out):
 
 
 _claude_state = {}
+CLAUDE_RECORD = 2_000_000     # a longer Claude record (a pasted file, an image) is drained and counted
+# The first unescaped ISO timestamp key in a record: in Claude Code's layout, its own timestamp (a
+# timestamp inside message text is escaped, \"timestamp\").
+_BIG_TIME = re.compile(rb'(?<!\\)"timestamp":\s*"(\d{4}-\d\d-\d\dT[^"\\]{1,40})"')
+_gen = itertools.count(1)     # bumped whenever a session's cached events change (see _timeline's signature)
 
 
-def claude_session(path):
-    """Events and turn state for one Claude Code session file; later calls only parse appended lines."""
-    size = os.path.getsize(path)
+class _claude_activity:
+    """For a Claude record over CLAUDE_RECORD (a pasted file, an image, a huge tool result): no event and
+    no turn change, but its time still counts as activity, so a busy turn is not mistaken for a stale one.
+    The time is the record's first unescaped timestamp key, wherever it sits in the record."""
+    mark = _BIG_TIME
+
+    def __init__(self, st):
+        self.st = st
+
+    def __call__(self, head, found):
+        if re.match(rb'\{[^{]*"isSidechain":true', head) or not found:
+            return None
+        t = _ts(found.decode('utf-8', 'replace'))
+        if t:
+            self.st['last_at'] = t
+        return None
+
+
+def _bounded(lines, st, key, floor=4096):
+    """Pass lines through, trimming st['events'] to st[key] whenever the list has doubled since the last
+    trim (and holds at least `floor` events), so replaying a long history keeps about the window in
+    memory, never every expired event. Each event's text is clipped, so the count bounds the bytes."""
+    limit = max(floor, 2 * len(st['events']))
+    for line in lines:
+        yield line
+        if len(st['events']) >= limit and key in st:
+            _trim(st, st[key], key)
+            limit = max(floor, 2 * len(st['events']))
+
+
+def claude_session(path, cutoff=None):
+    """Events and turn state for one Claude Code session file; later calls only parse appended lines.
+    Events before an earlier trim (see _trim) are gone, so a wider window than that, or a call with no
+    window at all, rereads the file. A file replaced under the same name (new inode) is reread too."""
+    stat = os.stat(path)
+    size, ino = stat.st_size, (stat.st_dev, stat.st_ino)
     st = _claude_state.get(path)
-    if st is None or size < st['offset']:
+    if (st is None or size < st['offset'] or st.get('ino') != ino
+            or ('trimmed' in st and (cutoff is None or cutoff < st['trimmed']))):
         st = _claude_state[path] = dict(offset=0, events=[], headless=None, seen_user=False, turn=None,
-                                        last_at=0.0, sid=Path(path).stem)
-    if size > st['offset']:
-        _parse_claude(_lines_from(path, st), st)
+                                        last_at=0.0, sid=Path(path).stem, ino=ino, gen=next(_gen))
+    if cutoff is not None:
+        st['trimmed'] = max(st.get('trimmed', cutoff), cutoff)    # replay trims to this window's start
+    if size > st['offset'] and size != st.get('stalled'):
+        _parse_claude(_bounded(_lines_from(path, st, cap=CLAUDE_RECORD, stub=_claude_activity(st)), st, 'trimmed'), st)
     return st
+
+
+def _trim(st, cutoff, key):
+    """Drop cached events older than the window so a long-running viewer stays bounded. st[key] records
+    how far back the cache still reaches; a later, wider window rereads the file. Events stamped in the
+    future are kept (a bad clock on the writing machine is shown, not hidden)."""
+    ev = st['events']
+    if any(e['at'] < cutoff for e in ev):            # log order is not always time order
+        ev[:] = [e for e in ev if e['at'] >= cutoff]  # in place: a running parser holds this list
+        st['gen'] = next(_gen)
+    st[key] = max(st.get(key, cutoff), cutoff)
 
 
 def claude_events(path):
@@ -482,6 +558,35 @@ def _prune(cache, keep):
     """Forget sessions that fell out of the window; they are re-read from disk if they come back."""
     for p in [p for p in cache if p not in keep]:
         del cache[p]
+        _merged.clear()
+
+
+_merged = {}      # the last merged timeline and the file signature it was built from
+
+
+def _merge(events, cutoff):
+    """-> (sorted, cleaned copies of the events in the window, {sid: who started that session}).
+    The cached session events are read, never changed."""
+    events = sorted((e for e in events if e['at'] >= cutoff), key=lambda e: e['at'])
+    # A headless Claude session that began right after Codex ran `claude -p` was started by Codex.
+    calls = [e['at'] for e in events if e['frm'] == 'codex' and e['kind'] == 'call']
+    starter, frm = {}, {}
+    for e in events:
+        if e.get('headless'):
+            by_codex = any(0 <= e['at'] - c <= LINK_WINDOW for c in calls)
+            frm[id(e)] = starter[e['sid']] = 'codex' if by_codex else 'script'
+    out = []
+    for e in events:
+        c = dict(e, kind='work' if e['kind'] == 'call' else e['kind'],      # log text is data: no escapes
+                 text=strip_controls(('started a Claude task: ' + e['text']) if e['kind'] == 'call' else e['text']))
+        if id(e) in frm:
+            c['frm'] = frm[id(e)]
+        if e['frm'] == 'claude' and e['to'] == 'script':
+            c['to'] = starter.get(e.get('sid'), 'script')
+        c.pop('headless', None)
+        c.pop('sid', None)
+        out.append(c)
+    return out, starter
 
 
 def _timeline(hours=36, limit=None, now=None):
@@ -498,6 +603,7 @@ def _timeline(hours=36, limit=None, now=None):
                           for m in [_mtime(p)] if m is not None), reverse=True)[:5]
     seen = set()
     skipped = 0
+    sig = []
     for mtime, p in codex_files:
         if mtime < cutoff:
             continue
@@ -506,6 +612,9 @@ def _timeline(hours=36, limit=None, now=None):
         except OSError:                       # removed or unreadable since it was listed
             continue
         seen.add(p)
+        _trim(_codex_state[p], cutoff, 'cutoff')
+        ev = _codex_state[p]['events']
+        sig.append((p, _codex_state[p]['gen'], _codex_state[p]['offset'], len(ev)))
         skipped += _codex_state[p].get('skipped', 0)
         events += ev
         if codex_tokens is None:
@@ -521,37 +630,30 @@ def _timeline(hours=36, limit=None, now=None):
         mtime = _mtime(p)
         if mtime is not None and mtime >= cutoff:
             try:
-                st = claude_session(p)
+                st = claude_session(p, cutoff)
             except OSError:
                 continue
             seen.add(p)
+            _trim(st, cutoff, 'trimmed')
+            sig.append((p, st['gen'], st['offset'], len(st['events'])))
             skipped += st.get('skipped', 0)
             events += st['events']
             turn = st['turn']
             if turn and not turn['pending'] and _live(turn['since'], mtime, now):
                 claude_turns.append((st['sid'], turn))
     _prune(_claude_state, seen)
-    events = sorted((e for e in events if e['at'] >= cutoff), key=lambda e: e['at'])
-
-    # A headless Claude session that began right after Codex ran `claude -p` was started by Codex.
-    calls = [e['at'] for e in events if e['frm'] == 'codex' and e['kind'] == 'call']
-    starter = {}
-    for e in events:
-        if e.get('headless'):
-            by_codex = any(0 <= e['at'] - c <= LINK_WINDOW for c in calls)
-            e['frm'] = starter[e['sid']] = 'codex' if by_codex else 'script'
-    for e in events:
-        if e['frm'] == 'claude' and e['to'] == 'script':
-            e['to'] = starter.get(e.get('sid'), 'script')
+    # Every cached event is inside the window now (_trim); a session's gen changes whenever its cached
+    # events are rebuilt or trimmed, and offset/count whenever they grow, so an equal signature means
+    # equal events.
+    sig = tuple(sig)
+    if _merged.get('sig') == sig:                 # nothing new on disk: reuse the merged, cleaned events
+        events, starter = _merged['events'], _merged['starter']
+    else:
+        events, starter = _merge(events, cutoff)
+        _merged.update(sig=sig, events=events, starter=starter, rev=next(_gen))
     for sid, turn in claude_turns:
         kind = 'delegated' if starter.get(sid) == 'codex' else 'turn'
         tasks['claude'].append(dict(since=turn['since'], doing=strip_controls(turn['doing']) if turn['doing'] else turn['doing'], kind=kind))
-    events = [dict(e, kind='work' if e['kind'] == 'call' else e['kind'],     # log text is data: no escapes
-                   text=strip_controls(('started a Claude task: ' + e['text']) if e['kind'] == 'call' else e['text']))
-              for e in events]
-    for e in events:
-        e.pop('headless', None)
-        e.pop('sid', None)
 
     status = {}
     for who in ('you', 'codex', 'claude'):
@@ -566,7 +668,10 @@ def _timeline(hours=36, limit=None, now=None):
                            since=top.get('since'), doing=top.get('doing'), tasks=mine_tasks)
     local = qwen.calls(now)
     status['qwen'] = qwen.status(local, now)
-    events = sorted(events + [e for e in qwen.events(local) if e['at'] >= cutoff], key=lambda e: e['at'])
+    extra = [e for e in qwen.events(local) if e['at'] >= cutoff]
+    if extra:
+        events = sorted(events + extra, key=lambda e: e['at'])
     if limit:
         events = events[-limit:]
-    return dict(now=now, events=events, status=status, codex_context_tokens=codex_tokens, skipped=skipped)
+    events = [dict(e) for e in events]            # callers get copies; the merged cache stays clean
+    return dict(now=now, rev=_merged['rev'], events=events, status=status, codex_context_tokens=codex_tokens, skipped=skipped)

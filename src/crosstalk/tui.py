@@ -158,8 +158,8 @@ def build_lines(d, width, show_work, only_hand, compact=False):
 
 def content_key(d):
     """Small fingerprint of the events; the body is rewrapped only when it changes."""
-    return hash(tuple((e['at'], e['frm'], e['to'], e['kind'], e['text'] if e['frm'] == 'qwen' else len(e['text']))
-                      for e in d['events']))
+    return hash((d.get('rev'), tuple((e['at'], e['frm'], e['to'], e['kind'], e['text'] if e['frm'] == 'qwen' else len(e['text']))
+                                     for e in d['events'])))      # rev: the feed rebuilt its events
 
 
 class Body:

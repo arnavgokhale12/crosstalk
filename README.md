@@ -7,7 +7,7 @@ Run `crosstalk` to see each agent’s current turn, delegated work and remaining
 - [Five-hour history and session handoffs](#five-hour-history-and-session-handoffs) · Press **u** in the terminal or select **Windows** in the browser.
 - [Roadmap and acceptance checks](ROADMAP.md) · Verification, recovery and the two-week field trial.
 - [Implementation guide](docs/implementation.md) · Plan for M4–M10, separating built from planned work, plus guardrails and acceptance tests.
-- [Performance and memory](docs/performance.md) · Peak memory fell from 1,079 to 85 MiB in a local log benchmark.
+- [Performance and memory](docs/performance.md) · In one local benchmark on one Mac, the streaming reader's peak memory was 85 MiB against 1,079 MiB for the earlier whole-file reader; an unchanged refresh reads no Codex or Claude session-log bytes (tested).
 - [Nine live trials](docs/pilot.md) · Parallel scheduling took 28.4% less time than serial execution across three lookups. Standalone Codex was fastest overall.
 - [Parallel work and handoffs](#coordinated-runs-opt-in) · Independent research can run alongside an edit. Each dependent step waits for its inputs.
 - [Local scout](docs/local-scout.md) · Opt-in text tasks on a local Ollama model. It did not pass its quality benchmark, so treat answers as drafts.

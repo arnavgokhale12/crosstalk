@@ -9,10 +9,12 @@ only timings, byte/stat counts, cache sizes and payload sizes.
 Each target runs in its own subprocess so RSS and import state are clean.
 """
 import argparse
+import atexit
 import builtins
 import glob
 import json
 import os
+import shutil
 import statistics
 import subprocess
 import sys
@@ -85,6 +87,11 @@ class _Proxy:
         C.bytes += len(b)
         return b
 
+    def readline(self, *a):
+        b = self._f.readline(*a)
+        C.bytes += len(b)
+        return b
+
     def __iter__(self):
         for ln in self._f:
             C.bytes += len(ln)
@@ -143,6 +150,7 @@ def child(root, calls, synthetic):
     out = {'root': root}
     if synthetic:
         tmp = Path(tempfile.mkdtemp(prefix='ctbench-'))
+        atexit.register(shutil.rmtree, tmp, True)      # the fixture is about 70 MB: never leave it behind
         cx_file, cl_file = build_fixture(tmp)
         os.environ['CODEX_HOME'] = str(tmp / 'codex')
         os.environ['CLAUDE_CONFIG_DIR'] = str(tmp / 'claude')
@@ -163,8 +171,8 @@ def child(root, calls, synthetic):
     out['warm'] = measure(tl, calls)
     d = tl()
     out['events_returned'] = len(d['events'])
-    out['cache'] = dict(claude_files=len(feed._cache),
-                        claude_events=sum(len(v[1]) for v in feed._cache.values()),
+    out['cache'] = dict(claude_files=len(feed._claude_state),
+                        claude_events=sum(len(v['events']) for v in feed._claude_state.values()),
                         codex_files=len(getattr(feed, '_codex_state', {})),
                         codex_events=sum(len(s['events']) for s in getattr(feed, '_codex_state', {}).values()))
     if usage:

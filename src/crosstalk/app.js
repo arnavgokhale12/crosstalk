@@ -14,7 +14,7 @@ function render(d){
  let ev=d.events.filter(e=>e.at>=cut);
  if(only)ev=ev.filter(e=>e.kind==='say'&&((e.frm==='codex'&&e.to==='claude')||(e.frm==='claude'&&e.to==='codex')));
  else if(!work)ev=ev.filter(e=>e.kind!=='work');
- const sig=ev.length+':'+(ev.length?ev[ev.length-1].at:0)+work+only+comp+ev.filter(e=>e.frm==='qwen').map(e=>e.at+e.text).join();
+ const sig=d.rev+':'+ev.length+':'+(ev.length?ev[ev.length-1].at:0)+work+only+comp+ev.filter(e=>e.frm==='qwen').map(e=>e.at+e.text).join();
  if(sig===lastSig)return;lastSig=sig;
  let html='',lastDay='',runs=0;
  for(let i=0;i<ev.length;i++){const e=ev[i],dd=day(e.at);
@@ -65,8 +65,10 @@ function status(d){last=d;gotAt=performance.now();for(const w of ['codex','claud
  document.getElementById('w-codex').title=cs.doing||'';document.getElementById('w-claude').title=ls.doing||'';
  document.getElementById('w-qwen').title=qs.doing||(qs.recent?qs.recent.doing:'Local model calls made by Crosstalk');
  document.getElementById('updated').textContent='Updated '+new Date().toLocaleTimeString([], {hour:'numeric',minute:'2-digit',second:'2-digit'});}
-async function tick(){try{const d=await (await fetch('/feed',{cache:'no-store'})).json();status(d);if(!feedEl.hidden)render(d);}catch(e){last=null;document.getElementById('updated').textContent='Feed offline: is crosstalk web still running?';}}
-tick();setInterval(tick,4000);
+let tickBusy=false;   // one request at a time: a slow response is never overtaken or starved
+async function tick(){if(tickBusy)return;tickBusy=true;try{const d=await (await fetch('/feed',{cache:'no-store',signal:AbortSignal.timeout(30000)})).json();status(d);if(!feedEl.hidden)render(d);}catch(e){last=null;document.getElementById('updated').textContent='Feed offline: is crosstalk web still running?';}finally{tickBusy=false;}}
+tick();setInterval(()=>{if(!document.hidden)tick();},4000);   // no polling in a hidden tab
+document.addEventListener('visibilitychange',()=>{if(!document.hidden){tick();loadRetry();if(!winEl.hidden)loadWindows();}});
 // ---------- Next workflow retry: saved scheduler state from /retry, same meanings as retry_rows() in tui.py ----------
 // retry wording: pure, no page access
 const RWHO={codex:'Codex',claude:'Claude',agy:'Antigravity',qwen:'Qwen (local)'},RPILLS=['codex','claude','qwen'];
@@ -144,12 +146,14 @@ function drawRetry(){if(rtData===undefined)return;
   if(v.bad)rtEl.appendChild(el('div','rt-bad',v.bad)).title=v.badAll;}
  rtEl.querySelectorAll('.rt-left').forEach((n,i)=>{n.textContent=v.rows.filter(r=>r.left)[i].left;});
  const ck=rtEl.querySelector('.rt-checks');if(ck)ck.textContent=v.checks;}
-async function loadRetry(){
+let retryBusy=false;
+async function loadRetry(){if(retryBusy)return;retryBusy=true;
  try{const a=await fetch('/retry',{cache:'no-store',signal:AbortSignal.timeout(4000)});if(!a.ok)throw Error(a.status);
   const r=await a.json();retryView(r,r.now);rtData=r;rtAt=performance.now();}
  catch(e){rtData=null;}
+ finally{retryBusy=false;}
  drawRetry();}
-loadRetry();setInterval(loadRetry,5000);setInterval(drawRetry,1000);
+loadRetry();setInterval(()=>{if(!document.hidden)loadRetry();},5000);setInterval(drawRetry,1000);
 // ---------- Windows view: built with DOM nodes and textContent only (no HTML from data) ----------
 const WNAME={codex:'Codex',claude:'Claude',agy:'Antigravity'},WAGENTS=['codex','claude','agy'];
 const winEl=document.getElementById('windows'),controls=document.querySelector('.controls');
@@ -220,8 +224,10 @@ function renderWindows(r){
  for(const w of r.windows.slice(0,200)){const tr=el('tr');[WNAME[w.agent]||w.agent,when(w.start),when(w.reset),pct(w.left),w.status,ago(w.observed,now)].forEach(v=>tr.appendChild(el('td',null,v)));tb.appendChild(tr);}
  const sc=el('div');sc.style.overflowX='auto';sc.appendChild(tb);det.appendChild(sc);winEl.appendChild(det);
  if(scrollY!==y)scrollTo(0,y);}
-async function loadWindows(){try{const r=await (await fetch('/windows',{cache:'no-store'})).json();renderWindows(r);}
- catch(e){winEl.replaceChildren(el('p','empty','Windows report offline: is crosstalk web still running?'));}}
+let winBusy=false;
+async function loadWindows(){if(winBusy)return;winBusy=true;try{const r=await (await fetch('/windows',{cache:'no-store',signal:AbortSignal.timeout(30000)})).json();renderWindows(r);}
+ catch(e){winEl.replaceChildren(el('p','empty','Windows report offline: is crosstalk web still running?'));}
+ finally{winBusy=false;}}
 function route(){const w=location.hash==='#windows';winEl.hidden=!w;feedEl.hidden=w;controls.hidden=w;if(w)jump.style.display='none';
  for(const [id,on] of [['nav-windows',w],['nav-log',!w]]){const n=document.getElementById(id);if(on)n.setAttribute('aria-current','page');else n.removeAttribute('aria-current');}
  clearInterval(winTimer);winTimer=null;
