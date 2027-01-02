@@ -958,5 +958,73 @@ class WakeOnRun(Base):
         self.assertTrue(any(f'armed 1/{o.MAX_WAKES}' in l for l in out), out)
 
 
+class RuntimeDag(Base):
+    """Review P21 (TST-06): dependencies are honoured while running, not only when the plan is parsed."""
+
+    def setUp(self):
+        home = tempfile.TemporaryDirectory()                # never the real trust file or config
+        self.addCleanup(home.cleanup)
+        # Patched before Base.setUp, so the cleanup (after Base.tearDown) restores the caller's env.
+        for p in (mock.patch.dict(os.environ, HOME=home.name, XDG_CONFIG_HOME=str(Path(home.name) / '.config')),
+                  mock.patch.dict(o.LAST_SAVED)):
+            p.start()
+            self.addCleanup(p.stop)
+        super().setUp()
+
+    def diamond(self, slow):
+        steps = plan(('Root', 'small', 'read', []), ('Left', 'small', 'read', [1]),
+                     ('Right', 'small', 'read', [1]), ('Join', 'small', 'read', [2, 3]))   # a read: any idle agent
+        self.update(planner=[{'out': steps}],
+                    researcher=[{'out': 'SUMMARY: answer-@STEP@\nNEXT: none'}],
+                    **{f'researcher:{slow}': [{'sleep': 0.6, 'out': 'SUMMARY: answer-@STEP@\nNEXT: none'}]})
+        self.assertEqual(self.coord().start('goal'), 0, self.lines)
+        root, left, right = (self.calls(step=t)[0] for t in ('Root', 'Left', 'Right'))
+        join = self.calls(step='Join')[0]
+        self.assertGreaterEqual(min(left['t0'], right['t0']), root['t1'])
+        self.assertGreaterEqual(join['t0'], max(left['t1'], right['t1']))   # waited for the slow branch
+        self.assertIn('answer-Left', join['text'])
+        self.assertIn('answer-Right', join['text'])
+        self.assertEqual([len(self.calls(step=t)) for t in ('Root', 'Left', 'Right')], [1, 1, 1])
+
+    def test_diamond_waits_for_a_slow_left_branch(self):
+        self.diamond('Left')
+
+    def test_diamond_waits_for_a_slow_right_branch(self):
+        self.diamond('Right')
+
+    def test_depends_on_is_an_alias_at_runtime(self):
+        # Third names only First: without the alias it would get the implicit [2] and wait for Second.
+        self.update(planner=[{'out': json.dumps({'steps': [
+            {'title': 'First', 'size': 'small', 'kind': 'read', 'deps': [], 'instructions': 'x'},
+            {'title': 'Second', 'size': 'small', 'kind': 'read', 'deps': [1], 'instructions': 'y'},
+            {'title': 'Third', 'size': 'small', 'kind': 'read', 'depends_on': [1], 'instructions': 'z'}]})}],
+                    researcher=[{'out': 'SUMMARY: done-@STEP@\nNEXT: none'}],
+                    **{'researcher:Second': [{'barrier': 'st', 'out': 'SUMMARY: done-@STEP@\nNEXT: none'}],
+                       'researcher:Third': [{'barrier': 'st', 'out': 'SUMMARY: done-@STEP@\nNEXT: none'}]})
+        self.assertEqual(self.coord().start('goal'), 0, self.lines)
+        self.assertEqual([s['deps'] for s in self.state()['steps']], [[], [1], [1]])
+        a, b, c = (self.calls(step=t)[0] for t in ('First', 'Second', 'Third'))
+        self.assertGreaterEqual(c['t0'], a['t1'])
+        self.assertTrue(overlap(b, c), 'Third waited for Second')
+        self.assertIn('done-First', c['text'])
+
+    def test_null_deps_are_serial_and_empty_deps_are_independent(self):
+        def run(deps):
+            steps = [{'title': t, 'size': 'small', 'kind': 'read', 'instructions': t, 'deps': deps}
+                     for t in ('One', 'Two')]
+            self.update(planner=[{'out': json.dumps({'steps': steps})}],
+                        researcher=[{'barrier': 'r', 'out': 'SUMMARY: ok\nNEXT: none'}] if deps == [] else
+                        [{'sleep': 0.2, 'out': 'SUMMARY: ok\nNEXT: none'}])
+            self.assertEqual(self.coord().start('goal', fresh=True) if self.state() else self.coord().start('goal'),
+                             0, self.lines)
+            return self.calls(step='One')[-1], self.calls(step='Two')[-1], [s['deps'] for s in self.state()['steps']]
+        a, b, deps = run(None)
+        self.assertEqual(deps, [[], [1]])
+        self.assertGreaterEqual(b['t0'], a['t1'])            # Two after One, not merely apart
+        a, b, deps = run([])
+        self.assertEqual(deps, [[], []])
+        self.assertTrue(overlap(a, b), 'independent reads did not run at the same time')
+
+
 if __name__ == '__main__':
     unittest.main()

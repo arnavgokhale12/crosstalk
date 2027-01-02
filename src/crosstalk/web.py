@@ -205,13 +205,14 @@ def retry_payload():
                 'checks': {'state': 'off', 'interval': None, 'last_check': None}, 'problems': []}
 
 
+_HOST = re.compile(r'(\[[^\]]*\]|[^:\[\]]*)(?::([0-9]{1,5}))?')
+
+
 def _local_host(host):
-    h = (host or '').strip().lower()
-    if h.startswith('['):
-        h = h[:h.find(']') + 1]
-    else:
-        h = h.split(':')[0]
-    return h in LOCAL_HOSTS
+    """True only for a loopback name with an optional port (1-65535, ASCII digits): nothing may follow
+    it (no '[::1].evil'). Only spaces and tabs around it are ignored."""
+    m = _HOST.fullmatch((host or '').strip(' \t').lower())
+    return bool(m) and m.group(1) in LOCAL_HOSTS and (m.group(2) is None or 0 < int(m.group(2)) <= 65535)
 
 
 CSP = ("default-src 'none'; script-src 'self'; connect-src 'self'; style-src 'self' 'unsafe-inline'; "

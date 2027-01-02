@@ -1097,16 +1097,16 @@ def apply_key(action, vs, page):
 def main():
     fd = sys.stdin.fileno()
     old = termios.tcgetattr(fd)
-    tty.setcbreak(fd)
     out = sys.stdout
-    out.write(f'{CSI}?1049h{CSI}?25l{CSI}?7l')     # alt screen, hide cursor, no autowrap
-    out.flush()
-    vs = dict(show_work=True, only_hand=False, scroll=0, compact=COMPACT_DEFAULT)
-    agy_usage.start()             # single background daemon: quota query only, every 5 minutes
-    recorder = web.QuotaRecorder()   # passive quota history: at most one local write every 2 minutes, off-thread
-    body, scr = Body(), Screen(out)
-    d, last_fetch, last_local, last_retry, last_tick, dirty, frame = None, 0.0, 0.0, 0.0, -1, True, []
-    try:
+    try:                          # from here on, however main ends, the terminal is given back
+        tty.setcbreak(fd)
+        out.write(f'{CSI}?1049h{CSI}?25l{CSI}?7l')     # alt screen, hide cursor, no autowrap
+        out.flush()
+        vs = dict(show_work=True, only_hand=False, scroll=0, compact=COMPACT_DEFAULT)
+        agy_usage.start()             # single background daemon: quota query only, every 5 minutes
+        recorder = web.QuotaRecorder()   # passive quota history: at most one local write every 2 minutes, off-thread
+        body, scr = Body(), Screen(out)
+        d, last_fetch, last_local, last_retry, last_tick, dirty, frame = None, 0.0, 0.0, 0.0, -1, True, []
         while True:
             now = time.time()
             if now - last_fetch > FETCH_EVERY:
