@@ -2841,3 +2841,232 @@ class FeedRobustness(unittest.TestCase):
         self.assertEqual(out['seven_day']['pct'], 20.0)
         self.assertEqual(out['seven_day']['resets_at'], 1800000000.0)
         self.assertIsNone(out['five_hour']['pct'])          # junk percent: unknown, never read as free
+
+
+
+class HistoryRobustness(unittest.TestCase):
+    """Review P17: quota history is never wiped, mis-timed or read as idle when nothing was checked."""
+
+    def env(self):
+        import os
+        import tempfile
+        from unittest import mock
+        d = tempfile.TemporaryDirectory()
+        self.addCleanup(d.cleanup)
+        # both the state and the scout cache live in the temporary folder: never the real ones
+        m = mock.patch.dict(os.environ, CROSSTALK_STATE_DIR=d.name, XDG_CACHE_HOME=os.path.join(d.name, 'cache'))
+        m.start()
+        self.addCleanup(m.stop)
+        from crosstalk import windows
+        return windows._paths()[1]
+
+    def test_an_unreadable_history_is_moved_aside_not_overwritten(self):
+        import contextlib
+        import io
+        from crosstalk import windows
+        path = self.env()
+        path.parent.mkdir(parents=True, exist_ok=True)
+        for body in ('{"v": 2, "windows": []}', '{not json', '[1]'):
+            path.write_text(body)
+            with contextlib.redirect_stderr(io.StringIO()) as err:
+                windows.annotate(focus='f', now=1.8e9)
+            self.assertIn('moved aside', err.getvalue())
+            self.assertEqual(windows._load(path)['notes'][-1]['focus'], 'f')     # a fresh, readable file
+        kept = sorted(p.read_text() for p in path.parent.glob(path.name + '.bad-*'))
+        self.assertEqual(kept, sorted(['{"v": 2, "windows": []}', '{not json', '[1]']))
+        for i in range(windows.BAD_KEPT + 2):
+            path.write_text('junk')
+            with contextlib.redirect_stderr(io.StringIO()):
+                windows.annotate(focus=str(i), now=1.8e9 + i)
+        self.assertEqual(len(list(path.parent.glob(path.name + '.bad-*'))), windows.BAD_KEPT)
+        with contextlib.redirect_stderr(io.StringIO()) as err:                   # a readable file stays put
+            windows.annotate(focus='ok', now=1.8e9 + 99)
+        self.assertEqual(err.getvalue(), '')
+
+    def test_saved_history_never_exceeds_the_readable_size(self):
+        from unittest import mock
+        from crosstalk import windows
+        data = windows._empty()
+        data['samples'] = [{'t': i, 'runs': {}, 'scouts': [], 'pad': 'x' * 500} for i in range(200)]
+        with mock.patch.object(windows, 'STATE_MAX_BYTES', 20_000):
+            raw = windows._encode(data)
+        self.assertLessEqual(len(raw), 20_000)
+        self.assertEqual(data['samples'][-1]['t'], 199)                          # the newest are kept
+
+    def test_compaction_moves_as_little_usage_as_possible(self):
+        from unittest import mock
+        from crosstalk import windows
+        w = {}
+        with mock.patch.object(windows, 'MAX_READINGS', 4):
+            for t, used in ((0, 10), (100, 20), (200, 20), (300, 30), (400, 35)):
+                windows._add_reading(w, t, used, 'x')
+        self.assertEqual([r[0] for r in w['readings']], [0, 100, 300, 400])      # the no-change reading went
+        self.assertEqual(windows._used_in([dict(w, agent='codex')], 0, 150), {'codex': 10})
+        w = {}
+        with mock.patch.object(windows, 'MAX_READINGS', 3):
+            for t, used in ((0, 10), (100, 20), (110, 30), (400, 40)):
+                windows._add_reading(w, t, used, 'x')
+        self.assertEqual([r[0] for r in w['readings']], [0, 110, 400])           # moved 10 s, not 300 s
+        self.assertEqual(w['readings'][-1][1] - w['readings'][0][1], 30)          # the total is kept
+
+    def test_failed_evidence_is_never_read_as_idle(self):
+        from unittest import mock
+        from crosstalk import windows
+        self.env()
+        with mock.patch.object(windows, '_runs', side_effect=RuntimeError), \
+                mock.patch.object(windows, '_scouts', lambda now: []):
+            windows.record({}, now=1.8e9)
+        data = windows._locked(lambda d: d, write=False)
+        self.assertTrue(data['samples'][-1]['failed'])
+        self.assertFalse(windows._activity_checked(data['samples'], 1.8e9 - 10, 1.8e9 + 10))
+        with mock.patch.object(windows, '_runs', lambda: None), mock.patch.object(windows, '_scouts', lambda now: []):
+            windows.record({}, now=1.8e9 + 60)
+        with mock.patch.object(windows, '_runs', lambda: {}), mock.patch.object(windows, '_scouts', lambda now: []):
+            windows.record({}, now=1.8e9 + 120)
+        data = windows._locked(lambda d: d, write=False)
+        self.assertEqual([bool(s.get('failed')) for s in data['samples']], [True, True, False])
+        self.assertTrue(windows._activity_checked(data['samples'], 1.8e9 + 100, 1.8e9 + 200))
+
+    def test_round1_a_damaged_v1_history_is_moved_aside(self):
+        import contextlib
+        import io
+        import json
+        from crosstalk import windows
+        path = self.env()
+        path.parent.mkdir(parents=True, exist_ok=True)
+        for doc in ({'v': 1, 'windows': {'codex': [1, 2]}, 'samples': []},
+                    {'v': 1, 'windows': [1, 2]},
+                    {'v': 1, 'windows': [{'agent': 'codex', 'reset': 1.8e9, 'start': 1.8e9 - 18000,
+                                          'readings': [['x', 5, 'k']]}]},
+                    {'v': 1, 'samples': [{'t': 'soon'}]},
+                    {'v': 1, 'samples': [{'t': 100, 'scouts': [{}]}]},
+                    {'v': 1, 'samples': [{'t': 100, 'runs': {'r': 5}}]},
+                    {'v': 1, 'samples': [{'t': 100, 'runs': {'r': {'done': [1]}}}]},
+                    {'v': 1, 'samples': [{'t': 100, 'scouts': [{'at': 1, 'id': 'a', 'type': 'req', 'who': 'you',
+                                                                'label': [1]}]}]},
+                    {'v': 1, 'samples': [{'t': 10 ** 309}]},
+                    {'v': 1, 'windows': [{'agent': 'codex', 'start': 1799999982000, 'reset': 1800000000000}]}):
+            path.write_text(json.dumps(doc))
+            self.assertIn('_bad', windows._load(path), doc)
+        ok = {'v': 1, 'windows': [{'agent': 'codex', 'reset': 1.8e9, 'start': 1.8e9 - 18000,
+                                   'readings': [[1.79e9, 5, 'k'], [1.79e9 + 60, 9, 'k', 2.5]]}],
+              'samples': [{'t': 1.79e9, 'runs': {}, 'scouts': []}]}
+        path.write_text(json.dumps(ok))
+        self.assertNotIn('_bad', windows._load(path))
+        path.write_text(json.dumps({'v': 1, 'windows': {'codex': [1, 2]}}))
+        with contextlib.redirect_stderr(io.StringIO()) as err:
+            windows.annotate(focus='f', now=1.8e9)
+        self.assertIn('moved aside', err.getvalue())
+
+    def test_round1_the_real_evidence_readers_fail_closed(self):
+        import json
+        import os
+        from unittest import mock
+        from crosstalk import scout, windows
+        path = self.env()
+        root = path.parent / 'runs'
+        (root / 'run-abc').mkdir(parents=True)
+        self.assertEqual(windows._runs(), {})               # a run folder with no checkpoint yet
+        cp = root / 'run-abc' / 'state.json'
+        cp.write_text('{}')
+        from crosstalk import report
+        odd = dict(outcome='blocked', steps=[], steps_total=[], owner=5, lead=None, blocker=['x'], next_safe_action=7)
+        with mock.patch.object(report, 'read_checkpoint', lambda f: {'updated_at': 1e12, 'steps': []}), \
+                mock.patch.object(report, 'build', lambda st: odd):
+            r = windows._runs()
+        self.assertEqual(r['abc'], {'status': 'blocked', 'done': {}, 'steps': 0, 'owner': None, 'lead': None,
+                                    'blocker': None, 'next': '', 'updated': None})
+        self.assertTrue(windows._run_ok(r['abc']))          # what is saved is what loads
+        with mock.patch.object(windows, 'RUN_MAX_BYTES', 1):
+            self.assertIsNone(windows._runs())              # too large to read: proves nothing
+        real = type(cp).lstat
+        with mock.patch.object(type(cp), 'lstat', lambda self: (_ for _ in ()).throw(PermissionError())
+                               if self.name == 'state.json' else real(self)):
+            self.assertIsNone(windows._runs())
+        hist = scout._cache() / scout.HISTORY_FILE
+        self.assertTrue(str(hist).startswith(str(path.parent)))   # the temporary cache, not ~/.cache
+        hist.parent.mkdir(parents=True, exist_ok=True)
+        self.assertEqual(windows._scouts(1.8e9), [])        # never ran: nothing to report
+        hist.write_text('{broken')
+        self.assertIsNone(windows._scouts(1.8e9))
+        ok_fail = {'at': 1.8e9 - 5, 'id': 'abc', 'type': 'fail', 'who': 'you'}
+        for bad in ({'events': {}}, {'events': [{}]}, {'events': [{}] + [ok_fail] * 64},
+                    {'events': [dict(ok_fail, at=1e12)]}):
+            hist.write_text(json.dumps(bad))
+            self.assertIsNone(windows._scouts(1.8e9), bad)  # the wrong shape is damage, not "no jobs"
+        hist.write_text(json.dumps({'events': []}))
+        self.assertEqual(windows._scouts(1.8e9), [])
+        os.chmod(hist, 0)
+        self.addCleanup(os.chmod, hist, 0o600)
+        if os.geteuid() != 0:
+            self.assertIsNone(windows._scouts(1.8e9))
+        with mock.patch.object(windows, '_runs', lambda: {}):
+            windows.record({}, now=1.8e9)
+        data = windows._locked(lambda d: d, write=False)
+        if os.geteuid() != 0:
+            self.assertTrue(data['samples'][-1]['failed'])
+            self.assertFalse(windows._activity_checked(data['samples'], 1.8e9 - 10, 1.8e9 + 10))
+
+    def test_round1_compaction_never_loses_measured_usage(self):
+        import random
+        from unittest import mock
+        from crosstalk import windows
+        w = {}
+        with mock.patch.object(windows, 'MAX_READINGS', 3):
+            for t, used in ((0, 10), (100, 30), (200, 20), (300, 40)):
+                windows._add_reading(w, t, used, 'x')
+        self.assertEqual(windows._used_in([dict(w, agent='codex')], 0, 400), {'codex': 40})
+        self.assertEqual(windows._window_view(dict(w, agent='codex', reset=1e9, start=0), 500)['used_observed'], 40)
+        rnd = random.Random(7)
+        for _ in range(500):
+            with mock.patch.object(windows, 'MAX_READINGS', rnd.randint(3, 6)):
+                w, vals = {}, [rnd.randint(0, 100) for _ in range(rnd.randint(2, 20))]
+                for t, used in enumerate(vals):
+                    windows._add_reading(w, t * 10.0, used, 'x')
+            full = sum(max(0, b - a) for a, b in zip(vals, vals[1:]))
+            self.assertAlmostEqual(sum(windows._delta(a, b) for a, b in zip(w['readings'], w['readings'][1:])), full)
+
+    def test_round6_record_never_saves_what_the_next_load_refuses(self):
+        import contextlib
+        import io
+        from unittest import mock
+        from crosstalk import windows
+        path = self.env()
+        with mock.patch.object(windows, '_runs', lambda: {}), mock.patch.object(windows, '_scouts', lambda now: []):
+            windows.record({}, now=1.8e9)
+            windows.record({'codex': {'seen_at': 1, 'resets_at': 3600, 'pct': 5}}, now=1.8e9 + 1)
+            windows.record({}, now=1e12)
+        self.assertNotIn('_bad', windows._load(path))
+        w = {'agent': 'codex', 'reset': 1.8e9 + 1000, 'start': 1.8e9 - 17000,
+             'readings': [[1.8e9 + i, 5, 'reading', windows.MAX_CREDIT if i in (1, 2) else 1] for i in range(48)]}
+        self.assertIsNone(windows._shape_problem({'v': 1, 'windows': [w]}))
+        windows._add_reading(w, 1.8e9 + 48, 6, 'reading')
+        self.assertIsNone(windows._shape_problem({'v': 1, 'windows': [w]}))   # compaction stays loadable
+        self.assertIn('malformed', windows._shape_problem({'v': 1, 'windows': [dict(w, readings=[[1.8e9, 1e308, 'r']])]}))
+        with contextlib.redirect_stderr(io.StringIO()) as err:
+            windows.annotate(focus='f', now=1.8e9 + 2)
+        self.assertEqual(err.getvalue(), '')                # nothing was moved aside
+
+    def test_round1_rotation_keeps_the_file_just_rescued_and_fifos_do_not_hang(self):
+        import contextlib
+        import io
+        import os
+        from crosstalk import windows
+        path = self.env()
+        path.parent.mkdir(parents=True, exist_ok=True)
+        for i in range(windows.BAD_KEPT):
+            (path.parent / f'{path.name}.bad-{2_000_000_000 + i}').write_text('newer')
+        path.write_text('junk')
+        os.utime(path, (1, 1))                              # an old corrupt file restored from a backup
+        with contextlib.redirect_stderr(io.StringIO()):
+            dest = windows._set_aside(path, 'unreadable', now=1.8e9)
+        left = list(path.parent.glob(path.name + '.bad-*'))
+        self.assertIn(dest, left)
+        self.assertEqual(len(left), windows.BAD_KEPT)
+        os.mkfifo(path)
+        self.assertIn('_bad', windows._load(path))          # returns at once, without a writer
+
+
+
+if __name__ == '__main__':
+    unittest.main()

@@ -29,11 +29,13 @@ import json
 import os
 import re
 import stat
+import sys
 import tempfile
 import time
 from datetime import datetime
 from pathlib import Path
 
+from .timefmt import bounded
 from .safetext import strip_controls
 
 AGENTS = ('codex', 'claude')
@@ -57,6 +59,7 @@ TEXT_MAX = 160
 MAX_RUNS = 8
 RUN_MAX_BYTES = 5_000_000
 STATE_MAX_BYTES = 2_000_000
+BAD_KEPT = 3                             # unreadable history files kept aside (windows.json.bad-<time>)
 CTRL = re.compile(r'\x1b\[[0-9;?]*[A-Za-z]|[\x00-\x1f\x7f]')
 
 
@@ -114,25 +117,103 @@ def _load_notes(raw):
     return sorted(out, key=lambda n: n['t'])
 
 
+def _unusable(why):
+    """An empty history that remembers why the file on disk could not be used: it is moved aside, never
+    written over, before anything new is saved."""
+    out = _empty()
+    out['_bad'] = why
+    return out
+
+
+MAX_CREDIT = 1e6     # % carried by one reading after compaction; far above anything real, far below overflow
+
+
+def _is_reading(r):
+    """[time, % used (0-100), kind] plus, after compaction, the % a dropped neighbour carried onto it."""
+    return (isinstance(r, list) and len(r) in (3, 4) and _time(r[0]) and _num(r[1]) is not None
+            and 0 <= r[1] <= 100 and (len(r) == 3 or (_num(r[3]) is not None and 0 <= r[3] <= MAX_CREDIT)))
+
+
+def _time(v):
+    """A saved Unix time the report can format: after 1970, before 3000 (never year 59009)."""
+    return bounded(_num(v)) is not None
+
+
+def _opt(v, kind):
+    return v is None or isinstance(v, kind)
+
+
+def _run_ok(r):
+    """A saved run summary as _runs() writes it (the report reads every one of these fields)."""
+    if not isinstance(r, dict):
+        return False
+    done = r.get('done', {})
+    return (isinstance(done, dict) and all(isinstance(k, str) and isinstance(n, int) and not isinstance(n, bool)
+                                           for k, n in done.items())
+            and all(_opt(r.get(k), str) for k in ('status', 'owner', 'lead', 'blocker', 'next'))
+            and (r.get('steps') is None or _num(r['steps']) is not None)
+            and (r.get('updated') is None or _time(r['updated'])))
+
+
+def _scout_ok(e):
+    """A saved scout event as _scouts() writes it."""
+    return (isinstance(e, dict) and _time(e.get('at')) and isinstance(e.get('id'), str)
+            and e.get('type') in ('req', 'ok', 'fail') and isinstance(e.get('who'), str)
+            and _opt(e.get('label'), str))
+
+
+def _shape_problem(data):
+    """Why a v1 history object cannot be used as saved, or None. Anything present must have its
+    saved shape, so a damaged file is moved aside instead of silently read as empty and overwritten."""
+    for k in ('windows', 'samples'):
+        if k in data and not (isinstance(data[k], list) and all(isinstance(x, dict) for x in data[k])):
+            return f'{k} is not a list of records'
+    for w in data.get('windows', []):
+        if not isinstance(w.get('agent'), str) or not _time(w.get('reset')) or not _time(w.get('start')):
+            return 'a window lacks agent, start or reset'
+        if not (isinstance(w.get('readings', []), list) and all(_is_reading(r) for r in w.get('readings', []))):
+            return 'a window has malformed readings'
+    for s in data.get('samples', []):
+        if (not _time(s.get('t')) or ('seen' in s and not _time(s['seen']))
+                or not isinstance(s.get('runs', {}), dict) or not all(map(_run_ok, s.get('runs', {}).values()))
+                or not isinstance(s.get('scouts', []), list) or not all(map(_scout_ok, s.get('scouts', [])))):
+            return 'a sample is malformed'
+    if 'notes' in data and not isinstance(data['notes'], (list, dict)):
+        return 'notes are malformed'
+    if 'goals' in data and not isinstance(data['goals'], dict):
+        return 'goals are malformed'
+    return None
+
+
 def _load(path):
     try:
-        fd = os.open(path, os.O_RDONLY | getattr(os, 'O_NOFOLLOW', 0))
-    except OSError:
+        # O_NONBLOCK: a FIFO in its place must not hang the load (and hold the history lock)
+        fd = os.open(path, os.O_RDONLY | getattr(os, 'O_NOFOLLOW', 0) | getattr(os, 'O_NONBLOCK', 0))
+    except FileNotFoundError:
         return _empty()
+    except OSError as e:
+        return _unusable(f'cannot open ({e.__class__.__name__})')
     try:
         with os.fdopen(fd, 'rb') as f:
             st = os.fstat(f.fileno())
-            if not stat.S_ISREG(st.st_mode) or st.st_size > STATE_MAX_BYTES:
-                return _empty()
+            if not stat.S_ISREG(st.st_mode):
+                return _unusable('not a regular file')
+            if st.st_size > STATE_MAX_BYTES:
+                return _unusable(f'over {STATE_MAX_BYTES} bytes')
             data = json.loads(f.read().decode('utf-8'))
-    except (OSError, ValueError, RecursionError):
-        return _empty()
-    if not isinstance(data, dict) or data.get('v') != 1:
-        return _empty()
+    except (OSError, ValueError, RecursionError) as e:
+        return _unusable(f'unreadable ({e.__class__.__name__})')
+    if not isinstance(data, dict):
+        return _unusable('not a history object')
+    if data.get('v') != 1:
+        return _unusable(f'unknown version {str(data.get("v"))[:20]}')
+    bad = _shape_problem(data)
+    if bad:
+        return _unusable(bad)
     out = _empty()
     for k in ('windows', 'samples'):
-        if isinstance(data.get(k), list):
-            out[k] = [x for x in data[k] if isinstance(x, dict)]
+        if k in data:
+            out[k] = list(data[k])
     out['notes'] = _load_notes(data.get('notes'))
     if isinstance(data.get('goals'), dict):
         out['goals'] = {str(d): [clean(g) for g in v if isinstance(g, str)][:MAX_GOALS]
@@ -140,12 +221,57 @@ def _load(path):
     return out
 
 
+def _encode(data):
+    """The history as bytes, never over STATE_MAX_BYTES (a file that large would be unreadable next time):
+    the oldest samples, windows and notes go first, half at a time."""
+    while True:
+        raw = json.dumps(data, separators=(',', ':')).encode('utf-8')
+        if len(raw) <= STATE_MAX_BYTES:
+            return raw
+        for k in ('samples', 'windows', 'notes'):
+            if data[k]:
+                del data[k][:max(1, len(data[k]) // 2)]
+                break
+        else:
+            if not data['goals']:
+                return raw                   # nothing left to trim (never reached with the clipped fields)
+            for d in sorted(data['goals'])[:max(1, len(data['goals']) // 2)]:
+                data['goals'].pop(d)
+
+
+def _set_aside(path, why, now=None):
+    """Move an unusable history file to windows.json.bad-<time>; keep the newest BAD_KEPT."""
+    now = time.time() if now is None else now
+    dest = path.with_name(f'{path.name}.bad-{int(now)}')
+    n = 0
+    while dest.exists():
+        n += 1
+        dest = path.with_name(f'{path.name}.bad-{int(now)}-{n}')
+    try:
+        os.replace(path, dest)
+    except FileNotFoundError:
+        return None
+    def order(p):                          # by the time it was set aside (its name), never its old mtime
+        parts = p.name.rsplit('.bad-', 1)[-1].split('-')
+        try:
+            return (int(parts[0]), int(parts[1]) if len(parts) > 1 else 0)
+        except ValueError:
+            return (-1, 0)
+    old = sorted((p for p in path.parent.glob(f'{path.name}.bad-*') if p != dest), key=order)
+    for p in old[:max(0, len(old) - (BAD_KEPT - 1))]:     # the file just rescued always stays
+        p.unlink(missing_ok=True)
+    print(f'crosstalk windows: history file {why}; moved aside to {dest.name}, starting a new one',
+          file=sys.stderr)
+    return dest
+
+
 def _save(path, data):
+    raw = _encode(data)
     fd, tmp = tempfile.mkstemp(prefix='.windows-', suffix='.tmp', dir=str(path.parent))
     try:
         os.fchmod(fd, 0o600)
-        with os.fdopen(fd, 'w', encoding='utf-8') as f:
-            json.dump(data, f, separators=(',', ':'))
+        with os.fdopen(fd, 'wb') as f:
+            f.write(raw)
             f.flush()
             os.fsync(f.fileno())
         os.replace(tmp, path)
@@ -163,8 +289,11 @@ def _locked(fn, write=True):
     try:
         fcntl.flock(fd, fcntl.LOCK_EX)
         data = _load(path)
+        bad = data.pop('_bad', None)
         out = fn(data)
         if write:
+            if bad:
+                _set_aside(path, bad)
             _bound(data)
             _save(path, data)
         return out
@@ -183,7 +312,14 @@ def _bound(data):
 
 
 def _num(v):
-    return float(v) if isinstance(v, (int, float)) and not isinstance(v, bool) and v == v else None
+    """A finite number as float, else None (NaN, infinity, a bool, or an integer too large for a float)."""
+    if not isinstance(v, (int, float)) or isinstance(v, bool):
+        return None
+    try:
+        f = float(v)
+    except OverflowError:
+        return None
+    return f if f == f and abs(f) != float('inf') else None
 
 
 def clean(text):
@@ -232,12 +368,37 @@ def _add_reading(w, seen, used, kind):
     if rs and seen <= rs[-1][0]:
         return False                     # already recorded (snapshot cache or an older value)
     if rs and rs[-1][1] == used and rs[-1][2] == kind and len(rs) > 1 and rs[-2][1] == used:
-        rs[-1] = [seen, used, kind]      # unchanged plateau: move its end instead of growing
+        rs[-1] = [seen, used, kind] + rs[-1][3:]   # unchanged plateau: move its end (keeping its credit)
     else:
         rs.append([seen, used, kind])
     if len(rs) > MAX_READINGS:
-        del rs[1]                        # keep the first; merged deltas keep their sum
+        i = _least_moving(rs)
+        lost = _delta(rs[i - 1], rs[i]) + _delta(rs[i], rs[i + 1]) - _pos(rs[i - 1], rs[i + 1])
+        del rs[i]
+        # The next reading now carries exactly what its rise from the new neighbour misses (a peak or
+        # dip held usage), replacing any carry it had, so the total used never changes.
+        rs[i] = rs[i][:3] + ([round(min(lost, MAX_CREDIT), 4)] if lost > 1e-9 else [])
     return True
+
+
+def _pos(a, b):
+    return max(0.0, (b[1] or 0) - (a[1] or 0))
+
+
+def _delta(a, b):
+    """% used between two readings: the rise, plus any usage carried onto b by a dropped reading."""
+    return _pos(a, b) + (b[3] if len(b) > 3 else 0)
+
+
+def _least_moving(rs):
+    """Which middle reading to drop when the list is full. Dropping rs[i] credits its delta (rs[i] - rs[i-1])
+    to rs[i+1]'s time instead: prefer a reading with no delta (nothing moves), else the one whose delta moves
+    the shortest time. The first and last readings always stay, and the total used is kept."""
+    def cost(i):
+        lost = _delta(rs[i - 1], rs[i]) + _delta(rs[i], rs[i + 1]) - _pos(rs[i - 1], rs[i + 1])
+        moved = _delta(rs[i - 1], rs[i])
+        return (lost > 1e-9, moved > 0, rs[i + 1][0] - rs[i][0], i)
+    return min(range(1, len(rs) - 1), key=cost)
 
 
 def _observe(data, snap, now):
@@ -247,6 +408,8 @@ def _observe(data, snap, now):
         if not r:
             continue
         reset, seen, used, kind = r
+        if not (_time(seen) and _time(reset) and _time(reset - WINDOW)):
+            continue                     # never save a time the next load would refuse
         w = _find(data['windows'], agent, reset)
         if w is None:
             w = {'agent': agent, 'reset': reset, 'start': reset - WINDOW, 'readings': []}
@@ -265,17 +428,22 @@ def _runs():
     root = state_dir() / 'runs'
     try:
         dirs = [p for p in root.iterdir() if p.is_dir() and not p.is_symlink()]
+    except FileNotFoundError:
+        return {}                        # no runs yet: checked, and there is nothing
     except OSError:
-        return {}
+        return None                      # could not check: never read as "no runs"
     files = []
     for d in dirs:
         f = d / 'state.json'
         try:
             st = f.lstat()
+        except FileNotFoundError:
+            continue                     # a run folder without a checkpoint yet
         except OSError:
-            continue
-        if stat.S_ISREG(st.st_mode) and st.st_size <= RUN_MAX_BYTES:
-            files.append((st.st_mtime, d.name, f))
+            return None                  # could not check it: this sample proves nothing
+        if not stat.S_ISREG(st.st_mode) or st.st_size > RUN_MAX_BYTES:
+            return None                  # not a checkpoint we can read: never read as "no runs"
+        files.append((st.st_mtime, d.name, f))
     out = {}
     for _, name, f in sorted(files, reverse=True)[:MAX_RUNS]:
         try:
@@ -284,35 +452,85 @@ def _runs():
                 continue
             r = report.build(st)
         except Exception:
-            continue
+            return None                  # one unreadable checkpoint: this sample proves nothing
         done = {}
         for s in r['steps']:
-            if s['state'] == 'done' and s['owner']:
+            if s['state'] == 'done' and isinstance(s['owner'], str) and s['owner']:
                 done[s['owner']] = done.get(s['owner'], 0) + 1
         rid = name.rsplit('-', 1)[-1][:12]
-        out[rid] = {'status': r['outcome'], 'done': done, 'steps': r['steps_total'] or 0,
-                    'owner': r['owner'], 'lead': r['lead'], 'blocker': r['blocker'] and clean(r['blocker']),
-                    'next': clean(r['next_safe_action'] or ''), 'updated': _num(st.get('updated_at'))}
+        text = lambda v: v if isinstance(v, str) else None
+        upd = st.get('updated_at')
+        summary = {'status': text(r['outcome']), 'done': done,
+                   'steps': r['steps_total'] if _num(r['steps_total']) is not None else 0,
+                   'owner': text(r['owner']), 'lead': text(r['lead']),
+                   'blocker': clean(r['blocker']) if isinstance(r['blocker'], str) and r['blocker'] else None,
+                   'next': clean(text(r['next_safe_action']) or ''),
+                   'updated': _num(upd) if _time(upd) else None}     # year 33658 is no time at all
+        if not _run_ok(summary):
+            return None                  # never save what the next load would refuse
+        out[rid] = summary
     return out
+
+
+def _scout_items(path, now):
+    """Recent scout events from one read of the scout history, or None when it could not be read as saved
+    (scout's own loader turns every problem into an empty list, which would look like idle time).
+    Absent means nothing ran: an empty list."""
+    from . import scout
+    try:
+        fd = os.open(path, os.O_RDONLY | getattr(os, 'O_NOFOLLOW', 0) | getattr(os, 'O_NONBLOCK', 0))
+    except FileNotFoundError:
+        return []
+    except OSError:
+        return None
+    try:
+        with os.fdopen(fd, 'rb') as f:
+            st = os.fstat(f.fileno())
+            if not stat.S_ISREG(st.st_mode) or st.st_size > scout.HISTORY_READ_CAP:
+                return None
+            data = json.loads(f.read(scout.HISTORY_READ_CAP + 1).decode('utf-8'))
+    except (OSError, ValueError, RecursionError):
+        return None
+    if not isinstance(data, dict):
+        return None
+    if any(k in data and not isinstance(data[k], list) for k in ('events', 'answers')):
+        return None
+    # Every record is checked (the file is capped at HISTORY_READ_CAP), then trimmed as scout trims it.
+    answers = [scout._norm_item({'at': x.get('at'), 'id': f'l{i}', 'type': 'ok', 'who': 'you', 'text': x.get('text')})
+               if isinstance(x, dict) else None for i, x in enumerate(data.get('answers', []))]
+    events = [scout._norm_item(x) for x in data.get('events', [])]
+    if not all(answers) or not all(events) or not all(_time(e['at']) for e in answers + events):
+        return None                      # a record scout itself would not have written: damage, not "no jobs"
+    legacy = data.get('answers', [])[-scout.HISTORY_MAX * 4:]
+    off = len(data.get('answers', [])) - len(legacy)
+    answers = [dict(a, id=f'l{i - off}') for i, a in enumerate(answers) if i >= off]   # ids as scout numbers them
+    return scout._bound(answers + events[-scout.HISTORY_MAX * 8:], now)
 
 
 def _scouts(now):
     """Public scout labels and outcome counts from the bounded scout history."""
     try:
         from . import scout
-        items = scout._load_history(scout._cache() / scout.HISTORY_FILE, now)
+        items = _scout_items(scout._cache() / scout.HISTORY_FILE, now)
     except Exception:
-        return []
+        return None
+    if items is None:
+        return None                      # unreadable or damaged: never read as "no scout jobs"
     return [{'at': e['at'], 'id': e['id'], 'type': e['type'], 'who': e['who'],
              'label': e['text'] if e['type'] == 'req' else None} for e in items]
 
 
 def _sample(data, now, runs, scouts):
+    if not _time(now):
+        return                           # a clock outside 1970-3000: record nothing the next load would refuse
+    if runs is None or scouts is None:   # evidence could not be read: say so, never imply idle time
+        data['samples'].append({'t': now, 'failed': True, 'runs': {}, 'scouts': []})
+        return
     last = data['samples'][-1] if data['samples'] else None
     known = {e['id'] for s in data['samples'] for e in s.get('scouts', [])}
     new_scouts = [e for e in scouts if e['id'] + e['type'] not in known]
     s = {'t': now, 'runs': runs, 'scouts': [dict(e, id=e['id'] + e['type']) for e in new_scouts]}
-    if last and last.get('runs') == runs and not new_scouts:
+    if last and not last.get('failed') and last.get('runs') == runs and not new_scouts:
         last['seen'] = max(now, _num(last.get('seen')) or 0)   # checked, unchanged: proves idle time
         return
     data['samples'].append(s)
@@ -321,8 +539,16 @@ def _sample(data, now, runs, scouts):
 def record(snapshot, now=None, evidence=True):
     """Store one usage.snapshot() observation (and activity counters). Returns the agents observed."""
     now = time.time() if now is None else float(now)
-    runs = _runs() if evidence else {}
-    scouts = _scouts(now) if evidence else []
+    runs, scouts = {}, []
+    if evidence:
+        try:
+            runs = _runs()
+        except Exception:
+            runs = None
+        try:
+            scouts = _scouts(now)
+        except Exception:
+            scouts = None
 
     def fn(data):
         seen = _observe(data, snapshot, now)
@@ -381,7 +607,7 @@ def _window_view(w, now):
         status = 'stale'
     else:
         status = 'active'
-    used = sum(max(0.0, b[1] - a[1]) for a, b in zip(rs, rs[1:]))
+    used = sum(_delta(a, b) for a, b in zip(rs, rs[1:]))
     return {'agent': w['agent'], 'start': start, 'reset': reset,
             'observed': last[0] if last else None, 'first_observed': rs[0][0] if rs else None,
             'left': left, 'lowest_left': lowest, 'age': age, 'readings': len(rs),
@@ -442,8 +668,8 @@ def _used_in(windows, start, end):
     for w in windows:
         rs = w.get('readings') or []
         for a, b in zip(rs, rs[1:]):
-            if start <= b[0] < end and b[1] > a[1]:
-                out[w['agent']] = round(out.get(w['agent'], 0) + b[1] - a[1], 2)
+            if start <= b[0] < end and _delta(a, b) > 0:
+                out[w['agent']] = round(out.get(w['agent'], 0) + _delta(a, b), 2)
     return out
 
 
@@ -457,6 +683,8 @@ def _activity_checked(samples, start, end):
     """True when run/scout evidence was read at some point inside [start, end). A sample covers
     the span from when it was taken to when it was last confirmed unchanged ('seen')."""
     for s in samples:
+        if s.get('failed'):
+            continue
         t = _num(s.get('t')) or 0
         seen = max(t, _num(s.get('seen')) or 0)
         if t < end and seen >= start:
@@ -482,6 +710,8 @@ def _work_in(samples, start, end):
     before = None
     inside = []
     for s in samples:
+        if s.get('failed'):              # evidence that could not be read adds nothing, not "no work"
+            continue
         t = s.get('t', 0)
         if t < start:
             before = s
