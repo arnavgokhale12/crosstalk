@@ -315,6 +315,57 @@ codex exec --sandbox read-only|workspace-write -C <project> --color never -o <tm
 - Codex refuses to run outside a git repository, and crosstalk does not override that.
 - Log formats and error messages can change. Quota readings may lag while the CLIs are running.
 
+## Files and environment
+
+Crosstalk reads the agents' session logs and keeps its own files outside your project by default. A path override that points into the project is used as given, except that run checkpoints refuse a location inside the project and the ready queue refuses one inside the Crosstalk checkout or a job's folder. Coordinated write steps change project files, as their task asks.
+
+The state root is `$CROSSTALK_STATE_DIR` if set (used as given, with no `crosstalk` folder added), else `${XDG_STATE_HOME:-~/.local/state}/crosstalk`. The cache dir is `${XDG_CACHE_HOME:-~/.cache}/crosstalk`. Lock files sit next to the files they protect.
+
+| What | Where | Written by |
+| --- | --- | --- |
+| Run checkpoints | `<state root>/runs/<project-id>/`: `state.json`, archived `state.<time>.json`, and for a wake `wake.json` and `wake.log` | `crosstalk run`, `resume`, `wake` |
+| Five-hour history and session notes | `<state root>/windows.json`: quota readings, goals, focus, handoffs and their evidence. An unreadable file is moved aside as `windows.json.bad-<time>`; the newest three are kept | terminal and browser viewers, `crosstalk windows` |
+| Ready queue | `$READY_QUEUE_DIR`, else `$CROSSTALK_STATE_DIR/ready-queue`, else `${XDG_STATE_HOME:-~/.local/state}/crosstalk/ready-queue`: `queue.json` and `reports/`, which hold job output | `scripts/ready_queue.py` |
+| Claude quota snapshot | `$CROSSTALK_CLAUDE_USAGE`, else `<cache dir>/claude-usage.json` | the Claude status line hook |
+| Exhausted-agent markers | `$CROSSTALK_USAGE_DIR`, else the folder of the Claude snapshot: `exhausted-<agent>.json` (and `refresh-claude.json` from the optional refresh script) | coordinated runs |
+| Scout and local model | `<cache dir>`: `scout.json`, `scout-history.json`, `local-activity.json`, `local-routes.json` | `crosstalk scout`, the local model |
+| Trust file | `~/.config/crosstalk/trusted-executors` (owner-only, outside the project) | you |
+
+Read only: `$CODEX_HOME` (default `~/.codex`) and `$CLAUDE_CONFIG_DIR` (default `~/.claude`) session logs.
+
+| Variable | Default | Effect |
+| --- | --- | --- |
+| `CROSSTALK_STATE_DIR` | XDG state dir | the state root above |
+| `READY_QUEUE_DIR` | see above | the ready queue folder |
+| `CROSSTALK_CLAUDE_USAGE` | cache dir file | Claude quota snapshot path |
+| `CROSSTALK_USAGE_DIR` | folder of the Claude snapshot | exhausted-agent markers |
+| `CROSSTALK_USAGE_FRESH_SECS` | 600 | coordinated runs treat older quota readings as unknown, except that a confirmed exhaustion, or an old reading of 0% left with its reset still ahead, still counts as exhausted until that reset |
+| `CROSSTALK_STEP_TIMEOUT` | 3600 | seconds for an ordinary agent call in a run |
+| `CROSSTALK_PROBE_TIMEOUT` | 300 | seconds for the call that checks whether the preferred lead can take a run back |
+| `CROSSTALK_HANDOFF_CHARS` | 12000 (at least 3000) | budget for the variable part of each step's prompt; the newest answer is never trimmed |
+| `CROSSTALK_STALE_AFTER` | 900 | seconds before an open turn counts as stale in the viewer |
+| `CROSSTALK_LEAD` | codex | lead the terminal viewer shows when no run is active |
+| `CROSSTALK_FROM_CLAUDE` | `[from Claude]` | comma-separated prefixes that mark a Codex prompt as Claude's |
+| `CROSSTALK_REDUCED_MOTION` | off | `1` turns off the TUI shimmer |
+| `CROSSTALK_CLAUDE_SKIP_PERMISSIONS` | unset | `0` turns the trust file off for that command only (background wakes and queue workers do not inherit it; remove the project from the trust file to turn it off everywhere). It can never turn it on |
+| `CROSSTALK_LOCAL_PORT` | 11434 | Ollama port for the local scout |
+| `CROSSTALK_LOCAL_AUTO` | off | `1` lets `scout --cascade` try the local model first for short summaries, classification and extraction, and lets the ready queue summarize eligible finished job output locally; `0` turns it off even if the owner-only `~/.config/crosstalk/local-auto` says `on` |
+| `CROSSTALK_SCOUT_HISTORY` | on | `0` records no new scout history; existing history stays until you delete `scout-history.json` |
+| `CROSSTALK_WAKE_TICK` | 10 | seconds between wake clock checks |
+| `CROSSTALK_CLAUDE_BIN`, `CROSSTALK_CODEX_BIN` | `claude`, `codex` | the binaries coordinated runs and the cascade call; the Claude one is also used by the ready queue |
+| `CROSSTALK_RUN_DEPTH` | set by runs | marks a delegated agent; blocks nested runs, cascades and local model calls |
+
+Crosstalk also sets internal markers for its own processes (`READY_QUEUE_WORKER`, `CROSSTALK_WAKE`, `CROSSTALK_WAKE_JOB`, `CROSSTALK_WAKE_LOCK_FD`). Don't set them yourself.
+
+## Privacy and uninstall
+
+- The viewers make no model calls. The terminal viewer runs `agy usage --json` every five minutes when `agy` is installed and keeps the result in memory. The terminal and browser viewers record quota readings in `windows.json`.
+- To uninstall:
+  1. In each project with an armed wake, run `crosstalk wake cancel` (add `--project DIR` from elsewhere). This stops a wake that has not fired; a run it already resumed keeps going. Before deleting state, check that `crosstalk wake status` shows no wake waiting (a waiting wake can miss its cancel if the state is deleted first), and let any running `crosstalk run` or resumed run finish, or stop it: a live run writes its checkpoint again.
+  2. If you set up the ready-queue LaunchAgent at the path the viewer checks, unload it with `launchctl bootout gui/$(id -u) ~/Library/LaunchAgents/local.crosstalk.ready-queue.plist` and delete the file. If you added the Claude status line hook, remove it from your Claude Code settings.
+  3. Run `uv tool uninstall crosstalk-agents` (or `pipx uninstall crosstalk-agents`).
+  4. Delete `${XDG_STATE_HOME:-~/.local/state}/crosstalk`, `${XDG_CACHE_HOME:-~/.cache}/crosstalk` and `~/.config/crosstalk`. If you set `CROSSTALK_STATE_DIR`, `READY_QUEUE_DIR`, `CROSSTALK_USAGE_DIR` or `CROSSTALK_CLAUDE_USAGE`, delete only Crosstalk's files there (listed above), not the whole folder.
+
 ## License
 
 MIT

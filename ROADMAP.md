@@ -88,6 +88,22 @@ Use the same local report for the terminal and morning summary. Show each task's
 
 The current release has a local viewer, per-run scheduling and explicit scout requests. This proposed workflow would connect them across runs.
 
+## Backlog from comparable tools (January 2, 2027)
+
+Per-turn model routers now charge for part of this problem: Fireworks Nexus ($8/month, routine turns to open models), Weave Router (flat-rate subscriptions before metered spend) and the free claude-code-router. Crosstalk coordinates whole steps between the official CLIs instead of rerouting turns. These items borrow what fits that design. None is started.
+
+| Item | Idea taken from | What Crosstalk would do | Fits |
+| --- | --- | --- | --- |
+| Served-by ledger | Nexus keeps which model served each turn | Record the agent, model and window reading behind every step, and show it in `status` and the report | M4, M8 |
+| Measured savings | Routers advertise savings they measure themselves | From M4 token counts, show what each run would have cost at API list prices against the flat-rate plans used. Unknown stays unknown | M8, M10 |
+| Step difficulty | Nexus scores each turn | Planner rates each step. Routine steps go to the secondary, Antigravity or the opt-in local model first. Compare the rating with review outcomes before trusting it | M6 |
+| Subscription-first order | Weave drains flat-rate quota first | Make the rule explicit: flat-rate plans before any metered provider, and metered use off unless the user turns it on with a spend cap | M6 |
+| Open-model overflow | Nexus sends routine work to open models | When both plans are paused, optionally send eligible read-only steps to a user-supplied open-model API key under a hard spend cap, instead of waiting for the reset. Writes still wait | M6 |
+| Works from any client | Nexus plugs into Cursor, VS Code and Claude Desktop | A read-only `crosstalk mcp` server with status, windows and next safe action, so an agent in another client can check capacity before starting work | Attention view |
+| One-command setup | Nexus's FireConnect installer | `crosstalk setup` checks both CLIs, the status line cache and the trust file, then prints exactly what is missing. Builds on `crosstalk doctor` | Install |
+
+Non-goal: running one provider's models inside the other's CLI or reusing a subscription sign-in through a proxy. Crosstalk keeps calling each official CLI as itself.
+
 ## Field trial (formerly M5, now part of M10)
 
 Start with private, read-only inputs and local drafts. No automatic sends, applications, deployments or trades.
